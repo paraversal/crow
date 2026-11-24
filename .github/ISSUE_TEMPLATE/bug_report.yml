@@ -1,0 +1,59 @@
+name: Bug report
+description: Something in Crow is wrong, broken or loses data
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. If Crow lost or damaged a file, say so in the first line.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+      description: The steps that lead to it help most, starting from a fresh window.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Crow version
+      description: "Crow > About Crow (version, build and commit), or `Crow 0.1.0` from the first line of the log."
+      placeholder: "0.1.0 (build 134, c22b626)"
+    validations:
+      required: true
+  - type: input
+    id: macos
+    attributes:
+      label: macOS version and Mac
+      placeholder: "macOS 15.1, Apple Silicon"
+    validations:
+      required: true
+  - type: dropdown
+    id: install
+    attributes:
+      label: How did you install Crow?
+      options: [Homebrew cask, DMG from GitHub Releases, Built from source]
+  - type: dropdown
+    id: view
+    attributes:
+      label: View
+      options: [List, Columns, Icons, Gallery, Search results, Not view-specific]
+  - type: checkboxes
+    id: context
+    attributes:
+      label: Applies to this report
+      options:
+        - label: The Vim layer was on
+        - label: A non-default theme or icon pack was in use
+        - label: A plugin was enabled
+        - label: The folder is on iCloud, a network share or an external drive
+  - type: textarea
+    id: log
+    attributes:
+      label: Log
+      description: "The end of `~/Library/Logs/Crow/crow.log` (Terminal: `tail -n 100 ~/Library/Logs/Crow/crow.log`). Remove paths you don't want to share."
+      render: text
+  - type: textarea
+    id: extra
+    attributes:
+      label: Screenshots or a short screen recording
