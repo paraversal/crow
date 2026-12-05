@@ -4919,6 +4919,56 @@ fn context_menu_records_entries_and_runs_a_scripted_choice(cx: &mut TestAppConte
 }
 
 #[gpui::test]
+fn a_folder_row_in_a_repository_can_review_its_git_changes_from_its_context_menu(cx: &mut TestAppContext) {
+    use crate::effects::Call;
+    let root = fixture("context-git-review");
+    let output = std::process::Command::new("git").arg("-C").arg(&root.path).args(["init", "-q"]).output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let (view, mut cx) = open(cx, &root);
+    cx.update(|_, cx| crate::git::set_enabled_for_test(cx, true));
+    let dir = root.to_path_buf();
+    let mut ready = false;
+    for _ in 0..300 {
+        cx.update(|_, cx| crate::git::poll(cx));
+        settle(&view, &mut cx);
+        ready = cx.update(|_, cx| crate::git::snapshot_for_folder(cx, &dir).is_some());
+        if ready {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(ready, "the repository was scanned");
+    let git_line = |calls: &[Call]| {
+        calls.iter().find_map(|call| {
+            match call {
+            Call::ContextMenu(entries) => entries.iter().position(|entry| {
+                matches!(entry, crow_macos::ContextMenuEntry::Item { title, .. } if title == "Review Git Changes…")
+            }),
+            _ => None,
+        }
+        })
+    };
+
+    // A file row has no Git line.
+    effect_calls(&mut cx);
+    let at = row_center(&mut cx, "row-notes.txt");
+    right_click(&mut cx, at);
+    cx.run_until_parked();
+    assert_eq!(git_line(&effect_calls(&mut cx)), None, "files do not offer a folder review");
+    pane(&view, &cx).update_in(&mut cx, |p, window, cx| p.choose_context_item(None, window, cx));
+
+    // The folder row does, and choosing it opens the review for that folder.
+    let at = row_center(&mut cx, "row-alpha");
+    right_click(&mut cx, at);
+    cx.run_until_parked();
+    let ix = git_line(&effect_calls(&mut cx)).expect("the folder row offers Review Git Changes…");
+    pane(&view, &cx).update_in(&mut cx, |p, window, cx| p.choose_context_item(Some(ix), window, cx));
+    cx.run_until_parked();
+    let folder = view.read_with(&cx, |w, _| w.git_review.as_ref().map(|review| review.folder().to_path_buf()));
+    assert_eq!(folder, Some(root.join("alpha")), "the review is for the clicked folder");
+}
+
+#[gpui::test]
 fn fixing_the_file_clears_the_token(cx: &mut TestAppContext) {
     let root = fixture("bar-error-fixed");
     let (view, mut cx) = open(cx, &root);

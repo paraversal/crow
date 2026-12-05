@@ -30,6 +30,10 @@ impl GitReview {
     pub(super) fn pinned(&self) -> bool {
         self.pinned
     }
+
+    pub(super) fn folder(&self) -> &Path {
+        &self.folder
+    }
 }
 
 #[derive(Clone)]

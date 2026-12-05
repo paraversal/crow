@@ -40,6 +40,7 @@ Everything Crow does today, by area. A change that adds or removes a feature upd
 
 ## Git and Projects
 - A bundled, read-only plugin (approve it once): badges on changed files and folders, ignored files dimmed, branch and ahead/behind in the status bar, Lines changed column, a Git Diff tab, and Review Git Changes across pinned repositories.
+- A folder's Git mark is only a mark (clicking it selects the row, like anywhere else on it, and VoiceOver says "Git: untracked"). To review a folder's changes, right-click it and choose Review Git Changes…, or use the palette.
 - A Projects section lists the Git repositories directly inside one folder (`[projects] root`), by folder name, with the branch and a changed count. The heading takes a `name` and can show or hide the root. It is not a general folder list: use a custom favorites group for just the folders you want.
 
 ## Make it yours

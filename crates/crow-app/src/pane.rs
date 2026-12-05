@@ -539,6 +539,8 @@ pub struct Pane {
     context_menu: Option<MenuKind>,
     /// Plugin rows appended after the built-in context-menu slots.
     context_menu_plugins: Vec<crate::actions::PluginCommand>,
+    /// The folder the menu's "Review Git Changes…" line is for, when it has one.
+    context_menu_git: Option<PathBuf>,
     /// The last selection signature announced to plugin hooks, per column.
     plugin_selection: HashMap<usize, u64>,
     /// The focused surface whose plugin scope was last announced.
@@ -571,6 +573,12 @@ struct TrashBench {
     live: Vec<f64>,
     /// ms since the effect started, per live frame.
     at: Vec<f64>,
+}
+
+/// The spoken name of a folder row's Git mark: "Git: untracked".
+fn git_mark_label(presentation: &crate::plugins::RowPresentation) -> String {
+    let status = presentation.spoken.first().map(String::as_str).or(presentation.badge.as_deref()).unwrap_or("changed");
+    format!("Git: {status}")
 }
 
 /// `uniform_list` first renders item 0 alone to measure the row height, then the
@@ -714,6 +722,7 @@ impl Pane {
             rename_pressed: false,
             context_menu: None,
             context_menu_plugins: Vec::new(),
+            context_menu_git: None,
             plugin_selection: HashMap::new(),
             plugin_scope: None,
             sidebar_walk: false,
@@ -3326,8 +3335,28 @@ impl Pane {
         let selected = self.focused_folder().read(cx).selected_entries();
         let plugins = crate::plugins::context_menu_commands(cx, selected.as_slice());
         self.context_menu_plugins = plugins.iter().map(|(_, action)| action.clone()).collect();
-        if !plugins.is_empty() {
+        // One folder row inside a Git repository: review its changes from here too.
+        self.context_menu_git = (kind == MenuKind::Items && state.selected == 1 && state.selected_folders == 1)
+            .then(|| selected.iter().find(|(_, is_dir)| *is_dir).map(|(path, _)| path.clone()))
+            .flatten()
+            .filter(|_| {
+                crate::git::provider_enabled(cx) && {
+                    let dir = self.current_dir(cx);
+                    crate::git::snapshot_for_folder(cx, &dir).is_some()
+                }
+            });
+        if self.context_menu_git.is_some() || !plugins.is_empty() {
             entries.push(crow_macos::ContextMenuEntry::Separator);
+        }
+        if self.context_menu_git.is_some() {
+            let review = crate::context_menu::command(crate::palette::CommandId::ReviewGitChanges);
+            entries.push(crow_macos::ContextMenuEntry::Item {
+                title: crate::context_menu::title(review).to_owned(),
+                shortcut: None,
+                enabled: true,
+            });
+        }
+        if !plugins.is_empty() {
             entries.extend(plugins.into_iter().map(|(title, _)| crow_macos::ContextMenuEntry::Item {
                 title,
                 shortcut: None,
@@ -3348,6 +3377,7 @@ impl Pane {
             // No menu opened: nothing will call back, so nothing stays "open".
             self.context_menu = None;
             self.context_menu_plugins.clear();
+            self.context_menu_git = None;
             return;
         }
         cx.spawn_in(window, async move |this, cx| {
@@ -3673,12 +3703,20 @@ impl Pane {
     fn context_menu_closed(&mut self, chosen: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(kind) = self.context_menu.take() else { return };
         let builtins = crate::context_menu::slots(kind).len();
+        let git = self.context_menu_git.take();
+        let after_builtins = builtins + 1 + usize::from(git.is_some());
         let plugin = chosen
-            .and_then(|ix| ix.checked_sub(builtins + 1))
+            .and_then(|ix| ix.checked_sub(after_builtins))
             .and_then(|ix| self.context_menu_plugins.get(ix))
             .cloned();
         self.context_menu_plugins.clear();
         window.focus(&self.focus, cx);
+        if let Some(folder) = git
+            && chosen == Some(builtins + 1)
+        {
+            crate::window::git_review::open_folder(folder, window, cx);
+            return;
+        }
         if let Some(action) = plugin {
             window.dispatch_action(Box::new(action), cx);
             return;
@@ -4590,19 +4628,10 @@ impl Pane {
                                                 .text_color(muted)
                                                 .id("plugin-row-badge")
                                                 .child(presentation.badge.clone().unwrap_or_default())
+                                                // The mark only reports: a click goes to the row. Review is in
+                                                // the folder's context menu and the palette.
                                                 .when(entry.is_dir && presentation.git_badge, |badge| {
-                                                    let path = entry.path.clone();
-                                                    badge
-                                                        .role(Role::Button)
-                                                        .aria_label("Review folder Git changes")
-                                                        .on_click(move |_, window, cx| {
-                                                            cx.stop_propagation();
-                                                            crate::window::git_review::open_folder(
-                                                                path.clone(),
-                                                                window,
-                                                                cx,
-                                                            );
-                                                        })
+                                                    badge.role(Role::Label).aria_label(git_mark_label(&presentation))
                                                 }),
                                         )
                                     }),
@@ -5618,7 +5647,7 @@ impl Pane {
                                 }
                             })
                             .children(crate::cloud_status::badge(cloud, theme))
-                            .when_some(presentation.badge, |cell, text| {
+                            .when_some(presentation.badge.clone(), |cell, text| {
                                 cell.child(
                                     div()
                                         .w(badge_width)
@@ -5631,13 +5660,7 @@ impl Pane {
                                         .id("plugin-row-badge")
                                         .child(text)
                                         .when(entry.is_dir && presentation.git_badge, |badge| {
-                                            let path = entry.path.clone();
-                                            badge.role(Role::Button).aria_label("Review folder Git changes").on_click(
-                                                move |_, window, cx| {
-                                                    cx.stop_propagation();
-                                                    crate::window::git_review::open_folder(path.clone(), window, cx);
-                                                },
-                                            )
+                                            badge.role(Role::Label).aria_label(git_mark_label(&presentation))
                                         }),
                                 )
                             }),
@@ -6948,6 +6971,27 @@ impl Pane {
 #[cfg(test)]
 mod tests {
     use super::{IslandEdges, drag_combo_left, draws_selection_fill, island_edges, selection_islands};
+
+    #[test]
+    fn the_git_mark_on_a_folder_row_is_named_for_its_status() {
+        let mark = crate::plugins::RowPresentation {
+            badge: Some("?".into()),
+            git_badge: true,
+            spoken: vec!["untracked".into()],
+            ..Default::default()
+        };
+        assert_eq!(super::git_mark_label(&mark), "Git: untracked");
+        let unspoken = crate::plugins::RowPresentation { badge: Some("M".into()), ..mark };
+        assert_eq!(super::git_mark_label(&crate::plugins::RowPresentation { spoken: vec![], ..unspoken }), "Git: M");
+    }
+
+    #[test]
+    fn the_measure_pass_is_told_from_a_real_one_row_listing() {
+        assert!(super::is_measure_pass(&(0..1), 1, 40), "item 0 alone of a long list is the height measure");
+        assert!(!super::is_measure_pass(&(0..1), 1, 1), "a one-row folder really shows it");
+        assert!(!super::is_measure_pass(&(0..33), 33, 40));
+        assert!(!super::is_measure_pass(&(0..1), 5, 5), "one grid row holding the whole listing is real");
+    }
 
     #[test]
     fn a_tile_badge_never_reaches_the_icon_at_any_size() {
