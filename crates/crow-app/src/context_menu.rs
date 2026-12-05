@@ -68,6 +68,30 @@ pub fn slots(kind: MenuKind) -> &'static [Slot] {
     }
 }
 
+/// The slots of `kind` for a menu on a selection that has an iCloud item (`cloud`) or
+/// not. Without one the iCloud group and its separator are left out, so a local
+/// file's menu has no greyed iCloud lines. The menu's lines and the chosen index
+/// both go through this, so they agree.
+pub fn slots_for(kind: MenuKind, cloud: bool) -> Vec<Slot> {
+    let all = slots(kind);
+    let is_cloud = |slot: &Slot| {
+        matches!(slot, Some(CommandId::DownloadNow | CommandId::RemoveDownload | CommandId::KeepDownloaded))
+    };
+    let mut out = Vec::with_capacity(all.len());
+    let mut skip_separator = false;
+    for slot in all {
+        if !cloud && is_cloud(slot) {
+            skip_separator = true;
+        } else if !cloud && skip_separator && slot.is_none() {
+            skip_separator = false;
+        } else {
+            skip_separator = false;
+            out.push(*slot);
+        }
+    }
+    out
+}
+
 /// What decides which items can act right now.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct MenuState {
@@ -82,6 +106,13 @@ pub struct MenuState {
     pub can_keep: bool,
     /// Every iCloud item selected is already kept: the line shows checked.
     pub kept: bool,
+}
+
+impl MenuState {
+    /// The selection holds an iCloud item: the iCloud group is in the menu.
+    pub fn has_cloud(self) -> bool {
+        self.can_keep
+    }
 }
 
 pub fn enabled(id: CommandId, state: MenuState) -> bool {
@@ -111,7 +142,7 @@ pub fn title(command: &Command) -> &'static str {
 
 /// The native menu's lines for `kind`.
 pub fn entries(kind: MenuKind, state: MenuState, scope: KeyScope, cx: &App) -> Vec<ContextMenuEntry> {
-    slots(kind)
+    slots_for(kind, state.has_cloud())
         .iter()
         .map(|slot| match slot {
             None => ContextMenuEntry::Separator,
@@ -454,6 +485,29 @@ mod tests {
                 assert!(command(*id).menu.is_some(), "{id:?} is in the menu bar too");
             }
         }
+    }
+
+    #[test]
+    fn the_icloud_group_is_left_out_without_an_icloud_item_and_indexes_follow() {
+        let cloud = [CommandId::DownloadNow, CommandId::RemoveDownload, CommandId::KeepDownloaded];
+        let with = slots_for(MenuKind::Items, true);
+        let without = slots_for(MenuKind::Items, false);
+        assert_eq!(with, slots(MenuKind::Items), "an iCloud selection gets every line");
+        assert!(cloud.iter().all(|id| with.contains(&Some(*id))));
+        assert!(cloud.iter().all(|id| !without.contains(&Some(*id))));
+        assert_eq!(without.len(), with.len() - 4, "three lines and one separator");
+        assert!(!without.windows(2).any(|pair| pair[0].is_none() && pair[1].is_none()), "no doubled separator");
+        // The lines after the group move up; the same index still names the same command.
+        let position = |slots: &[Slot], id| slots.iter().position(|slot| *slot == Some(id));
+        assert_eq!(
+            position(&with, CommandId::NewFolder).unwrap() - 4,
+            position(&without, CommandId::NewFolder).unwrap()
+        );
+        assert_eq!(
+            position(&with, CommandId::MoveToTrash).unwrap() - 4,
+            position(&without, CommandId::MoveToTrash).unwrap()
+        );
+        assert_eq!(slots_for(MenuKind::Folder, false), slots(MenuKind::Folder));
     }
 
     #[test]

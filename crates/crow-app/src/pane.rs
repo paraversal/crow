@@ -542,6 +542,8 @@ pub struct Pane {
     context_menu_plugins: Vec<crate::actions::PluginCommand>,
     /// The folder the menu's "Review Git Changes…" line is for, when it has one.
     context_menu_git: Option<PathBuf>,
+    /// The open menu was built with the iCloud group (see `context_menu::slots_for`).
+    context_menu_cloud: bool,
     /// The last selection signature announced to plugin hooks, per column.
     plugin_selection: HashMap<usize, u64>,
     /// The focused surface whose plugin scope was last announced.
@@ -724,6 +726,7 @@ impl Pane {
             context_menu: None,
             context_menu_plugins: Vec::new(),
             context_menu_git: None,
+            context_menu_cloud: false,
             plugin_selection: HashMap::new(),
             plugin_scope: None,
             sidebar_walk: false,
@@ -3353,6 +3356,9 @@ impl Pane {
         if crate::cloud_commands::run(action, items, cx) == 0 {
             let text = match action {
                 crow_fs::CloudAction::Download => "Nothing selected needs downloading from iCloud",
+                crow_fs::CloudAction::RemoveDownload if self.cloud_commands(cx).remove_blocked_by_keep => {
+                    "Kept downloaded: turn off Keep Downloaded first"
+                }
                 crow_fs::CloudAction::RemoveDownload => "Nothing selected has a downloaded iCloud copy to remove",
                 crow_fs::CloudAction::Pin | crow_fs::CloudAction::Unpin => "Nothing selected is in iCloud",
             };
@@ -3415,6 +3421,7 @@ impl Pane {
             }));
         }
         self.context_menu = Some(kind);
+        self.context_menu_cloud = state.has_cloud();
         let (sender, receiver) = futures::channel::oneshot::channel();
         // Off the main thread (tests) the recorder answers at once; in the app the
         // native menu calls back when it closes.
@@ -3753,7 +3760,8 @@ impl Pane {
     /// The menu closed, with the item at `chosen` picked (an index into its slots), or none.
     fn context_menu_closed(&mut self, chosen: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(kind) = self.context_menu.take() else { return };
-        let builtins = crate::context_menu::slots(kind).len();
+        let slots = crate::context_menu::slots_for(kind, self.context_menu_cloud);
+        let builtins = slots.len();
         let git = self.context_menu_git.take();
         let after_builtins = builtins + 1 + usize::from(git.is_some());
         let plugin = chosen
@@ -3772,7 +3780,7 @@ impl Pane {
             window.dispatch_action(Box::new(action), cx);
             return;
         }
-        let Some(id) = chosen.and_then(|ix| crate::context_menu::slots(kind).get(ix).copied().flatten()) else {
+        let Some(id) = chosen.and_then(|ix| slots.get(ix).copied().flatten()) else {
             return;
         };
         window.dispatch_action(crate::context_menu::command(id).action.boxed_clone(), cx);

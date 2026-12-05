@@ -5108,13 +5108,13 @@ fn every_list_menu_command_has_a_handler_in_the_list(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn context_menu_records_entries_and_runs_a_scripted_choice(cx: &mut TestAppContext) {
-    use crate::context_menu::{MenuKind, slots};
+    use crate::context_menu::MenuKind;
     use crate::effects::Call;
     use crate::palette::CommandId;
     let root = fixture("effects-menu");
     let (view, mut cx) = open(cx, &root);
     click_selector(&mut cx, "row-notes.txt");
-    let ix = slots(MenuKind::Items)
+    let ix = crate::context_menu::slots_for(MenuKind::Items, false)
         .iter()
         .position(|slot| *slot == Some(CommandId::MoveToTrash))
         .expect("the trash line is in the menu");
@@ -12743,6 +12743,128 @@ fn keep_downloaded_toggles_from_the_menu_and_palette_and_reads_back(cx: &mut Tes
     cx.update(|window, cx| assert!(!window.is_action_available(&crate::actions::KeepDownloaded, cx)));
 }
 
+/// The titles of the context menu last recorded.
+fn menu_titles(calls: &[crate::effects::Call]) -> Vec<String> {
+    calls
+        .iter()
+        .rev()
+        .find_map(|call| match call {
+            crate::effects::Call::ContextMenu(entries) => Some(
+                entries
+                    .iter()
+                    .filter_map(|entry| match entry {
+                        crow_macos::ContextMenuEntry::Item { title, .. } => Some(title.clone()),
+                        _ => None,
+                    })
+                    .collect(),
+            ),
+            _ => None,
+        })
+        .unwrap_or_default()
+}
+
+#[gpui::test]
+fn the_icloud_lines_show_in_the_menu_only_for_an_icloud_selection_and_choices_still_map(cx: &mut TestAppContext) {
+    use crow_fs::CloudStatus;
+    let root = fixture("cloud-menu-group");
+    let note = root.join("notes.txt");
+    let prepared = note.clone();
+    let (view, mut cx) = open_with_before(cx, &root, Default::default(), move |cx| {
+        crate::cloud_status::set_test_status(cx, prepared, CloudStatus::Downloaded);
+    });
+    wait_for_cloud(&mut cx, &note, CloudStatus::Downloaded);
+    let group = ["Download Now", "Remove Download", "Keep Downloaded"];
+
+    // A local row: no iCloud lines. Choosing "Add to Sidebar" (after the group) still adds it.
+    click_selector(&mut cx, "row-alpha");
+    effect_calls(&mut cx);
+    let at = row_center(&mut cx, "row-alpha");
+    right_click(&mut cx, at);
+    cx.run_until_parked();
+    let titles = menu_titles(&effect_calls(&mut cx));
+    assert!(group.iter().all(|line| !titles.contains(&line.to_string())), "{titles:?}");
+    let index = titles.iter().position(|title| title == "Add to Sidebar").expect("Add to Sidebar line");
+    let slots = crate::context_menu::slots_for(crate::context_menu::MenuKind::Items, false);
+    let line = slots.iter().position(|slot| *slot == Some(CommandId::AddToSidebar)).unwrap();
+    assert!(index <= line, "separators count in the index, titles alone do not: {index} {line}");
+    let pane = view.read_with(&cx, |w, _| w.pane().clone());
+    cx.update(|window, cx| pane.update(cx, |pane, cx| pane.choose_context_item(Some(line), window, cx)));
+    settle(&view, &mut cx);
+    assert!(sidebar_paths(&cx).contains(&root.join("alpha")), "the choice after the missing group ran Add to Sidebar");
+
+    // An iCloud row: the group is there.
+    click_selector(&mut cx, "row-notes.txt");
+    effect_calls(&mut cx);
+    let at = row_center(&mut cx, "row-notes.txt");
+    right_click(&mut cx, at);
+    cx.run_until_parked();
+    let titles = menu_titles(&effect_calls(&mut cx));
+    assert!(group.iter().all(|line| titles.contains(&line.to_string())), "{titles:?}");
+}
+
+#[gpui::test]
+fn remove_download_is_off_for_kept_items_and_the_palette_says_why(cx: &mut TestAppContext) {
+    use crow_fs::CloudStatus;
+    let root = fixture("cloud-kept-remove");
+    let note = root.join("notes.txt");
+    let prepared = note.clone();
+    let (view, mut cx) = open_with_before(cx, &root, Default::default(), move |cx| {
+        crate::cloud_status::set_test_status(cx, prepared.clone(), CloudStatus::Downloaded);
+        cx.global::<crate::cloud_status::TestPins>().set(&prepared, true);
+    });
+    wait_for_cloud(&mut cx, &note, CloudStatus::Downloaded);
+    click_selector(&mut cx, "row-notes.txt");
+    let recorder = cx.update(|_, cx| crate::cloud_commands::recorder(cx));
+    cx.run_until_parked();
+    effect_calls(&mut cx);
+    let at = row_center(&mut cx, "row-notes.txt");
+    right_click(&mut cx, at);
+    cx.run_until_parked();
+    let calls = effect_calls(&mut cx);
+    assert_eq!(menu_line_enabled(&calls, "Remove Download"), Some(false), "{calls:?}");
+    assert_eq!(menu_line_checked(&calls, "Keep Downloaded"), Some(true));
+
+    cx.simulate_keystrokes("cmd-k");
+    cx.simulate_input(">remove download");
+    settle(&view, &mut cx);
+    cx.simulate_keystrokes("enter");
+    settle(&view, &mut cx);
+    assert!(recorder.calls.lock().unwrap().is_empty(), "nothing is evicted");
+    let message = cx.read(|cx| cx.global::<Operations>().message.as_ref().map(|(text, _)| text.to_string()));
+    assert_eq!(message.as_deref(), Some("Kept downloaded: turn off Keep Downloaded first"));
+}
+
+#[gpui::test]
+fn a_folder_download_line_ends_when_nothing_is_downloading_any_more(cx: &mut TestAppContext) {
+    use crow_fs::CloudStatus;
+    let root = fixture("cloud-folder-idle");
+    let folder = root.join("alpha");
+    let prepared = folder.clone();
+    let (view, mut cx) = open_with_before(cx, &root, Default::default(), move |cx| {
+        crate::cloud_status::set_test_status(cx, prepared, CloudStatus::Downloaded);
+    });
+    wait_for_cloud(&mut cx, &folder, CloudStatus::Downloaded);
+    let recorder = cx.update(|_, cx| crate::cloud_commands::recorder(cx));
+    *recorder.placeholders.lock().unwrap() = vec![folder.join("a.bin"), folder.join("b.bin")];
+    click_selector(&mut cx, "row-alpha");
+    cx.simulate_keystrokes("cmd-k");
+    cx.simulate_input(">download now");
+    settle(&view, &mut cx);
+    cx.simulate_keystrokes("enter");
+    settle(&view, &mut cx);
+    // Nothing reports Downloading, but the first seconds are not judged.
+    *recorder.active.lock().unwrap() = Some(false);
+    cx.executor().advance_clock(Duration::from_millis(2500));
+    cx.run_until_parked();
+    cx.update(|_, cx| assert_eq!(crate::cloud_commands::downloading(cx), Some(2)));
+    // Past the grace, two idle polls in a row end the job, without any message.
+    cx.executor().advance_clock(Duration::from_secs(6));
+    cx.run_until_parked();
+    cx.update(|_, cx| assert_eq!(crate::cloud_commands::downloading(cx), None));
+    let message = cx.read(|cx| cx.global::<Operations>().message.clone());
+    assert!(message.is_none_or(|(text, _)| !text.contains("offline")), "no stall wording");
+}
+
 #[gpui::test]
 fn a_folder_download_shows_its_count_in_the_bottom_bar_until_the_files_are_in(cx: &mut TestAppContext) {
     use crow_fs::CloudStatus;
@@ -15963,7 +16085,8 @@ fn open_menu(view: &Entity<CrowWindow>, cx: &VisualTestContext) -> Option<crate:
 /// Pick the menu line running `id`, as a click on it would.
 fn choose(view: &Entity<CrowWindow>, cx: &mut VisualTestContext, id: CommandId) {
     let kind = open_menu(view, cx).expect("a menu is open");
-    let ix = crate::context_menu::slots(kind).iter().position(|slot| *slot == Some(id)).expect("in the menu");
+    let ix =
+        crate::context_menu::slots_for(kind, false).iter().position(|slot| *slot == Some(id)).expect("in the menu");
     let pane = pane(view, cx);
     pane.update_in(cx, |p, window, cx| p.choose_context_item(Some(ix), window, cx));
     cx.run_until_parked();
@@ -17091,11 +17214,13 @@ fn the_fuzz_jail_refuses_operations_outside_the_tree(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn fuzzed_right_click_runs_the_chosen_item(cx: &mut TestAppContext) {
-    use crate::context_menu::{MenuKind, slots};
+    use crate::context_menu::MenuKind;
     use crate::fuzz::Step;
     use crate::palette::CommandId;
     let tree = fuzz_tree("fuzz-menu", 40);
-    let trash = slots(MenuKind::Items).iter().position(|slot| *slot == Some(CommandId::MoveToTrash));
+    let trash = crate::context_menu::slots_for(MenuKind::Items, false)
+        .iter()
+        .position(|slot| *slot == Some(CommandId::MoveToTrash));
     let found = replay(
         cx,
         &tree,

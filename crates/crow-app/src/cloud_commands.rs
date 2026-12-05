@@ -20,13 +20,25 @@ use crate::cloud_status::CloudStatusService;
 pub trait CloudBackend: Send + Sync {
     /// The files at or below `root` with no local data.
     fn placeholders(&self, root: &Path) -> Vec<PathBuf>;
-    /// How many of `files` still have no local data.
-    fn remaining(&self, files: &[PathBuf]) -> usize;
+    /// How many of `files` still have no local data, and whether any of them is
+    /// being downloaded now (checked on a sample).
+    fn remaining(&self, files: &[PathBuf]) -> Remaining;
     fn start_download(&self, path: &Path) -> Result<(), String>;
     fn evict(&self, path: &Path) -> Result<(), String>;
     /// Mark or unmark Keep Downloaded and read the mark back.
     fn set_pinned(&self, path: &Path, pinned: bool) -> Result<(), String>;
 }
+
+/// What a folder download still has to fetch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Remaining {
+    pub left: usize,
+    /// Some file still without data reports `Downloading`.
+    pub active: bool,
+}
+
+/// How many of the files still without data are asked about their status.
+const ACTIVE_SAMPLE: usize = 50;
 
 struct SystemBackend;
 
@@ -36,12 +48,16 @@ impl CloudBackend for SystemBackend {
         crow_fs::placeholder_files(root, &crow_fs::dataless_metadata)
     }
 
-    fn remaining(&self, files: &[PathBuf]) -> usize {
-        files
+    fn remaining(&self, files: &[PathBuf]) -> Remaining {
+        let left: Vec<&PathBuf> = files
             .iter()
             // io-ok: runs on a background task.
             .filter(|file| std::fs::symlink_metadata(file).is_ok_and(|meta| crow_fs::dataless_metadata(&meta)))
-            .count()
+            .collect();
+        let sample: Vec<PathBuf> = left.iter().take(ACTIVE_SAMPLE).map(|file| (*file).clone()).collect();
+        // io-ok: runs on a background task.
+        let active = crow_macos::cloud_status_batch(&sample).contains(&CloudStatus::Downloading);
+        Remaining { left: left.len(), active }
     }
 
     fn start_download(&self, path: &Path) -> Result<(), String> {
@@ -74,8 +90,11 @@ const FOLLOW_UP: Duration = Duration::from_millis(1200);
 pub const DOWNLOAD_LINE_AFTER: Duration = Duration::from_millis(300);
 /// How often a folder download counts what is left.
 const JOB_POLL: Duration = Duration::from_secs(1);
-/// A folder download whose count has not moved for this long is given up on, with a message.
-const JOB_STALL: Duration = Duration::from_secs(90);
+/// A folder download is not judged idle before this long: the system takes about a
+/// second to report `Downloading` for a file it was asked for.
+const JOB_GRACE: Duration = Duration::from_secs(5);
+/// Polls in a row with nothing downloading (after the grace) that end a job.
+const JOB_IDLE_POLLS: u32 = 2;
 
 /// Which commands the selection offers, from the cached statuses.
 pub fn available(items: &[(PathBuf, bool)], cx: &App) -> CloudCommands {
@@ -103,7 +122,8 @@ struct Job {
     id: u64,
     remaining: usize,
     started: Instant,
-    last_progress: Instant,
+    /// Polls in a row that found files left but none downloading.
+    idle_polls: u32,
 }
 
 /// The files still arriving for the bottom bar's "Downloading n items", once a
@@ -119,7 +139,8 @@ pub fn downloading(cx: &App) -> Option<usize> {
     (total > 0).then_some(total)
 }
 
-/// Follow a folder download until its files are in, or it stalls.
+/// Follow a folder download until its files are in, or no file is downloading any more
+/// (refused, or iCloud has stopped): then the line goes away.
 fn track_job(backend: Arc<dyn CloudBackend>, files: Vec<PathBuf>, cx: &mut App) {
     if files.is_empty() {
         return;
@@ -129,7 +150,7 @@ fn track_job(backend: Arc<dyn CloudBackend>, files: Vec<PathBuf>, cx: &mut App) 
         let jobs = cx.default_global::<DownloadJobs>();
         jobs.next += 1;
         let id = jobs.next;
-        jobs.jobs.push(Job { id, remaining: files.len(), started: now, last_progress: now });
+        jobs.jobs.push(Job { id, remaining: files.len(), started: now, idle_polls: 0 });
         id
     };
     cx.refresh_windows();
@@ -140,28 +161,17 @@ fn track_job(backend: Arc<dyn CloudBackend>, files: Vec<PathBuf>, cx: &mut App) 
         loop {
             cx.background_executor().timer(JOB_POLL).await;
             let (files, counting) = (files.clone(), backend.clone());
-            let remaining = cx.background_spawn(async move { counting.remaining(&files) }).await;
+            let state = cx.background_spawn(async move { counting.remaining(&files) }).await;
             let finished = cx.update(|cx| {
                 let jobs = cx.default_global::<DownloadJobs>();
                 let Some(position) = jobs.jobs.iter().position(|job| job.id == id) else { return true };
                 let job = &mut jobs.jobs[position];
-                if remaining < job.remaining {
-                    job.last_progress = crate::clock::now();
-                }
-                job.remaining = remaining;
-                let stalled = remaining > 0 && crate::clock::elapsed(job.last_progress) >= JOB_STALL;
-                let done = remaining == 0 || stalled;
+                job.remaining = state.left;
+                let idle = state.left > 0 && !state.active && crate::clock::elapsed(job.started) >= JOB_GRACE;
+                job.idle_polls = if idle { job.idle_polls + 1 } else { 0 };
+                let done = state.left == 0 || job.idle_polls >= JOB_IDLE_POLLS;
                 if done {
                     jobs.jobs.remove(position);
-                    if stalled {
-                        crate::operations::message(
-                            format!(
-                                "Downloading from iCloud has stalled with {remaining} items left; iCloud may be offline"
-                            ),
-                            true,
-                            cx,
-                        );
-                    }
                 }
                 cx.refresh_windows();
                 done
@@ -280,6 +290,8 @@ pub struct Recorder {
     pub fail: std::sync::Mutex<Option<String>>,
     /// What `remaining` answers; the file count when unset.
     pub remaining: std::sync::Mutex<Option<usize>>,
+    /// What `remaining` says about downloads under way; true when unset.
+    pub active: std::sync::Mutex<Option<bool>>,
     /// The system's side of the pin: what the status service reads back.
     pub pins: crate::cloud_status::TestPins,
 }
@@ -290,8 +302,11 @@ impl CloudBackend for Recorder {
         self.placeholders.lock().unwrap().iter().filter(|path| path.starts_with(root)).cloned().collect()
     }
 
-    fn remaining(&self, files: &[PathBuf]) -> usize {
-        self.remaining.lock().unwrap().unwrap_or(files.len())
+    fn remaining(&self, files: &[PathBuf]) -> Remaining {
+        Remaining {
+            left: self.remaining.lock().unwrap().unwrap_or(files.len()),
+            active: self.active.lock().unwrap().unwrap_or(true),
+        }
     }
 
     fn set_pinned(&self, path: &Path, pinned: bool) -> Result<(), String> {
@@ -323,7 +338,7 @@ impl CloudBackend for SharedRecorder {
         self.0.placeholders(root)
     }
 
-    fn remaining(&self, files: &[PathBuf]) -> usize {
+    fn remaining(&self, files: &[PathBuf]) -> Remaining {
         self.0.remaining(files)
     }
 
@@ -354,6 +369,7 @@ pub fn init_for_tests(cx: &mut App) {
         placeholders: std::sync::Mutex::new(Vec::new()),
         fail: std::sync::Mutex::new(None),
         remaining: std::sync::Mutex::new(None),
+        active: std::sync::Mutex::new(None),
         pins: cx.global::<crate::cloud_status::TestPins>().clone(),
     });
     cx.set_global(DownloadJobs::default());

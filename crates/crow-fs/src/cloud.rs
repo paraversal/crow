@@ -202,13 +202,16 @@ pub struct CloudCommands {
     pub remove_download: bool,
     /// Keep Downloaded applies: the selection holds an item that is in iCloud.
     pub keep_downloaded: bool,
+    /// A downloaded item is kept (Keep Downloaded), so Remove Download skips it: the
+    /// system would answer Ok and leave the copy. True when such an item is selected.
+    pub remove_blocked_by_keep: bool,
     /// Every item Keep Downloaded applies to is already pinned: the command is on,
     /// and running it turns it off.
     pub kept: bool,
 }
 
 /// The availability rule. Download Now when any item is `NotDownloaded`;
-/// Remove Download when any is `Downloaded`. A folder's own status says nothing
+/// Remove Download when any is `Downloaded` and not kept. A folder's own status says nothing
 /// about its contents (a folder with only placeholders reads `Downloaded`), so a
 /// folder that is part of iCloud, in either state, offers both. Local, unknown
 /// and mid-download items offer neither.
@@ -222,11 +225,14 @@ pub fn cloud_commands(items: &[CloudItem]) -> CloudCommands {
         }
         match (item.status, item.is_dir) {
             (CloudStatus::NotDownloaded, _) => commands.download_now = true,
-            (CloudStatus::Downloaded, true) => {
-                commands.download_now = true;
-                commands.remove_download = true;
+            (CloudStatus::Downloaded, is_dir) => {
+                commands.download_now |= is_dir;
+                if item.pinned {
+                    commands.remove_blocked_by_keep = true;
+                } else {
+                    commands.remove_download = true;
+                }
             }
-            (CloudStatus::Downloaded, false) => commands.remove_download = true,
             (CloudStatus::Local | CloudStatus::Downloading | CloudStatus::Unknown, _) => {}
         }
     }
@@ -330,6 +336,11 @@ mod tests {
         assert_eq!(pair(&[item(CloudStatus::Downloaded, true)]), (true, true));
         assert_eq!(pair(&[item(CloudStatus::NotDownloaded, true)]), (true, false));
         assert_eq!(pair(&[item(CloudStatus::Local, true)]), (false, false), "a plain folder is not in iCloud");
+        // A kept item is not removed: the system would say Ok and do nothing.
+        let kept = cloud_commands(&[pinned(CloudStatus::Downloaded)]);
+        assert!(!kept.remove_download && kept.remove_blocked_by_keep);
+        let mixed = cloud_commands(&[pinned(CloudStatus::Downloaded), item(CloudStatus::Downloaded, false)]);
+        assert!(mixed.remove_download && mixed.remove_blocked_by_keep, "the unkept one can still go");
     }
 
     #[test]
