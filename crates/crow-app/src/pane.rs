@@ -573,6 +573,14 @@ struct TrashBench {
     at: Vec<f64>,
 }
 
+/// `uniform_list` first renders item 0 alone to measure the row height, then the
+/// visible range. That call is not what the pane shows: reporting it would shrink
+/// the visible set every frame and cancel every walk in flight. `shown` is how many
+/// entries the range covers; a listing that is entirely in that range is real.
+fn is_measure_pass(range: &Range<usize>, shown: usize, total: usize) -> bool {
+    range.start == 0 && range.end == 1 && shown < total
+}
+
 impl Pane {
     /// `start_mode` is the view a window keeps when `view_per_folder` is off; `None`
     /// lets the folder decide.
@@ -4216,7 +4224,9 @@ impl Pane {
             }
             None => HashMap::new(),
         };
-        self.observe_sizes((self.size_source, 0), &visible, cx);
+        if !is_measure_pass(&range, 1, self.folders[0].read(cx).row_count()) {
+            self.observe_sizes((self.size_source, 0), &visible, cx);
+        }
         let (scope, versions) = {
             let folder = self.folders[0].read(cx);
             let versions = range
@@ -4802,7 +4812,9 @@ impl Pane {
                 .map(|(entry, _)| entry.path.clone())
                 .collect()
         };
-        self.observe_sizes((self.size_source, 0), &visible, cx);
+        if !is_measure_pass(&range, indices.len(), self.folders[0].read(cx).row_count()) {
+            self.observe_sizes((self.size_source, 0), &visible, cx);
+        }
         let (scope, versions) = {
             let folder = self.folders[0].read(cx);
             let versions = indices
@@ -5311,7 +5323,10 @@ impl Pane {
                     .collect()
             })
             .unwrap_or_default();
-        self.observe_sizes((self.size_source, k + 1), &visible, cx);
+        let total = self.folders.get(k).map_or(0, |folder| folder.read(cx).row_count());
+        if !is_measure_pass(&range, 1, total) {
+            self.observe_sizes((self.size_source, k + 1), &visible, cx);
+        }
         let ui = cx.global::<Ui>();
         let theme = &ui.theme;
         let font_size = px(ui.settings.font_size);

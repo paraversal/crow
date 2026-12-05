@@ -287,6 +287,27 @@ fn a_folder_size_appears_after_the_measure(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn the_row_height_measure_pass_does_not_shrink_the_visible_sizes(cx: &mut TestAppContext) {
+    let root = fixture("folder-size-measure-pass");
+    let (_view, mut cx) = open(cx, &root);
+    cx.update(|_, cx| crate::folder_sizes::init_for_tests(cx, std::sync::Arc::new(FixedSizer)));
+    cx.update(|_, cx| {
+        cx.global_mut::<crate::ui::Ui>().settings.folder_sizes = crow_core::FolderSizesMode::Visible;
+    });
+    cx.simulate_keystrokes("down");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("up");
+    cx.run_until_parked();
+    let (visible, live, cancelled) = cx.update(|_, cx| {
+        let service = cx.global::<crate::folder_sizes::SizeService>().0.clone();
+        service.read(cx).visible_and_live_requests()
+    });
+    assert!(visible > 1, "every folder row is reported, not only the one `uniform_list` measures: {visible}");
+    assert_eq!(live, visible, "one walk per row");
+    assert_eq!(cancelled, 0, "no frame cancelled a walk to ask for it again");
+}
+
+#[gpui::test]
 fn palette_calculate_folder_sizes_measures_when_off(cx: &mut TestAppContext) {
     let root = fixture("calculate-sizes");
     let (_view, mut cx) = open(cx, &root);

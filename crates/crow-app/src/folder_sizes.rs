@@ -435,6 +435,14 @@ impl FolderSizes {
         }
     }
 
+    /// How many rows the panes' reports leave visible, and how many walks are queued
+    /// and not cancelled, and how many were cancelled.
+    #[cfg(test)]
+    pub fn visible_and_live_requests(&self) -> (usize, usize, usize) {
+        let live = self.pending.iter().filter(|request| !request.cancel.is_cancelled()).count();
+        (self.scheduler.visible.len(), live, self.pending.len() - live)
+    }
+
     /// Run the requests a test's render queued. Tests call this between draws so
     /// the before/after states are deterministic.
     #[cfg(test)]
