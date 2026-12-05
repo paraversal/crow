@@ -180,9 +180,225 @@ pub fn status_age_limit(status: CloudStatus) -> std::time::Duration {
     }
 }
 
+/// The folder iCloud Drive syncs into. It exists only while iCloud Drive is on.
+pub fn icloud_drive(home: &Path) -> PathBuf {
+    home.join("Library/Mobile Documents/com~apple~CloudDocs")
+}
+
+/// One selected item as the iCloud commands see it: its cached status and
+/// whether it is a folder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CloudItem {
+    pub status: CloudStatus,
+    pub is_dir: bool,
+    /// Marked Keep Downloaded.
+    pub pinned: bool,
+}
+
+/// Which iCloud commands a selection offers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CloudCommands {
+    pub download_now: bool,
+    pub remove_download: bool,
+    /// Keep Downloaded applies: the selection holds an item that is in iCloud.
+    pub keep_downloaded: bool,
+    /// A downloaded item is kept (Keep Downloaded), so Remove Download skips it: the
+    /// system would answer Ok and leave the copy. True when such an item is selected.
+    pub remove_blocked_by_keep: bool,
+    /// Every item Keep Downloaded applies to is already pinned: the command is on,
+    /// and running it turns it off.
+    pub kept: bool,
+}
+
+/// The availability rule. Download Now when any item is `NotDownloaded`;
+/// Remove Download when any is `Downloaded` and not kept. A folder's own status says nothing
+/// about its contents (a folder with only placeholders reads `Downloaded`), so a
+/// folder that is part of iCloud, in either state, offers both. Local, unknown
+/// and mid-download items offer neither.
+pub fn cloud_commands(items: &[CloudItem]) -> CloudCommands {
+    let mut commands = CloudCommands::default();
+    let (mut in_icloud, mut pinned) = (0usize, 0usize);
+    for item in items {
+        if !matches!(item.status, CloudStatus::Local | CloudStatus::Unknown) {
+            in_icloud += 1;
+            pinned += usize::from(item.pinned);
+        }
+        match (item.status, item.is_dir) {
+            (CloudStatus::NotDownloaded, _) => commands.download_now = true,
+            (CloudStatus::Downloaded, is_dir) => {
+                commands.download_now |= is_dir;
+                if item.pinned {
+                    commands.remove_blocked_by_keep = true;
+                } else {
+                    commands.remove_download = true;
+                }
+            }
+            (CloudStatus::Local | CloudStatus::Downloading | CloudStatus::Unknown, _) => {}
+        }
+    }
+    commands.keep_downloaded = in_icloud > 0;
+    commands.kept = in_icloud > 0 && pinned == in_icloud;
+    commands
+}
+
+/// The files below `root` (or `root` itself, when it is a file) that `is_placeholder`
+/// says have no local data. Needed because the system's download request does not
+/// recurse into a folder. Symlinks are not followed and nothing is opened; listing
+/// a placeholder folder downloads nothing. Unreadable folders are skipped.
+pub fn placeholder_files(root: &Path, is_placeholder: &dyn Fn(&Metadata) -> bool) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(path) = stack.pop() {
+        let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
+        if meta.is_dir() {
+            if let Ok(children) = std::fs::read_dir(&path) {
+                stack.extend(children.flatten().map(|child| child.path()));
+            }
+        } else if meta.is_file() && is_placeholder(&meta) {
+            found.push(path);
+        }
+    }
+    found.sort();
+    found
+}
+
+/// A refusal from the system turned into a sentence about the item. The system's
+/// own wording ("The file couldn't be saved.") does not say why.
+pub fn describe_failure(action: CloudAction, name: &str, system_message: &str) -> String {
+    let verb = match action {
+        CloudAction::Download => "download",
+        CloudAction::RemoveDownload => "remove the download of",
+        CloudAction::Pin => "keep downloaded",
+        CloudAction::Unpin => "stop keeping downloaded",
+    };
+    let lower = system_message.to_lowercase();
+    let reason = if lower.contains("couldn’t be saved") || lower.contains("couldn't be saved") {
+        match action {
+            CloudAction::RemoveDownload => "it has changes that haven't been uploaded yet".to_owned(),
+            CloudAction::Download | CloudAction::Pin | CloudAction::Unpin => {
+                "it isn't in iCloud, or iCloud can't be reached".to_owned()
+            }
+        }
+    } else if lower.contains("couldn’t be locked") || lower.contains("couldn't be locked") {
+        "it is in use".to_owned()
+    } else if lower.contains("not supported") {
+        "this folder's provider doesn't support it".to_owned()
+    } else if lower.contains("doesn’t exist") || lower.contains("doesn't exist") {
+        "it no longer exists".to_owned()
+    } else {
+        system_message.trim_end_matches('.').to_owned()
+    };
+    format!("Couldn't {verb} '{name}': {reason}")
+}
+
+/// Which iCloud command ran, for messages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CloudAction {
+    Download,
+    RemoveDownload,
+    /// Keep Downloaded on.
+    Pin,
+    /// Keep Downloaded off.
+    Unpin,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn item(status: CloudStatus, is_dir: bool) -> CloudItem {
+        CloudItem { status, is_dir, pinned: false }
+    }
+
+    fn pinned(status: CloudStatus) -> CloudItem {
+        CloudItem { status, is_dir: false, pinned: true }
+    }
+
+    #[test]
+    fn availability_follows_the_statuses_of_a_mixed_selection() {
+        // (Download Now, Remove Download) for a selection.
+        let pair = |items: &[CloudItem]| {
+            let commands = cloud_commands(items);
+            (commands.download_now, commands.remove_download)
+        };
+        assert_eq!(cloud_commands(&[]), CloudCommands::default());
+        assert_eq!(pair(&[item(CloudStatus::Local, false), item(CloudStatus::Local, true)]), (false, false));
+        assert_eq!(pair(&[item(CloudStatus::Downloading, false), item(CloudStatus::Unknown, false)]), (false, false));
+        assert_eq!(pair(&[item(CloudStatus::NotDownloaded, false)]), (true, false));
+        assert_eq!(pair(&[item(CloudStatus::Downloaded, false)]), (false, true));
+        assert_eq!(
+            pair(&[item(CloudStatus::NotDownloaded, false), item(CloudStatus::Downloaded, false)]),
+            (true, true),
+            "any placeholder offers Download Now, any local copy offers Remove Download"
+        );
+        assert_eq!(pair(&[item(CloudStatus::Local, false), item(CloudStatus::NotDownloaded, false)]), (true, false));
+        // A folder's status doesn't describe its contents.
+        assert_eq!(pair(&[item(CloudStatus::Downloaded, true)]), (true, true));
+        assert_eq!(pair(&[item(CloudStatus::NotDownloaded, true)]), (true, false));
+        assert_eq!(pair(&[item(CloudStatus::Local, true)]), (false, false), "a plain folder is not in iCloud");
+        // A kept item is not removed: the system would say Ok and do nothing.
+        let kept = cloud_commands(&[pinned(CloudStatus::Downloaded)]);
+        assert!(!kept.remove_download && kept.remove_blocked_by_keep);
+        let mixed = cloud_commands(&[pinned(CloudStatus::Downloaded), item(CloudStatus::Downloaded, false)]);
+        assert!(mixed.remove_download && mixed.remove_blocked_by_keep, "the unkept one can still go");
+    }
+
+    #[test]
+    fn keep_downloaded_is_a_toggle_over_the_items_in_icloud() {
+        let kept = |items: &[CloudItem]| {
+            let commands = cloud_commands(items);
+            (commands.keep_downloaded, commands.kept)
+        };
+        assert_eq!(kept(&[]), (false, false));
+        assert_eq!(kept(&[item(CloudStatus::Local, false), item(CloudStatus::Unknown, true)]), (false, false));
+        assert_eq!(kept(&[item(CloudStatus::Downloaded, false)]), (true, false));
+        assert_eq!(kept(&[item(CloudStatus::NotDownloaded, false)]), (true, false), "a placeholder can be pinned");
+        assert_eq!(kept(&[pinned(CloudStatus::Downloaded)]), (true, true));
+        assert_eq!(
+            kept(&[pinned(CloudStatus::Downloaded), item(CloudStatus::Downloaded, false)]),
+            (true, false),
+            "one unpinned item makes the command pin them all"
+        );
+        assert_eq!(
+            kept(&[pinned(CloudStatus::Downloaded), item(CloudStatus::Local, false)]),
+            (true, true),
+            "local items don't count against it"
+        );
+    }
+
+    #[test]
+    fn placeholder_walk_finds_files_without_following_links() {
+        let dir = crate::test_support::TempDir::new("crow-fs-cloud-walk-");
+        let root: &Path = &dir;
+        std::fs::create_dir_all(root.join("a/b")).unwrap();
+        std::fs::write(root.join("a/one.txt"), "1").unwrap();
+        std::fs::write(root.join("a/b/two.txt"), "22").unwrap();
+        std::fs::write(root.join("three.bin"), "333").unwrap();
+        std::os::unix::fs::symlink(root.join("a"), root.join("link")).unwrap();
+        // The test marks files by size, standing in for the dataless flag.
+        let big = |meta: &Metadata| meta.len() >= 2;
+        let found = placeholder_files(root, &big);
+        assert_eq!(found, vec![root.join("a/b/two.txt"), root.join("three.bin")]);
+        assert_eq!(placeholder_files(&root.join("three.bin"), &big), vec![root.join("three.bin")]);
+        assert!(placeholder_files(&root.join("missing"), &big).is_empty());
+    }
+
+    #[test]
+    fn failures_name_the_item_and_a_reason() {
+        let message = describe_failure(CloudAction::RemoveDownload, "Report.pdf", "The file couldn’t be saved.");
+        assert_eq!(
+            message,
+            "Couldn't remove the download of 'Report.pdf': it has changes that haven't been uploaded yet"
+        );
+        assert_eq!(
+            describe_failure(CloudAction::RemoveDownload, "a", "The file couldn’t be locked."),
+            "Couldn't remove the download of 'a': it is in use"
+        );
+        assert_eq!(
+            describe_failure(CloudAction::Download, "a", "The operation couldn’t be completed. Offline."),
+            "Couldn't download 'a': The operation couldn’t be completed. Offline"
+        );
+    }
 
     #[test]
     fn downloading_wins_in_the_status_contract() {

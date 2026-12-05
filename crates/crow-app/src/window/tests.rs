@@ -1990,6 +1990,202 @@ fn sidebar_arrows_show_the_folder_and_keep_focus(cx: &mut TestAppContext) {
     assert_eq!(dir(&view, &cx), root.join("alpha"), "…which already shows the cursor's folder");
 }
 
+/// Open a window whose sidebar sees `icloud` as the iCloud Drive folder (or none).
+fn open_with_icloud(
+    cx: &mut TestAppContext,
+    root: &Path,
+    icloud: Option<PathBuf>,
+) -> (Entity<CrowWindow>, VisualTestContext) {
+    let (view, mut cx) = open_with_before(cx, root, Default::default(), move |cx| {
+        cx.global_mut::<Ui>().icloud = icloud;
+    });
+    write_config(&view, &mut cx, "sidebar.toml", &favorites_toml(&[&root.join("alpha")]));
+    (view, cx)
+}
+
+#[gpui::test]
+fn the_icloud_section_lists_icloud_drive_after_favorites_and_opens_it(cx: &mut TestAppContext) {
+    let root = fixture("sidebar-icloud");
+    let drive = fixture("sidebar-icloud-drive");
+    let (view, mut cx) = open_with_icloud(cx, &root, Some(drive.to_path_buf()));
+    let looks = sidebar_looks(&view, &mut cx);
+    let spoken: Vec<&str> = looks.iter().map(|look| look.spoken.as_str()).collect();
+    assert_eq!(
+        &spoken[..4],
+        ["Favorites section, expanded", "alpha", "iCloud section, expanded", "iCloud Drive"],
+        "after Favorites, before the rest: {spoken:?}"
+    );
+    let sidebar = view.read_with(&cx, |w, _| w.sidebar.clone());
+    let row = sidebar.read_with(&cx, |s, cx| s.index_of_path(&drive, cx)).expect("the iCloud Drive row");
+    let at = cx.debug_bounds(Box::leak(format!("sidebar-{row}").into_boxed_str())).expect("row on screen").center();
+    cx.simulate_click(at, Default::default());
+    settle(&view, &mut cx);
+    assert_eq!(dir(&view, &cx), drive.to_path_buf(), "clicking the row opens the folder");
+    let looks = sidebar_looks(&view, &mut cx);
+    assert!(looks[row].current, "the row is highlighted while the window shows that folder");
+}
+
+#[gpui::test]
+fn the_icloud_section_is_absent_without_icloud_drive_or_when_hidden(cx: &mut TestAppContext) {
+    let root = fixture("sidebar-icloud-off");
+    let (view, mut cx) = open_with_icloud(cx, &root, None);
+    let spoken: Vec<String> = sidebar_looks(&view, &mut cx).into_iter().map(|look| look.spoken).collect();
+    assert!(!spoken.iter().any(|text| text.contains("iCloud")), "no iCloud Drive, no section: {spoken:?}");
+
+    let drive = fixture("sidebar-icloud-hidden");
+    cx.update(|_, cx| cx.global_mut::<Ui>().icloud = Some(drive.to_path_buf()));
+    let config = format!("{}\n[section.icloud]\nshow = false\n", favorites_toml(&[&root.join("alpha")]));
+    write_config(&view, &mut cx, "sidebar.toml", &config);
+    let spoken: Vec<String> = sidebar_looks(&view, &mut cx).into_iter().map(|look| look.spoken).collect();
+    assert!(!spoken.iter().any(|text| text.contains("iCloud")), "hidden by config: {spoken:?}");
+}
+
+#[gpui::test]
+fn the_sidebar_cursor_reaches_icloud_drive_and_return_opens_it(cx: &mut TestAppContext) {
+    let root = fixture("sidebar-icloud-keys");
+    let drive = fixture("sidebar-icloud-keys-drive");
+    let (view, mut cx) = open_with_icloud(cx, &root, Some(drive.to_path_buf()));
+    let sidebar = view.read_with(&cx, |w, _| w.sidebar.clone());
+    let row = sidebar.read_with(&cx, |s, cx| s.index_of_path(&drive, cx)).expect("the iCloud Drive row");
+    cx.simulate_keystrokes("tab");
+    for _ in 0..8 {
+        if sidebar.read_with(&cx, |s, _| s.cursor()) == row {
+            break;
+        }
+        cx.simulate_keystrokes("down");
+    }
+    assert_eq!(sidebar.read_with(&cx, |s, _| s.cursor()), row, "Down walks to the iCloud Drive row");
+    cx.simulate_keystrokes("enter");
+    settle(&view, &mut cx);
+    assert_eq!(dir(&view, &cx), drive.to_path_buf());
+    assert!(!sidebar_focused(&view, &mut cx), "Return focuses the center");
+}
+
+#[gpui::test]
+fn favorites_can_be_placed_after_another_section_and_the_cursor_walks_them_in_that_order(cx: &mut TestAppContext) {
+    let root = fixture("sidebar-favorites-moved");
+    let drive = fixture("sidebar-favorites-moved-drive");
+    let (view, mut cx) = open_with_icloud(cx, &root, Some(drive.to_path_buf()));
+    let config = format!(
+        "{}\n[sections]\norder = [\"icloud\", \"favorites\"]\n",
+        favorites_toml(&[&root.join("alpha"), &root.join("beta")])
+    );
+    write_config(&view, &mut cx, "sidebar.toml", &config);
+    let spoken: Vec<String> = sidebar_looks(&view, &mut cx).into_iter().map(|look| look.spoken).collect();
+    assert_eq!(
+        spoken,
+        ["iCloud section, expanded", "iCloud Drive", "Favorites section, expanded", "alpha", "beta"],
+        "the whole favorites block follows iCloud"
+    );
+    let sidebar = view.read_with(&cx, |w, _| w.sidebar.clone());
+    cx.simulate_keystrokes("tab");
+    let mut walked = vec![sidebar.read_with(&cx, |s, _| s.cursor())];
+    for _ in 0..3 {
+        cx.simulate_keystrokes("down");
+        walked.push(sidebar.read_with(&cx, |s, _| s.cursor()));
+    }
+    assert_eq!(walked, [1, 2, 3, 4], "Down walks iCloud Drive, the Favorites title, alpha, beta");
+    assert_eq!(sidebar.read_with(&cx, |s, cx| s.cursor_path(cx)), Some(root.join("beta")));
+    settle(&view, &mut cx);
+    assert_eq!(dir(&view, &cx), root.join("beta"), "the cursor's folder is shown");
+
+    // Without `favorites` in the order they stay first, as before.
+    let config = format!("{}\n[sections]\norder = [\"icloud\"]\n", favorites_toml(&[&root.join("alpha")]));
+    write_config(&view, &mut cx, "sidebar.toml", &config);
+    let spoken: Vec<String> = sidebar_looks(&view, &mut cx).into_iter().map(|look| look.spoken).collect();
+    assert_eq!(
+        spoken[..2],
+        ["Favorites section, expanded", "alpha"],
+        "an order that leaves favorites out keeps them first"
+    );
+    assert_eq!(spoken[2], "iCloud section, expanded");
+    let config = favorites_toml(&[&root.join("alpha")]);
+    write_config(&view, &mut cx, "sidebar.toml", &config);
+    let spoken: Vec<String> = sidebar_looks(&view, &mut cx).into_iter().map(|look| look.spoken).collect();
+    assert_eq!(spoken[..2], ["Favorites section, expanded", "alpha"], "no order: favorites first");
+}
+
+#[gpui::test]
+fn a_moved_favorites_block_still_reorders_collapses_and_takes_additions(cx: &mut TestAppContext) {
+    let root = fixture("sidebar-favorites-moved-edit");
+    let drive = fixture("sidebar-favorites-moved-edit-drive");
+    let (view, mut cx) = open_with_icloud(cx, &root, Some(drive.to_path_buf()));
+    let (alpha, beta) = (root.join("alpha"), root.join("beta"));
+    let config = format!("{}\n[sections]\norder = [\"icloud\", \"favorites\"]\n", favorites_toml(&[&alpha, &beta]));
+    write_config(&view, &mut cx, "sidebar.toml", &config);
+    cx.update(|_, cx| cx.global_mut::<crate::ui::Ui>().feedback.mode = crow_core::motion::Effective::Off);
+    let sidebar = view.read_with(&cx, |w, _| w.sidebar.clone());
+
+    // Drag: rows 3 and 4 are the favorites now (iCloud title, iCloud Drive, Favorites title).
+    let from = cx.debug_bounds("sidebar-3").expect("first favorite row");
+    let to = cx.debug_bounds("sidebar-4").expect("second favorite row");
+    let start = gpui::point(from.left() + gpui::px(20.), from.top() + gpui::px(6.));
+    let over = gpui::point(to.left() + gpui::px(20.), to.bottom() - gpui::px(3.));
+    cx.simulate_mouse_down(start, gpui::MouseButton::Left, gpui::Modifiers::default());
+    cx.simulate_mouse_move(over, Some(gpui::MouseButton::Left), gpui::Modifiers::default());
+    assert_eq!(sidebar.read_with(&cx, |s, _| s.insert_slot()), Some((0, 2)), "one slot below beta");
+    cx.simulate_mouse_up(over, gpui::MouseButton::Left, gpui::Modifiers::default());
+    settle(&view, &mut cx);
+    let favorites = |cx: &VisualTestContext| -> Vec<PathBuf> {
+        sidebar_paths(cx).into_iter().filter(|path| *path != drive.to_path_buf()).collect()
+    };
+    assert_eq!(favorites(&cx), [beta.clone(), alpha.clone()], "the drag reorders the moved block");
+    let spoken: Vec<String> = sidebar_looks(&view, &mut cx).into_iter().map(|look| look.spoken).collect();
+    assert_eq!(spoken[..3], ["iCloud section, expanded", "iCloud Drive", "Favorites section, expanded"]);
+
+    // Add to Sidebar from the list goes to the favorites group, wherever the block sits.
+    let gamma = root.join("gamma");
+    std::fs::create_dir_all(&gamma).expect("gamma");
+    cx.update(|_, cx| crate::ui::reload_config(cx));
+    settle(&view, &mut cx);
+    pane(&view, &cx).update(&mut cx, |pane, cx| pane.navigate(root.to_path_buf(), cx));
+    settle(&view, &mut cx);
+    click_selector(&mut cx, "row-gamma");
+    cx.simulate_keystrokes("ctrl-cmd-t");
+    settle(&view, &mut cx);
+    assert_eq!(favorites(&cx), [beta.clone(), alpha.clone(), gamma.clone()], "added at the group's end");
+
+    // The group's title collapses the favorites alone, not the iCloud section.
+    click_selector(&mut cx, "sidebar-header-favorites-group-0");
+    settle(&view, &mut cx);
+    assert_eq!(sidebar_paths(&cx), [drive.to_path_buf()], "only iCloud Drive is left");
+    let spoken: Vec<String> = sidebar_looks(&view, &mut cx).into_iter().map(|look| look.spoken).collect();
+    assert_eq!(spoken, ["iCloud section, expanded", "iCloud Drive", "Favorites section, collapsed"]);
+    click_selector(&mut cx, "sidebar-header-favorites-group-0");
+    settle(&view, &mut cx);
+
+    // Keyboard reorder from the cursor: Cmd-Option-Up on the second favorite.
+    if !sidebar_focused(&view, &mut cx) {
+        cx.simulate_keystrokes("tab");
+    }
+    sidebar.update(&mut cx, |sidebar, cx| sidebar.set_cursor_for_test(4, cx));
+    cx.simulate_keystrokes("cmd-alt-up");
+    settle(&view, &mut cx);
+    assert_eq!(favorites(&cx), [alpha, beta, gamma], "Cmd-Option-Up moves the favorite under the cursor");
+    assert_eq!(sidebar.read_with(&cx, |s, _| s.cursor()), 3, "…and the cursor goes with it");
+}
+
+#[gpui::test]
+fn the_icloud_row_has_a_context_menu_and_is_a_palette_place(cx: &mut TestAppContext) {
+    use crate::context_menu::SidebarMenuKind;
+    let root = fixture("sidebar-icloud-menu");
+    let drive = fixture("sidebar-icloud-menu-drive");
+    let (view, mut cx) = open_with_icloud(cx, &root, Some(drive.to_path_buf()));
+    let sidebar = view.read_with(&cx, |w, _| w.sidebar.clone());
+    let row = sidebar.read_with(&cx, |s, cx| s.index_of_path(&drive, cx)).expect("the iCloud Drive row");
+    let at = cx.debug_bounds(Box::leak(format!("sidebar-{row}").into_boxed_str())).expect("row").center();
+    cx.simulate_mouse_down(at, gpui::MouseButton::Right, gpui::Modifiers::default());
+    assert_eq!(sidebar.read_with(&cx, |s, _| s.menu()), Some((row, SidebarMenuKind::ICloud)));
+    sidebar.update_in(&mut cx, |s, window, cx| s.choose_menu_item(None, window, cx));
+
+    cx.simulate_keystrokes("cmd-k");
+    cx.simulate_input("icloud drive");
+    settle(&view, &mut cx);
+    cx.simulate_keystrokes("enter");
+    settle(&view, &mut cx);
+    assert_eq!(dir(&view, &cx), drive.to_path_buf(), "the palette goes to iCloud Drive by name");
+}
+
 #[gpui::test]
 fn sidebar_return_and_right_focus_the_center(cx: &mut TestAppContext) {
     let root = fixture("sidebar-open");
@@ -4900,6 +5096,10 @@ fn every_list_menu_command_has_a_handler_in_the_list(cx: &mut TestAppContext) {
     let missing: Vec<_> = crate::palette::COMMANDS
         .iter()
         .filter(|command| command.scope == KeyScope::List && command.menu.is_some())
+        // The iCloud commands have a handler only while the selection offers them.
+        .filter(|command| {
+            !matches!(command.id, CommandId::DownloadNow | CommandId::RemoveDownload | CommandId::KeepDownloaded)
+        })
         .filter(|command| !action_available(command.action, &mut cx))
         .map(|command| command.id)
         .collect();
@@ -4908,13 +5108,13 @@ fn every_list_menu_command_has_a_handler_in_the_list(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn context_menu_records_entries_and_runs_a_scripted_choice(cx: &mut TestAppContext) {
-    use crate::context_menu::{MenuKind, slots};
+    use crate::context_menu::MenuKind;
     use crate::effects::Call;
     use crate::palette::CommandId;
     let root = fixture("effects-menu");
     let (view, mut cx) = open(cx, &root);
     click_selector(&mut cx, "row-notes.txt");
-    let ix = slots(MenuKind::Items)
+    let ix = crate::context_menu::slots_for(MenuKind::Items, false)
         .iter()
         .position(|slot| *slot == Some(CommandId::MoveToTrash))
         .expect("the trash line is in the menu");
@@ -12325,6 +12525,390 @@ fn cloud_placeholder_turns_into_downloading_then_ready(cx: &mut TestAppContext) 
     panic!("the preview never re-armed after the download");
 }
 
+/// The enabled flag of the context menu's line titled `title`, from the last recorded menu.
+fn menu_line_enabled(calls: &[crate::effects::Call], title: &str) -> Option<bool> {
+    calls.iter().rev().find_map(|call| match call {
+        crate::effects::Call::ContextMenu(entries) => entries.iter().find_map(|entry| match entry {
+            crow_macos::ContextMenuEntry::Item { title: line, enabled, .. } if line == title => Some(*enabled),
+            _ => None,
+        }),
+        _ => None,
+    })
+}
+
+#[gpui::test]
+fn icloud_context_menu_offers_the_commands_the_selection_allows(cx: &mut TestAppContext) {
+    use crow_fs::CloudStatus;
+    let root = fixture("cloud-menu");
+    let note = root.join("notes.txt");
+    let prepared = note.clone();
+    let (view, mut cx) = open_with_before(cx, &root, Default::default(), move |cx| {
+        crate::cloud_status::set_test_status(cx, prepared, CloudStatus::NotDownloaded);
+    });
+    wait_for_cloud(&mut cx, &note, CloudStatus::NotDownloaded);
+    click_selector(&mut cx, "row-notes.txt");
+    effect_calls(&mut cx);
+    let at = row_center(&mut cx, "row-notes.txt");
+    right_click(&mut cx, at);
+    cx.run_until_parked();
+    let calls = effect_calls(&mut cx);
+    assert_eq!(menu_line_enabled(&calls, "Download Now"), Some(true), "{calls:?}");
+    assert_eq!(menu_line_enabled(&calls, "Remove Download"), Some(false), "a placeholder has nothing to remove");
+
+    cx.update(|_, cx| crate::cloud_status::set_test_status(cx, note.clone(), CloudStatus::Downloaded));
+    refresh_cloud(&mut cx);
+    wait_for_cloud(&mut cx, &note, CloudStatus::Downloaded);
+    let at = row_center(&mut cx, "row-notes.txt");
+    right_click(&mut cx, at);
+    cx.run_until_parked();
+    let calls = effect_calls(&mut cx);
+    assert_eq!(menu_line_enabled(&calls, "Download Now"), Some(false), "{calls:?}");
+    assert_eq!(menu_line_enabled(&calls, "Remove Download"), Some(true));
+    assert!(view.read_with(&cx, |w, cx| w.pane().read(cx).cloud_commands(cx).remove_download));
+    // The File menu entries follow the same rule: GPUI greys an action nobody handles.
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        assert!(window.is_action_available(&crate::actions::RemoveDownload, cx));
+        assert!(!window.is_action_available(&crate::actions::DownloadNow, cx));
+    });
+}
+
+#[gpui::test]
+fn icloud_commands_run_from_the_palette_and_name_what_they_cannot_do(cx: &mut TestAppContext) {
+    use crow_fs::CloudStatus;
+    let root = fixture("cloud-palette");
+    let note = root.join("notes.txt");
+    let prepared = note.clone();
+    let (view, mut cx) = open_with_before(cx, &root, Default::default(), move |cx| {
+        crate::cloud_status::set_test_status(cx, prepared, CloudStatus::NotDownloaded);
+    });
+    wait_for_cloud(&mut cx, &note, CloudStatus::NotDownloaded);
+    click_selector(&mut cx, "row-notes.txt");
+    let recorder = cx.update(|_, cx| crate::cloud_commands::recorder(cx));
+
+    cx.simulate_keystrokes("cmd-k");
+    cx.simulate_input(">download now");
+    settle(&view, &mut cx);
+    cx.simulate_keystrokes("enter");
+    settle(&view, &mut cx);
+    assert_eq!(*recorder.calls.lock().unwrap(), vec![format!("download {}", note.display())]);
+    assert!(
+        cx.update(|_, cx| cx.global::<crate::cloud_status::CloudStatusService>().0.read(cx).status(&note))
+            == Some(CloudStatus::Downloading),
+        "the row shows Downloading at once, before the system says so"
+    );
+    assert!(cx.debug_bounds("cloud-badge-downloading").is_some());
+
+    // Remove Download on a placeholder: nothing to do, and it says so.
+    cx.simulate_keystrokes("cmd-k");
+    cx.simulate_input(">remove download");
+    settle(&view, &mut cx);
+    cx.simulate_keystrokes("enter");
+    settle(&view, &mut cx);
+    assert_eq!(recorder.calls.lock().unwrap().len(), 1, "no evict for a placeholder");
+    let message = cx.read(|cx| cx.global::<Operations>().message.as_ref().map(|(text, _)| text.to_string()));
+    assert_eq!(message.as_deref(), Some("Nothing selected has a downloaded iCloud copy to remove"));
+
+    // A refused eviction names the item and the reason.
+    cx.update(|_, cx| crate::cloud_status::set_test_status(cx, note.clone(), CloudStatus::Downloaded));
+    refresh_cloud(&mut cx);
+    wait_for_cloud(&mut cx, &note, CloudStatus::Downloaded);
+    *recorder.fail.lock().unwrap() = Some("The file couldn’t be saved.".into());
+    cx.simulate_keystrokes("cmd-k");
+    cx.simulate_input(">remove download");
+    settle(&view, &mut cx);
+    cx.simulate_keystrokes("enter");
+    settle(&view, &mut cx);
+    assert_eq!(recorder.calls.lock().unwrap().last().cloned(), Some(format!("evict {}", note.display())));
+    let message = cx.read(|cx| cx.global::<Operations>().message.clone());
+    assert_eq!(
+        message,
+        Some((
+            "Couldn't remove the download of 'notes.txt': it has changes that haven't been uploaded yet".into(),
+            true
+        ))
+    );
+}
+
+#[gpui::test]
+fn icloud_download_of_a_folder_asks_for_each_placeholder_below_it(cx: &mut TestAppContext) {
+    use crow_fs::CloudStatus;
+    let root = fixture("cloud-folder");
+    let folder = root.join("alpha");
+    let prepared = folder.clone();
+    let (view, mut cx) = open_with_before(cx, &root, Default::default(), move |cx| {
+        // A folder's own status reads Downloaded even when everything in it is a placeholder.
+        crate::cloud_status::set_test_status(cx, prepared, CloudStatus::Downloaded);
+    });
+    wait_for_cloud(&mut cx, &folder, CloudStatus::Downloaded);
+    let recorder = cx.update(|_, cx| crate::cloud_commands::recorder(cx));
+    *recorder.placeholders.lock().unwrap() = vec![folder.join("inner/a.bin"), folder.join("b.bin")];
+    click_selector(&mut cx, "row-alpha");
+    assert!(view.read_with(&cx, |w, cx| {
+        let commands = w.pane().read(cx).cloud_commands(cx);
+        commands.download_now && commands.remove_download
+    }));
+    cx.simulate_keystrokes("cmd-k");
+    cx.simulate_input(">download now");
+    settle(&view, &mut cx);
+    cx.simulate_keystrokes("enter");
+    settle(&view, &mut cx);
+    let mut calls = recorder.calls.lock().unwrap().clone();
+    calls.sort();
+    assert_eq!(
+        calls,
+        vec![
+            format!("download {}", folder.join("b.bin").display()),
+            format!("download {}", folder.join("inner/a.bin").display())
+        ]
+    );
+}
+
+/// The checked flag of the context menu's line titled `title`, from the last recorded menu.
+fn menu_line_checked(calls: &[crate::effects::Call], title: &str) -> Option<bool> {
+    calls.iter().rev().find_map(|call| match call {
+        crate::effects::Call::ContextMenu(entries) => entries.iter().find_map(|entry| match entry {
+            crow_macos::ContextMenuEntry::Item { title: line, checked, .. } if line == title => Some(*checked),
+            _ => None,
+        }),
+        _ => None,
+    })
+}
+
+#[gpui::test]
+fn keep_downloaded_toggles_from_the_menu_and_palette_and_reads_back(cx: &mut TestAppContext) {
+    use crow_fs::CloudStatus;
+    let root = fixture("cloud-keep");
+    let note = root.join("notes.txt");
+    let prepared = note.clone();
+    let (view, mut cx) = open_with_before(cx, &root, Default::default(), move |cx| {
+        crate::cloud_status::set_test_status(cx, prepared, CloudStatus::Downloaded);
+    });
+    wait_for_cloud(&mut cx, &note, CloudStatus::Downloaded);
+    click_selector(&mut cx, "row-notes.txt");
+    let recorder = cx.update(|_, cx| crate::cloud_commands::recorder(cx));
+    cx.update(|window, cx| assert!(window.is_action_available(&crate::actions::KeepDownloaded, cx)));
+
+    // Off: enabled, not checked.
+    effect_calls(&mut cx);
+    let at = row_center(&mut cx, "row-notes.txt");
+    right_click(&mut cx, at);
+    cx.run_until_parked();
+    let calls = effect_calls(&mut cx);
+    assert_eq!(menu_line_enabled(&calls, "Keep Downloaded"), Some(true), "{calls:?}");
+    assert_eq!(menu_line_checked(&calls, "Keep Downloaded"), Some(false));
+
+    // The palette pins it; the cache shows it at once.
+    cx.simulate_keystrokes("cmd-k");
+    cx.simulate_input(">keep downloaded");
+    settle(&view, &mut cx);
+    cx.simulate_keystrokes("enter");
+    settle(&view, &mut cx);
+    assert_eq!(*recorder.calls.lock().unwrap(), vec![format!("pin {}", note.display())]);
+    assert!(view.read_with(&cx, |w, cx| w.pane().read(cx).cloud_commands(cx).kept), "the pin is shown right away");
+
+    // On: checked in the context menu.
+    effect_calls(&mut cx);
+    let at = row_center(&mut cx, "row-notes.txt");
+    right_click(&mut cx, at);
+    cx.run_until_parked();
+    let calls = effect_calls(&mut cx);
+    assert_eq!(menu_line_checked(&calls, "Keep Downloaded"), Some(true), "{calls:?}");
+
+    // The same command now unpins.
+    cx.simulate_keystrokes("cmd-k");
+    cx.simulate_input(">keep downloaded");
+    settle(&view, &mut cx);
+    cx.simulate_keystrokes("enter");
+    settle(&view, &mut cx);
+    assert_eq!(recorder.calls.lock().unwrap().last().cloned(), Some(format!("unpin {}", note.display())));
+    assert!(!view.read_with(&cx, |w, cx| w.pane().read(cx).cloud_commands(cx).kept));
+
+    // A mark that did not take is named, and the state stays off.
+    *recorder.fail.lock().unwrap() = Some("the mark did not take effect".into());
+    cx.simulate_keystrokes("cmd-k");
+    cx.simulate_input(">keep downloaded");
+    settle(&view, &mut cx);
+    cx.simulate_keystrokes("enter");
+    settle(&view, &mut cx);
+    let message = cx.read(|cx| cx.global::<Operations>().message.clone());
+    assert_eq!(message, Some(("Couldn't keep downloaded 'notes.txt': the mark did not take effect".into(), true)));
+    assert!(!view.read_with(&cx, |w, cx| w.pane().read(cx).cloud_commands(cx).kept));
+
+    // A local file offers nothing.
+    cx.update(|_, cx| crate::cloud_status::set_test_status(cx, note.clone(), CloudStatus::Local));
+    refresh_cloud(&mut cx);
+    wait_for_cloud(&mut cx, &note, CloudStatus::Local);
+    cx.run_until_parked();
+    cx.update(|window, cx| assert!(!window.is_action_available(&crate::actions::KeepDownloaded, cx)));
+}
+
+/// The titles of the context menu last recorded.
+fn menu_titles(calls: &[crate::effects::Call]) -> Vec<String> {
+    calls
+        .iter()
+        .rev()
+        .find_map(|call| match call {
+            crate::effects::Call::ContextMenu(entries) => Some(
+                entries
+                    .iter()
+                    .filter_map(|entry| match entry {
+                        crow_macos::ContextMenuEntry::Item { title, .. } => Some(title.clone()),
+                        _ => None,
+                    })
+                    .collect(),
+            ),
+            _ => None,
+        })
+        .unwrap_or_default()
+}
+
+#[gpui::test]
+fn the_icloud_lines_show_in_the_menu_only_for_an_icloud_selection_and_choices_still_map(cx: &mut TestAppContext) {
+    use crow_fs::CloudStatus;
+    let root = fixture("cloud-menu-group");
+    let note = root.join("notes.txt");
+    let prepared = note.clone();
+    let (view, mut cx) = open_with_before(cx, &root, Default::default(), move |cx| {
+        crate::cloud_status::set_test_status(cx, prepared, CloudStatus::Downloaded);
+    });
+    wait_for_cloud(&mut cx, &note, CloudStatus::Downloaded);
+    let group = ["Download Now", "Remove Download", "Keep Downloaded"];
+
+    // A local row: no iCloud lines. Choosing "Add to Sidebar" (after the group) still adds it.
+    click_selector(&mut cx, "row-alpha");
+    effect_calls(&mut cx);
+    let at = row_center(&mut cx, "row-alpha");
+    right_click(&mut cx, at);
+    cx.run_until_parked();
+    let titles = menu_titles(&effect_calls(&mut cx));
+    assert!(group.iter().all(|line| !titles.contains(&line.to_string())), "{titles:?}");
+    let index = titles.iter().position(|title| title == "Add to Sidebar").expect("Add to Sidebar line");
+    let slots = crate::context_menu::slots_for(crate::context_menu::MenuKind::Items, false);
+    let line = slots.iter().position(|slot| *slot == Some(CommandId::AddToSidebar)).unwrap();
+    assert!(index <= line, "separators count in the index, titles alone do not: {index} {line}");
+    let pane = view.read_with(&cx, |w, _| w.pane().clone());
+    cx.update(|window, cx| pane.update(cx, |pane, cx| pane.choose_context_item(Some(line), window, cx)));
+    settle(&view, &mut cx);
+    assert!(sidebar_paths(&cx).contains(&root.join("alpha")), "the choice after the missing group ran Add to Sidebar");
+
+    // An iCloud row: the group is there.
+    click_selector(&mut cx, "row-notes.txt");
+    effect_calls(&mut cx);
+    let at = row_center(&mut cx, "row-notes.txt");
+    right_click(&mut cx, at);
+    cx.run_until_parked();
+    let titles = menu_titles(&effect_calls(&mut cx));
+    assert!(group.iter().all(|line| titles.contains(&line.to_string())), "{titles:?}");
+}
+
+#[gpui::test]
+fn remove_download_is_off_for_kept_items_and_the_palette_says_why(cx: &mut TestAppContext) {
+    use crow_fs::CloudStatus;
+    let root = fixture("cloud-kept-remove");
+    let note = root.join("notes.txt");
+    let prepared = note.clone();
+    let (view, mut cx) = open_with_before(cx, &root, Default::default(), move |cx| {
+        crate::cloud_status::set_test_status(cx, prepared.clone(), CloudStatus::Downloaded);
+        cx.global::<crate::cloud_status::TestPins>().set(&prepared, true);
+    });
+    wait_for_cloud(&mut cx, &note, CloudStatus::Downloaded);
+    click_selector(&mut cx, "row-notes.txt");
+    let recorder = cx.update(|_, cx| crate::cloud_commands::recorder(cx));
+    cx.run_until_parked();
+    effect_calls(&mut cx);
+    let at = row_center(&mut cx, "row-notes.txt");
+    right_click(&mut cx, at);
+    cx.run_until_parked();
+    let calls = effect_calls(&mut cx);
+    assert_eq!(menu_line_enabled(&calls, "Remove Download"), Some(false), "{calls:?}");
+    assert_eq!(menu_line_checked(&calls, "Keep Downloaded"), Some(true));
+
+    cx.simulate_keystrokes("cmd-k");
+    cx.simulate_input(">remove download");
+    settle(&view, &mut cx);
+    cx.simulate_keystrokes("enter");
+    settle(&view, &mut cx);
+    assert!(recorder.calls.lock().unwrap().is_empty(), "nothing is evicted");
+    let message = cx.read(|cx| cx.global::<Operations>().message.as_ref().map(|(text, _)| text.to_string()));
+    assert_eq!(message.as_deref(), Some("Kept downloaded: turn off Keep Downloaded first"));
+}
+
+#[gpui::test]
+fn a_folder_download_line_ends_when_nothing_is_downloading_any_more(cx: &mut TestAppContext) {
+    use crow_fs::CloudStatus;
+    let root = fixture("cloud-folder-idle");
+    let folder = root.join("alpha");
+    let prepared = folder.clone();
+    let (view, mut cx) = open_with_before(cx, &root, Default::default(), move |cx| {
+        crate::cloud_status::set_test_status(cx, prepared, CloudStatus::Downloaded);
+    });
+    wait_for_cloud(&mut cx, &folder, CloudStatus::Downloaded);
+    let recorder = cx.update(|_, cx| crate::cloud_commands::recorder(cx));
+    *recorder.placeholders.lock().unwrap() = vec![folder.join("a.bin"), folder.join("b.bin")];
+    click_selector(&mut cx, "row-alpha");
+    cx.simulate_keystrokes("cmd-k");
+    cx.simulate_input(">download now");
+    settle(&view, &mut cx);
+    cx.simulate_keystrokes("enter");
+    settle(&view, &mut cx);
+    // Nothing reports Downloading, but the first seconds are not judged.
+    *recorder.active.lock().unwrap() = Some(false);
+    cx.executor().advance_clock(Duration::from_millis(2500));
+    cx.run_until_parked();
+    cx.update(|_, cx| assert_eq!(crate::cloud_commands::downloading(cx), Some(2)));
+    // Past the grace, two idle polls in a row end the job, without any message.
+    cx.executor().advance_clock(Duration::from_secs(6));
+    cx.run_until_parked();
+    cx.update(|_, cx| assert_eq!(crate::cloud_commands::downloading(cx), None));
+    let message = cx.read(|cx| cx.global::<Operations>().message.clone());
+    assert!(message.is_none_or(|(text, _)| !text.contains("offline")), "no stall wording");
+}
+
+#[gpui::test]
+fn a_folder_download_shows_its_count_in_the_bottom_bar_until_the_files_are_in(cx: &mut TestAppContext) {
+    use crow_fs::CloudStatus;
+    let root = fixture("cloud-folder-bar");
+    let folder = root.join("alpha");
+    let prepared = folder.clone();
+    let (view, mut cx) = open_with_before(cx, &root, Default::default(), move |cx| {
+        crate::cloud_status::set_test_status(cx, prepared, CloudStatus::Downloaded);
+    });
+    wait_for_cloud(&mut cx, &folder, CloudStatus::Downloaded);
+    let recorder = cx.update(|_, cx| crate::cloud_commands::recorder(cx));
+    *recorder.placeholders.lock().unwrap() = vec![folder.join("a.bin"), folder.join("b.bin"), folder.join("c.bin")];
+    click_selector(&mut cx, "row-alpha");
+    cx.simulate_keystrokes("cmd-k");
+    cx.simulate_input(">download now");
+    settle(&view, &mut cx);
+    cx.simulate_keystrokes("enter");
+    settle(&view, &mut cx);
+    assert_eq!(recorder.calls.lock().unwrap().len(), 3);
+    assert!(cx.debug_bounds("bar-downloading").is_none(), "a quick download never shows the line");
+
+    cx.executor().advance_clock(Duration::from_millis(400));
+    cx.run_until_parked();
+    settle(&view, &mut cx);
+    assert!(cx.debug_bounds("bar-downloading").is_some(), "after the short delay the line shows");
+    assert_eq!(crate::bottom_bar::downloading_label(3).as_ref(), "Downloading 3 items");
+    cx.update(|_, cx| assert_eq!(crate::cloud_commands::downloading(cx), Some(3)));
+
+    // The count follows the files as they arrive.
+    *recorder.remaining.lock().unwrap() = Some(1);
+    cx.executor().advance_clock(Duration::from_millis(1100));
+    cx.run_until_parked();
+    cx.update(|_, cx| assert_eq!(crate::cloud_commands::downloading(cx), Some(1)));
+    assert_eq!(crate::bottom_bar::downloading_label(1).as_ref(), "Downloading 1 item");
+
+    // Everything in: the line goes away.
+    *recorder.remaining.lock().unwrap() = Some(0);
+    cx.executor().advance_clock(Duration::from_millis(1100));
+    cx.run_until_parked();
+    settle(&view, &mut cx);
+    cx.update(|_, cx| assert_eq!(crate::cloud_commands::downloading(cx), None));
+    assert!(cx.debug_bounds("bar-downloading").is_none());
+}
+
 #[gpui::test]
 fn info_file_shows_its_size(cx: &mut TestAppContext) {
     let root = fixture("info-file");
@@ -15501,7 +16085,8 @@ fn open_menu(view: &Entity<CrowWindow>, cx: &VisualTestContext) -> Option<crate:
 /// Pick the menu line running `id`, as a click on it would.
 fn choose(view: &Entity<CrowWindow>, cx: &mut VisualTestContext, id: CommandId) {
     let kind = open_menu(view, cx).expect("a menu is open");
-    let ix = crate::context_menu::slots(kind).iter().position(|slot| *slot == Some(id)).expect("in the menu");
+    let ix =
+        crate::context_menu::slots_for(kind, false).iter().position(|slot| *slot == Some(id)).expect("in the menu");
     let pane = pane(view, cx);
     pane.update_in(cx, |p, window, cx| p.choose_context_item(Some(ix), window, cx));
     cx.run_until_parked();
@@ -15648,7 +16233,7 @@ fn context_menu_lines_use_the_menu_bar_names_and_keys(cx: &mut TestAppContext) {
     let root = fixture("context-lines");
     let (view, mut cx) = open(cx, &root);
     let line = |cx: &mut VisualTestContext, title: &str| {
-        let state = MenuState { selected: 1, selected_folders: 0, can_paste: false };
+        let state = MenuState { selected: 1, selected_folders: 0, can_paste: false, ..MenuState::default() };
         cx.update(|_, cx| entries(MenuKind::Items, state, crate::keys::KeyScope::List, cx))
             .into_iter()
             .find(|entry| matches!(entry, ContextMenuEntry::Item { title: t, .. } if t == title))
@@ -15661,27 +16246,48 @@ fn context_menu_lines_use_the_menu_bar_names_and_keys(cx: &mut TestAppContext) {
         ContextMenuEntry::Item {
             title: "Move to Trash".into(),
             shortcut: shortcut("backspace", true, false),
-            enabled: true
+            enabled: true,
+            checked: false
         }
     );
     assert_eq!(
         line(&mut cx, "Paste"),
-        ContextMenuEntry::Item { title: "Paste".into(), shortcut: shortcut("v", true, false), enabled: false },
+        ContextMenuEntry::Item {
+            title: "Paste".into(),
+            shortcut: shortcut("v", true, false),
+            enabled: false,
+            checked: false
+        },
         "nothing to paste"
     );
     assert_eq!(
         line(&mut cx, "Copy Path"),
-        ContextMenuEntry::Item { title: "Copy Path".into(), shortcut: shortcut("c", true, true), enabled: true }
+        ContextMenuEntry::Item {
+            title: "Copy Path".into(),
+            shortcut: shortcut("c", true, true),
+            enabled: true,
+            checked: false
+        }
     );
     assert_eq!(
         line(&mut cx, "Show Info"),
-        ContextMenuEntry::Item { title: "Show Info".into(), shortcut: shortcut("i", true, false), enabled: true }
+        ContextMenuEntry::Item {
+            title: "Show Info".into(),
+            shortcut: shortcut("i", true, false),
+            enabled: true,
+            checked: false
+        }
     );
     // The Vim layer's `y y` can't be shown in a native menu; ⌘C still is.
     use_vim(&view, &mut cx);
     assert_eq!(
         line(&mut cx, "Copy"),
-        ContextMenuEntry::Item { title: "Copy".into(), shortcut: shortcut("c", true, false), enabled: true }
+        ContextMenuEntry::Item {
+            title: "Copy".into(),
+            shortcut: shortcut("c", true, false),
+            enabled: true,
+            checked: false
+        }
     );
 }
 
@@ -16608,11 +17214,13 @@ fn the_fuzz_jail_refuses_operations_outside_the_tree(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn fuzzed_right_click_runs_the_chosen_item(cx: &mut TestAppContext) {
-    use crate::context_menu::{MenuKind, slots};
+    use crate::context_menu::MenuKind;
     use crate::fuzz::Step;
     use crate::palette::CommandId;
     let tree = fuzz_tree("fuzz-menu", 40);
-    let trash = slots(MenuKind::Items).iter().position(|slot| *slot == Some(CommandId::MoveToTrash));
+    let trash = crate::context_menu::slots_for(MenuKind::Items, false)
+        .iter()
+        .position(|slot| *slot == Some(CommandId::MoveToTrash));
     let found = replay(
         cx,
         &tree,

@@ -2424,6 +2424,7 @@ impl SearchView {
                 title,
                 shortcut: None,
                 enabled: true,
+                checked: false,
             }));
         }
         self.menu = Some(ix);

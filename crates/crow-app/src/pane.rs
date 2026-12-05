@@ -34,10 +34,11 @@ use gpui::{
 };
 
 use crate::actions::{
-    BeginJump, BeginMark, ChooseTags, ClearFilter, CopyFiles, CopyPath, CutFiles, DeletePermanently, Duplicate,
-    EnterRow, ExtendDown, ExtendToFirst, ExtendToLast, ExtendUp, FilterFocusField, FilterFocusResults, MoveDown,
-    MoveLeft, MoveRight, MoveToFirst, MoveToLast, MoveToTrash, MoveUp, NewFile, NewFolder, OpenSelection, OpenTerminal,
-    PasteFiles, PasteMoveFiles, QuickLook, Rename, SelectAll, ShowInFinder, StartFilter,
+    BeginJump, BeginMark, ChooseTags, ClearFilter, CopyFiles, CopyPath, CutFiles, DeletePermanently, DownloadNow,
+    Duplicate, EnterRow, ExtendDown, ExtendToFirst, ExtendToLast, ExtendUp, FilterFocusField, FilterFocusResults,
+    KeepDownloaded, MoveDown, MoveLeft, MoveRight, MoveToFirst, MoveToLast, MoveToTrash, MoveUp, NewFile, NewFolder,
+    OpenSelection, OpenTerminal, PasteFiles, PasteMoveFiles, QuickLook, RemoveDownload, Rename, SelectAll,
+    ShowInFinder, StartFilter,
 };
 use crate::chrome::with_tooltip;
 use crate::cloud_status::{self, CloudSource, CloudStatusService};
@@ -541,6 +542,8 @@ pub struct Pane {
     context_menu_plugins: Vec<crate::actions::PluginCommand>,
     /// The folder the menu's "Review Git Changes…" line is for, when it has one.
     context_menu_git: Option<PathBuf>,
+    /// The open menu was built with the iCloud group (see `context_menu::slots_for`).
+    context_menu_cloud: bool,
     /// The last selection signature announced to plugin hooks, per column.
     plugin_selection: HashMap<usize, u64>,
     /// The focused surface whose plugin scope was last announced.
@@ -723,6 +726,7 @@ impl Pane {
             context_menu: None,
             context_menu_plugins: Vec::new(),
             context_menu_git: None,
+            context_menu_cloud: false,
             plugin_selection: HashMap::new(),
             plugin_scope: None,
             sidebar_walk: false,
@@ -1851,6 +1855,9 @@ impl Pane {
             CommandId::CopyPath => self.copy_path(&CopyPath, window, cx),
             CommandId::ShowInFinder => self.show_in_finder(&ShowInFinder, window, cx),
             CommandId::OpenTerminal => self.open_terminal(&OpenTerminal, window, cx),
+            CommandId::DownloadNow => self.download_now(&DownloadNow, window, cx),
+            CommandId::RemoveDownload => self.remove_download(&RemoveDownload, window, cx),
+            CommandId::KeepDownloaded => self.keep_downloaded(&KeepDownloaded, window, cx),
             CommandId::SelectAll => self.select_all(&SelectAll, window, cx),
             CommandId::ExtendSelectionToStart => self.extend_to_first(&ExtendToFirst, window, cx),
             CommandId::ExtendSelectionToEnd => self.extend_to_last(&ExtendToLast, window, cx),
@@ -3309,7 +3316,54 @@ impl Pane {
     pub fn menu_state(&self, cx: &gpui::App) -> MenuState {
         let folder = self.focused_folder().read(cx);
         let (_, selected_folders) = folder.selected_bytes();
-        MenuState { selected: folder.selected_count(), selected_folders, ..self.folder_menu_state(true, cx) }
+        let cloud = self.cloud_commands(cx);
+        MenuState {
+            selected: folder.selected_count(),
+            selected_folders,
+            can_download: cloud.download_now,
+            can_remove_download: cloud.remove_download,
+            can_keep: cloud.keep_downloaded,
+            kept: cloud.kept,
+            ..self.folder_menu_state(true, cx)
+        }
+    }
+
+    /// Which iCloud commands the selection offers, from the cached statuses.
+    pub fn cloud_commands(&self, cx: &gpui::App) -> crow_fs::CloudCommands {
+        let items: Vec<(PathBuf, bool)> = self.selected_entries(cx).iter().cloned().collect();
+        crate::cloud_commands::available(&items, cx)
+    }
+
+    fn download_now(&mut self, _: &DownloadNow, _: &mut Window, cx: &mut Context<Self>) {
+        self.run_cloud_command(crow_fs::CloudAction::Download, cx);
+    }
+
+    fn remove_download(&mut self, _: &RemoveDownload, _: &mut Window, cx: &mut Context<Self>) {
+        self.run_cloud_command(crow_fs::CloudAction::RemoveDownload, cx);
+    }
+
+    /// A toggle: it keeps the selection downloaded, or lets go when every item is already kept.
+    fn keep_downloaded(&mut self, _: &KeepDownloaded, _: &mut Window, cx: &mut Context<Self>) {
+        let action = if self.cloud_commands(cx).kept { crow_fs::CloudAction::Unpin } else { crow_fs::CloudAction::Pin };
+        self.run_cloud_command(action, cx);
+    }
+
+    /// Download Now / Remove Download on the selection. The keys and the menu bar
+    /// only reach this when the selection offers it (the listener isn't there
+    /// otherwise); the palette always does, so it says why nothing happened.
+    fn run_cloud_command(&mut self, action: crow_fs::CloudAction, cx: &mut Context<Self>) {
+        let items: Vec<(PathBuf, bool)> = self.selected_entries(cx).iter().cloned().collect();
+        if crate::cloud_commands::run(action, items, cx) == 0 {
+            let text = match action {
+                crow_fs::CloudAction::Download => "Nothing selected needs downloading from iCloud",
+                crow_fs::CloudAction::RemoveDownload if self.cloud_commands(cx).remove_blocked_by_keep => {
+                    "Kept downloaded: turn off Keep Downloaded first"
+                }
+                crow_fs::CloudAction::RemoveDownload => "Nothing selected has a downloaded iCloud copy to remove",
+                crow_fs::CloudAction::Pin | crow_fs::CloudAction::Unpin => "Nothing selected is in iCloud",
+            };
+            crate::operations::message(text, false, cx);
+        }
     }
 
     /// The folder menu's state (⌃⌘M, the toolbar and its pins): it acts on one
@@ -3320,6 +3374,7 @@ impl Pane {
             selected: 0,
             selected_folders: 0,
             can_paste: paste && !crate::operations::pasteboard_paths(cx).0.is_empty(),
+            ..MenuState::default()
         }
     }
 
@@ -3354,6 +3409,7 @@ impl Pane {
                 title: crate::context_menu::title(review).to_owned(),
                 shortcut: None,
                 enabled: true,
+                checked: false,
             });
         }
         if !plugins.is_empty() {
@@ -3361,9 +3417,11 @@ impl Pane {
                 title,
                 shortcut: None,
                 enabled: true,
+                checked: false,
             }));
         }
         self.context_menu = Some(kind);
+        self.context_menu_cloud = state.has_cloud();
         let (sender, receiver) = futures::channel::oneshot::channel();
         // Off the main thread (tests) the recorder answers at once; in the app the
         // native menu calls back when it closes.
@@ -3702,7 +3760,8 @@ impl Pane {
     /// The menu closed, with the item at `chosen` picked (an index into its slots), or none.
     fn context_menu_closed(&mut self, chosen: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(kind) = self.context_menu.take() else { return };
-        let builtins = crate::context_menu::slots(kind).len();
+        let slots = crate::context_menu::slots_for(kind, self.context_menu_cloud);
+        let builtins = slots.len();
         let git = self.context_menu_git.take();
         let after_builtins = builtins + 1 + usize::from(git.is_some());
         let plugin = chosen
@@ -3721,7 +3780,7 @@ impl Pane {
             window.dispatch_action(Box::new(action), cx);
             return;
         }
-        let Some(id) = chosen.and_then(|ix| crate::context_menu::slots(kind).get(ix).copied().flatten()) else {
+        let Some(id) = chosen.and_then(|ix| slots.get(ix).copied().flatten()) else {
             return;
         };
         window.dispatch_action(crate::context_menu::command(id).action.boxed_clone(), cx);
@@ -6448,6 +6507,7 @@ impl Render for Pane {
         let glide = mode == Effective::Full && self.view_motion.is_none() && self.focus.is_focused(window);
         // The field is inside the list now: while it has focus, the list's actions must be
         // off the focus path so AppKit's menu equivalents let those keys through.
+        let cloud = self.cloud_commands(cx);
         let filter_focused = self
             .filtering
             .as_ref()
@@ -6646,6 +6706,9 @@ impl Render for Pane {
                     .on_action(cx.listener(Self::copy_path))
                     .on_action(cx.listener(Self::show_in_finder))
                     .on_action(cx.listener(Self::open_terminal))
+                    .when(cloud.download_now, |list| list.on_action(cx.listener(Self::download_now)))
+                    .when(cloud.remove_download, |list| list.on_action(cx.listener(Self::remove_download)))
+                    .when(cloud.keep_downloaded, |list| list.on_action(cx.listener(Self::keep_downloaded)))
                     .on_action(cx.listener(Self::begin_mark))
                     .on_action(cx.listener(Self::begin_jump))
                     .on_action(cx.listener(Self::start_filter))

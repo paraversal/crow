@@ -36,6 +36,10 @@ const ITEMS: &[Slot] = &[
     Some(CommandId::ShowInFinder),
     Some(CommandId::OpenTerminal),
     None,
+    Some(CommandId::DownloadNow),
+    Some(CommandId::RemoveDownload),
+    Some(CommandId::KeepDownloaded),
+    None,
     // New items always land in the shown folder, as Finder's New Folder does,
     // even when the row under the pointer is a folder (F7.2).
     Some(CommandId::NewFolder),
@@ -64,12 +68,51 @@ pub fn slots(kind: MenuKind) -> &'static [Slot] {
     }
 }
 
+/// The slots of `kind` for a menu on a selection that has an iCloud item (`cloud`) or
+/// not. Without one the iCloud group and its separator are left out, so a local
+/// file's menu has no greyed iCloud lines. The menu's lines and the chosen index
+/// both go through this, so they agree.
+pub fn slots_for(kind: MenuKind, cloud: bool) -> Vec<Slot> {
+    let all = slots(kind);
+    let is_cloud = |slot: &Slot| {
+        matches!(slot, Some(CommandId::DownloadNow | CommandId::RemoveDownload | CommandId::KeepDownloaded))
+    };
+    let mut out = Vec::with_capacity(all.len());
+    let mut skip_separator = false;
+    for slot in all {
+        if !cloud && is_cloud(slot) {
+            skip_separator = true;
+        } else if !cloud && skip_separator && slot.is_none() {
+            skip_separator = false;
+        } else {
+            skip_separator = false;
+            out.push(*slot);
+        }
+    }
+    out
+}
+
 /// What decides which items can act right now.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct MenuState {
     pub selected: usize,
     pub selected_folders: usize,
     pub can_paste: bool,
+    /// The selection holds an iCloud item that Download Now applies to.
+    pub can_download: bool,
+    /// The selection holds an iCloud item that Remove Download applies to.
+    pub can_remove_download: bool,
+    /// Keep Downloaded applies to the selection.
+    pub can_keep: bool,
+    /// Every iCloud item selected is already kept: the line shows checked.
+    pub kept: bool,
+}
+
+impl MenuState {
+    /// The selection holds an iCloud item: the iCloud group is in the menu.
+    pub fn has_cloud(self) -> bool {
+        self.can_keep
+    }
 }
 
 pub fn enabled(id: CommandId, state: MenuState) -> bool {
@@ -81,6 +124,9 @@ pub fn enabled(id: CommandId, state: MenuState) -> bool {
         CommandId::AddToSidebar => state.selected_folders > 0,
         // One row has a folder (a file's parent); a multi-selection has no "here".
         CommandId::OpenTerminal => state.selected <= 1,
+        CommandId::DownloadNow => state.can_download,
+        CommandId::RemoveDownload => state.can_remove_download,
+        CommandId::KeepDownloaded => state.can_keep,
         _ => true,
     }
 }
@@ -96,7 +142,7 @@ pub fn title(command: &Command) -> &'static str {
 
 /// The native menu's lines for `kind`.
 pub fn entries(kind: MenuKind, state: MenuState, scope: KeyScope, cx: &App) -> Vec<ContextMenuEntry> {
-    slots(kind)
+    slots_for(kind, state.has_cloud())
         .iter()
         .map(|slot| match slot {
             None => ContextMenuEntry::Separator,
@@ -106,6 +152,7 @@ pub fn entries(kind: MenuKind, state: MenuState, scope: KeyScope, cx: &App) -> V
                     title: title(command).to_owned(),
                     shortcut: shortcut(command, scope, cx),
                     enabled: enabled(*id, state),
+                    checked: *id == CommandId::KeepDownloaded && state.kept,
                 }
             }
         })
@@ -117,6 +164,8 @@ pub fn entries(kind: MenuKind, state: MenuState, scope: KeyScope, cx: &App) -> V
 pub enum SidebarMenuKind {
     Favorite,
     Recent,
+    /// The iCloud Drive row.
+    ICloud,
     Volume,
     Plugin,
     SavedQuery,
@@ -152,6 +201,16 @@ const SIDEBAR_RECENT: &[TitledSlot] = &[
     Some((CommandId::RemoveFromSidebar, Some("Remove from Recent"))),
 ];
 
+const SIDEBAR_ICLOUD: &[TitledSlot] = &[
+    Some((CommandId::Open, None)),
+    Some((CommandId::NewTab, Some("Open in New Tab"))),
+    None,
+    Some((CommandId::CopyPath, None)),
+    Some((CommandId::ShowInFinder, None)),
+    None,
+    Some((CommandId::AddToSidebar, None)),
+];
+
 const SIDEBAR_VOLUME: &[TitledSlot] = &[
     Some((CommandId::Open, None)),
     Some((CommandId::NewTab, Some("Open in New Tab"))),
@@ -185,6 +244,7 @@ pub fn sidebar_slots(kind: SidebarMenuKind) -> &'static [TitledSlot] {
     match kind {
         SidebarMenuKind::Favorite => SIDEBAR_FAVORITE,
         SidebarMenuKind::Recent => SIDEBAR_RECENT,
+        SidebarMenuKind::ICloud => SIDEBAR_ICLOUD,
         SidebarMenuKind::Volume => SIDEBAR_VOLUME,
         SidebarMenuKind::Plugin => SIDEBAR_PLUGIN,
         SidebarMenuKind::SavedQuery => SIDEBAR_SAVED_QUERY,
@@ -226,6 +286,7 @@ pub fn sidebar_entries(kind: SidebarMenuKind, state: SidebarMenuState, cx: &App)
                     title: own_title.unwrap_or_else(|| title(command)).to_owned(),
                     shortcut: row_key.then(|| shortcut(command, KeyScope::Sidebar, cx)).flatten(),
                     enabled: sidebar_enabled(*id, state),
+                    checked: false,
                 }
             }
         })
@@ -339,6 +400,7 @@ pub fn path_entries(slots: &[TitledSlot], shown: bool, can_paste: bool, cx: &App
                         CommandId::Paste => can_paste,
                         _ => true,
                     },
+                    checked: false,
                 }
             }
         })
@@ -376,6 +438,7 @@ pub fn search_entries(cx: &App) -> Vec<ContextMenuEntry> {
                     title: own_title.unwrap_or_else(|| title(command)).to_owned(),
                     shortcut: shortcut(command, KeyScope::SearchResults, cx),
                     enabled: true,
+                    checked: false,
                 }
             }
         })
@@ -425,8 +488,33 @@ mod tests {
     }
 
     #[test]
+    fn the_icloud_group_is_left_out_without_an_icloud_item_and_indexes_follow() {
+        let cloud = [CommandId::DownloadNow, CommandId::RemoveDownload, CommandId::KeepDownloaded];
+        let with = slots_for(MenuKind::Items, true);
+        let without = slots_for(MenuKind::Items, false);
+        assert_eq!(with, slots(MenuKind::Items), "an iCloud selection gets every line");
+        assert!(cloud.iter().all(|id| with.contains(&Some(*id))));
+        assert!(cloud.iter().all(|id| !without.contains(&Some(*id))));
+        assert_eq!(without.len(), with.len() - 4, "three lines and one separator");
+        assert!(!without.windows(2).any(|pair| pair[0].is_none() && pair[1].is_none()), "no doubled separator");
+        // The lines after the group move up; the same index still names the same command.
+        let position = |slots: &[Slot], id| slots.iter().position(|slot| *slot == Some(id));
+        assert_eq!(
+            position(&with, CommandId::NewFolder).unwrap() - 4,
+            position(&without, CommandId::NewFolder).unwrap()
+        );
+        assert_eq!(
+            position(&with, CommandId::MoveToTrash).unwrap() - 4,
+            position(&without, CommandId::MoveToTrash).unwrap()
+        );
+        assert_eq!(slots_for(MenuKind::Folder, false), slots(MenuKind::Folder));
+    }
+
+    #[test]
     fn sidebar_menus_are_registered_commands_without_doubled_separators() {
-        for kind in [SidebarMenuKind::Favorite, SidebarMenuKind::Recent, SidebarMenuKind::Volume] {
+        for kind in
+            [SidebarMenuKind::Favorite, SidebarMenuKind::Recent, SidebarMenuKind::ICloud, SidebarMenuKind::Volume]
+        {
             let slots = sidebar_slots(kind);
             assert!(slots.first().is_some_and(Option::is_some) && slots.last().is_some_and(Option::is_some));
             assert!(!slots.windows(2).any(|pair| pair[0].is_none() && pair[1].is_none()));
@@ -442,11 +530,11 @@ mod tests {
 
     #[test]
     fn items_that_cannot_act_are_disabled() {
-        let one_file = MenuState { selected: 1, selected_folders: 0, can_paste: false };
+        let one_file = MenuState { selected: 1, selected_folders: 0, can_paste: false, ..MenuState::default() };
         assert!(!enabled(CommandId::Paste, one_file));
         assert!(!enabled(CommandId::AddToSidebar, one_file));
         assert!(enabled(CommandId::Rename, one_file));
-        let two = MenuState { selected: 2, selected_folders: 1, can_paste: true };
+        let two = MenuState { selected: 2, selected_folders: 1, can_paste: true, ..MenuState::default() };
         assert!(enabled(CommandId::Paste, two));
         assert!(enabled(CommandId::AddToSidebar, two));
         assert!(enabled(CommandId::Rename, two), "two or more open batch rename");

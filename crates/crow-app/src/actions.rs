@@ -111,6 +111,12 @@ actions!(
         PasteMoveFiles,
         CopyPath,
         ShowInFinder,
+        /// iCloud: ask the system to fetch the selected items (folders: every file below).
+        DownloadNow,
+        /// iCloud: keep the selected items downloaded (a toggle: it turns the mark off when every item has it).
+        KeepDownloaded,
+        /// iCloud: drop the local copy of the selected items; they stay in iCloud.
+        RemoveDownload,
         /// Open the selected row's folder (or the shown folder) in the terminal.
         OpenTerminal,
         Undo,

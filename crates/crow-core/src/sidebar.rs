@@ -46,11 +46,14 @@ show = true
 # tags from Spotlight; Finder's unused list is private). Case-sensitive.
 # pinned_tags = ["Work", "review"]
 
-# Optional section layout. `tags`, `saved-queries`, `recent` and `locations` are
-# built-ins; a plugin section uses its exact package ID. Unlisted sections follow
-# in the usual order.
+# Optional section layout. `favorites` (all the [[group]]s above, together),
+# `icloud`, `tags`, `saved-queries`, `recent` and `locations` are built-ins; a
+# plugin section uses its exact package ID. Unlisted sections follow in the usual
+# order, and `favorites` stays first unless you list it. `icloud` (iCloud Drive)
+# shows only while iCloud Drive is on; `[section.icloud]` with `show = false`
+# hides it.
 # [sections]
-# order = ["tags", "saved-queries", "recent", "example.p1b-fixture.folders", "locations"]
+# order = ["icloud", "favorites", "tags", "saved-queries", "recent", "example.p1b-fixture.folders", "locations"]
 #
 # [section."example.p1b-fixture.folders"]
 # show = true
@@ -135,7 +138,9 @@ pub struct SectionConfig {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct SectionsConfig {
-    /// Section IDs in display order. Built-ins are `recent` and `locations`;
+    /// Section IDs in display order. Built-ins are `favorites` (every favorites group
+    /// as one block, first unless listed), `icloud`, `tags`, `saved-queries`,
+    /// `recent` and `locations`;
     /// plugin sections use their fully qualified ExtensionId.
     pub order: Vec<String>,
 }
@@ -275,6 +280,31 @@ impl SidebarConfig {
         self.section.get(id).cloned().unwrap_or_default()
     }
 
+    /// Every section id in display order: the favorites block first unless the
+    /// configured order places it, then the configured order, then the other
+    /// built-ins that are not listed (iCloud, Tags, Saved Queries, Recent,
+    /// Locations), then `others` (plugin sections) in the order given.
+    pub fn section_order(&self, others: &[String]) -> Vec<String> {
+        let mut order: Vec<String> = Vec::new();
+        // Unless the order places the favorites block, it stays first, as it always was.
+        if !self.sections.order.iter().any(|id| id == "favorites") {
+            order.push("favorites".to_owned());
+        }
+        for id in self
+            .sections
+            .order
+            .iter()
+            .map(String::as_str)
+            .chain(BUILTIN_SECTIONS)
+            .chain(others.iter().map(String::as_str))
+        {
+            if !order.iter().any(|seen| seen == id) {
+                order.push(id.to_owned());
+            }
+        }
+        order
+    }
+
     pub fn section_shown(&self, id: &str) -> bool {
         self.section(id).show.unwrap_or(true)
     }
@@ -347,8 +377,11 @@ impl SidebarConfig {
     }
 }
 
+/// The built-in sections after the favorites groups, in their default order.
+pub const BUILTIN_SECTIONS: [&str; 6] = ["favorites", "icloud", "tags", "saved-queries", "recent", "locations"];
+
 fn valid_section_id(id: &str) -> bool {
-    if id == "recent" || id == "locations" || id == "saved-queries" || id == "tags" {
+    if BUILTIN_SECTIONS.contains(&id) {
         return true;
     }
     let Some((plugin, local)) = id.rsplit_once('.') else { return false };
@@ -683,6 +716,42 @@ mod tests {
         assert_eq!(c.recent, RecentConfig::default());
         let favorites = c.favorites(Path::new(HOME));
         assert_eq!(favorites[0].1[1].path, PathBuf::from("/Users/me/Desktop"));
+    }
+
+    #[test]
+    fn the_icloud_section_sits_after_favorites_unless_ordered_or_hidden() {
+        let plugin = vec!["example.p1b-fixture.folders".to_owned()];
+        let default = SidebarConfig::parse(DEFAULT_SIDEBAR).unwrap();
+        assert_eq!(
+            default.section_order(&plugin),
+            ["favorites", "icloud", "tags", "saved-queries", "recent", "locations", "example.p1b-fixture.folders"]
+        );
+        assert!(default.section_shown("icloud"));
+        let ordered = SidebarConfig::parse("[sections]\norder = [\"recent\", \"icloud\"]\n").unwrap();
+        assert_eq!(
+            ordered.section_order(&[]),
+            ["favorites", "recent", "icloud", "tags", "saved-queries", "locations"],
+            "favorites stay first; listed sections next, the rest in the usual order, nothing twice"
+        );
+        // Favorites move as one block: first, in the middle, last, or unlisted (first).
+        let at =
+            |order: &str| SidebarConfig::parse(&format!("[sections]\norder = [{order}]\n")).unwrap().section_order(&[]);
+        assert_eq!(
+            at("\"favorites\", \"recent\""),
+            ["favorites", "recent", "icloud", "tags", "saved-queries", "locations"]
+        );
+        assert_eq!(
+            at("\"icloud\", \"favorites\", \"recent\""),
+            ["icloud", "favorites", "recent", "tags", "saved-queries", "locations"]
+        );
+        assert_eq!(
+            at("\"recent\", \"favorites\""),
+            ["recent", "favorites", "icloud", "tags", "saved-queries", "locations"]
+        );
+        assert_eq!(at("\"recent\""), ["favorites", "recent", "icloud", "tags", "saved-queries", "locations"]);
+        let hidden = SidebarConfig::parse("[section.icloud]\nshow = false\ncollapsed = true\n").unwrap();
+        assert!(!hidden.section_shown("icloud"));
+        assert!(hidden.section_collapsed("icloud"));
     }
 
     #[test]

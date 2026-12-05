@@ -27,6 +27,7 @@ mod bottom_bar;
 mod bundled_grant;
 mod chrome;
 mod clock;
+mod cloud_commands;
 mod cloud_status;
 #[cfg(any(test, feature = "component-shots"))]
 mod component_shot;

@@ -121,6 +121,9 @@ pub struct Ui {
     /// More of the same ranking for the command palette (favorites included).
     pub palette_recents: Vec<PathBuf>,
     pub volumes: Vec<crow_macos::Volume>,
+    /// The iCloud Drive folder, while it exists (checked in the background); the
+    /// sidebar hides its iCloud section without it.
+    pub icloud: Option<PathBuf>,
     /// Sidebar rows whose path is a symlink, filled by the Recent refresh.
     pub aliases: HashSet<PathBuf>,
     /// Latest background refresh of Recent / volumes; an older reply that lands
@@ -247,6 +250,7 @@ impl Ui {
             shelf,
             palette_recents: Vec::new(),
             volumes: Vec::new(),
+            icloud: None,
             aliases: HashSet::new(),
             recent_refresh: 0,
             volumes_refresh: 0,
@@ -572,6 +576,7 @@ pub fn init_at(cx: &mut App, config_dir: PathBuf, state_dir: PathBuf, home: Path
     });
 
     refresh_volumes(cx);
+    refresh_icloud(cx);
     load_zoxide(cx);
     // Polling keeps every reload on the main thread; 100 ms doubles as the debounce.
     cx.spawn(async move |cx| {
@@ -585,6 +590,7 @@ pub fn init_at(cx: &mut App, config_dir: PathBuf, state_dir: PathBuf, home: Path
                 poll(cx);
                 if minute {
                     refresh_volumes(cx);
+                    refresh_icloud(cx);
                 }
             });
         }
@@ -752,6 +758,7 @@ fn poll(cx: &mut App) {
     }
     if mounts_changed {
         refresh_volumes(cx);
+        refresh_icloud(cx);
     }
 }
 
@@ -900,6 +907,7 @@ fn apply_loaded_config(loaded: LoadedConfig, cx: &mut App) {
     }
     if sidebar {
         refresh_recent(cx);
+        refresh_icloud(cx);
     }
     if settings {
         // The theme id may have changed; `reload_theme` reads the settings applied just now.
@@ -1595,6 +1603,30 @@ fn load_zoxide(cx: &mut App) {
         cx.update(|cx| {
             cx.global_mut::<Ui>().zoxide = zoxide;
             refresh_recent(cx);
+        });
+    })
+    .detach();
+}
+
+/// Look for the iCloud Drive folder off the main thread. Tests (no watchers) set
+/// `Ui::icloud` themselves.
+pub fn refresh_icloud(cx: &mut App) {
+    if cx.try_global::<Watchers>().is_none() {
+        return;
+    }
+    let folder = crow_fs::icloud_drive(&cx.global::<Ui>().home);
+    let task = cx.background_spawn(async move {
+        // io-ok: a background stat; a folder that is not there means iCloud Drive is off.
+        std::fs::metadata(&folder).is_ok_and(|meta| meta.is_dir()).then_some(folder)
+    });
+    cx.spawn(async move |cx| {
+        let found = task.await;
+        cx.update(|cx| {
+            let ui = cx.global_mut::<Ui>();
+            if ui.icloud != found {
+                ui.icloud = found;
+                cx.refresh_windows();
+            }
         });
     })
     .detach();

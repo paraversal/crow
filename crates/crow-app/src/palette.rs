@@ -12,14 +12,15 @@ use gpui::{Action, SharedString};
 
 use crate::actions::{
     Acknowledgements, AddToShelf, AddToSidebar, CalculateFolderSizes, ChooseTags, ClearShelf, CloseTab, CopyFiles,
-    CopyPath, CopyShelfHere, CutFiles, CycleRightSidebar, DeletePermanently, Duplicate, EditPath, EditSavedSearch,
-    EditSettings, Eject, EmptyTrash, ExtendToFirst, ExtendToLast, GoBack, GoForward, GoToFolder, IconCaptionLines,
-    IconCaptionOff, IconSizeCompact, IconSizeLarge, IconSizeStandard, MoveFavoriteDown, MoveFavoriteUp, MoveShelfHere,
-    MoveToTrash, NewFile, NewFolder, NewTab, NewWindow, OpenParent, OpenSelection, OpenSettings, OpenTerminal,
-    PasteFiles, PasteMoveFiles, QuickLook, Quit, Redo, RemoveFromSidebar, RemoveSavedSearch, Rename, ResetFolderView,
-    SaveSearch, SearchEverything, SearchHome, SearchReveal, SelectAll, ShowCommandPalette, ShowFolderMenu,
-    ShowInFinder, ShowInfo, ShowSearch, ShowThemePicker, StartFilter, SwitchFocus, ToggleActivity, ToggleHiddenFiles,
-    TogglePreview, ToggleSidebar, Undo, UseViewAsDefaults, ViewAsColumns, ViewAsGallery, ViewAsIcons, ViewAsList,
+    CopyPath, CopyShelfHere, CutFiles, CycleRightSidebar, DeletePermanently, DownloadNow, Duplicate, EditPath,
+    EditSavedSearch, EditSettings, Eject, EmptyTrash, ExtendToFirst, ExtendToLast, GoBack, GoForward, GoToFolder,
+    IconCaptionLines, IconCaptionOff, IconSizeCompact, IconSizeLarge, IconSizeStandard, KeepDownloaded,
+    MoveFavoriteDown, MoveFavoriteUp, MoveShelfHere, MoveToTrash, NewFile, NewFolder, NewTab, NewWindow, OpenParent,
+    OpenSelection, OpenSettings, OpenTerminal, PasteFiles, PasteMoveFiles, QuickLook, Quit, Redo, RemoveDownload,
+    RemoveFromSidebar, RemoveSavedSearch, Rename, ResetFolderView, SaveSearch, SearchEverything, SearchHome,
+    SearchReveal, SelectAll, ShowCommandPalette, ShowFolderMenu, ShowInFinder, ShowInfo, ShowSearch, ShowThemePicker,
+    StartFilter, SwitchFocus, ToggleActivity, ToggleHiddenFiles, TogglePreview, ToggleSidebar, Undo, UseViewAsDefaults,
+    ViewAsColumns, ViewAsGallery, ViewAsIcons, ViewAsList,
 };
 use crate::keys::KeyScope;
 
@@ -114,6 +115,9 @@ pub enum CommandId {
     CopyPath,
     ShowInFinder,
     OpenTerminal,
+    DownloadNow,
+    RemoveDownload,
+    KeepDownloaded,
     SelectAll,
     ExtendSelectionToStart,
     ExtendSelectionToEnd,
@@ -231,6 +235,9 @@ impl CommandId {
             CommandId::CopyPath => "copy-path",
             CommandId::ShowInFinder => "show-in-finder",
             CommandId::OpenTerminal => "open-terminal",
+            CommandId::DownloadNow => "download-now",
+            CommandId::RemoveDownload => "remove-download",
+            CommandId::KeepDownloaded => "keep-downloaded",
             CommandId::SelectAll => "select-all",
             CommandId::ExtendSelectionToStart => "extend-selection-to-start",
             CommandId::ExtendSelectionToEnd => "extend-selection-to-end",
@@ -545,6 +552,30 @@ pub const COMMANDS: &[Command] = &[
         action: &OpenTerminal,
         scope: KeyScope::List,
         menu: Some(MenuSlot { menu: MenuName::File, section: 2, title: "Open Terminal Here" }),
+        palette: true,
+    },
+    Command {
+        id: CommandId::DownloadNow,
+        label: "Download Now",
+        action: &DownloadNow,
+        scope: KeyScope::List,
+        menu: Some(MenuSlot { menu: MenuName::File, section: 3, title: "Download Now" }),
+        palette: true,
+    },
+    Command {
+        id: CommandId::RemoveDownload,
+        label: "Remove Download",
+        action: &RemoveDownload,
+        scope: KeyScope::List,
+        menu: Some(MenuSlot { menu: MenuName::File, section: 3, title: "Remove Download" }),
+        palette: true,
+    },
+    Command {
+        id: CommandId::KeepDownloaded,
+        label: "Keep Downloaded",
+        action: &KeepDownloaded,
+        scope: KeyScope::List,
+        menu: Some(MenuSlot { menu: MenuName::File, section: 3, title: "Keep Downloaded" }),
         palette: true,
     },
     Command {
@@ -1132,6 +1163,30 @@ pub fn folder_candidates(
         }
     }
     out
+}
+
+/// Make the iCloud Drive folder a place the palette can go to, under Finder's name
+/// for it rather than `com~apple~CloudDocs`. An existing candidate for it (a Recent
+/// visit, a favorite) keeps its rank and gets the name.
+pub fn with_icloud_drive(folders: &mut Vec<FolderCandidate>, icloud: &Path) {
+    let name = "iCloud Drive";
+    match folders.iter_mut().find(|candidate| candidate.path == icloud) {
+        Some(candidate) => {
+            candidate.label = name.to_owned();
+            candidate.name = name.to_owned();
+            candidate.name_start = Some(0);
+        }
+        None => folders.push(FolderCandidate {
+            path: icloud.to_path_buf(),
+            label: name.to_owned(),
+            name: name.to_owned(),
+            name_start: Some(0),
+            source: Source::Favorite,
+            frecency: 0.0,
+            hidden: false,
+            last_visit: None,
+        }),
+    }
 }
 
 /// A hidden folder found by the palette's own listing of the current folder

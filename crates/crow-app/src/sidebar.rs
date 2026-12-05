@@ -78,6 +78,7 @@ enum DropTarget {
 enum MenuTarget {
     Favorite(PathBuf),
     Recent(PathBuf),
+    ICloud(PathBuf),
     Volume(PathBuf),
     Plugin { section: String, id: String },
 }
@@ -118,11 +119,20 @@ pub enum CursorKind {
 
 #[derive(Clone, Debug, PartialEq)]
 enum Row {
-    SectionHeader { id: String, title: String, collapsed: bool },
+    SectionHeader {
+        id: String,
+        title: String,
+        collapsed: bool,
+    },
     Favorite(Slot, Favorite),
     Recent(PathBuf),
+    /// The iCloud Drive folder, in its own section.
+    ICloud(PathBuf),
     Volume(crow_macos::Volume),
-    PluginItem { section: String, row: SectionRow },
+    PluginItem {
+        section: String,
+        row: SectionRow,
+    },
 }
 
 impl Row {
@@ -130,7 +140,7 @@ impl Row {
         match self {
             Row::SectionHeader { .. } => None,
             Row::Favorite(_, f) => Some(&f.path),
-            Row::Recent(p) => Some(p),
+            Row::Recent(p) | Row::ICloud(p) => Some(p),
             Row::Volume(v) => Some(&v.path),
             Row::PluginItem { row, .. } => row.folder_path(),
         }
@@ -139,7 +149,9 @@ impl Row {
     fn location(&self) -> Option<Location> {
         match self {
             Row::Favorite(_, f) => Some(Location::Folder(f.path.clone())),
-            Row::Recent(path) | Row::Volume(crow_macos::Volume { path, .. }) => Some(Location::Folder(path.clone())),
+            Row::Recent(path) | Row::ICloud(path) | Row::Volume(crow_macos::Volume { path, .. }) => {
+                Some(Location::Folder(path.clone()))
+            }
             Row::PluginItem { row, .. } => match &row.destination {
                 SectionDestination::Folder { path, .. } => Some(Location::Folder(path.clone())),
                 SectionDestination::SavedQuery { id } => Some(Location::SavedQuery(id.clone())),
@@ -162,6 +174,10 @@ impl Row {
         }
     }
 }
+
+/// The iCloud section's row: Finder's name for the folder, whatever its path says
+/// (`com~apple~CloudDocs`).
+const ICLOUD_DRIVE: &str = "iCloud Drive";
 
 /// One collapsible section in the drawn rows: where its children start and how many.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -341,6 +357,10 @@ fn sidebar_layout_generation(rows: &[Row]) -> u64 {
                 4u8.hash(&mut hasher);
                 volume.path.hash(&mut hasher);
             }
+            Row::ICloud(path) => {
+                6u8.hash(&mut hasher);
+                path.hash(&mut hasher);
+            }
             Row::PluginItem { section, row } => {
                 5u8.hash(&mut hasher);
                 section.hash(&mut hasher);
@@ -353,23 +373,8 @@ fn sidebar_layout_generation(rows: &[Row]) -> u64 {
 }
 
 fn section_order(ui: &Ui, sections: &[Section]) -> Vec<String> {
-    let mut order = Vec::new();
-    for id in &ui.sidebar.sections.order {
-        if !order.contains(id) {
-            order.push(id.clone());
-        }
-    }
-    for id in ["tags", "saved-queries", "recent", "locations"] {
-        if !order.iter().any(|seen| seen == id) {
-            order.push(id.to_owned());
-        }
-    }
-    for section in sections {
-        if !order.contains(&section.id) {
-            order.push(section.id.clone());
-        }
-    }
-    order
+    let plugin_ids: Vec<String> = sections.iter().map(|section| section.id.clone()).collect();
+    ui.sidebar.section_order(&plugin_ids)
 }
 
 /// Space above a section title, a margin so the cursor ring hugs the label.
@@ -404,15 +409,18 @@ fn set_collapsed(id: String, collapsed: bool, cx: &mut gpui::App) {
 
 fn rows(ui: &Ui, sections: &[Section]) -> Vec<Row> {
     let mut rows = Vec::new();
-    for (g, (name, favorites)) in ui.favorites().into_iter().enumerate() {
-        let collapsed = ui.sidebar.group_collapsed(g);
-        rows.push(Row::SectionHeader { id: group_section_id(g), title: name, collapsed });
-        if !collapsed {
-            rows.extend(favorites.into_iter().enumerate().map(|(i, f)| Row::Favorite((g, i), f)));
-        }
-    }
     for id in section_order(ui, sections) {
         match id.as_str() {
+            // All the favorites groups, in their own order, as one block.
+            "favorites" => {
+                for (g, (name, favorites)) in ui.favorites().into_iter().enumerate() {
+                    let collapsed = ui.sidebar.group_collapsed(g);
+                    rows.push(Row::SectionHeader { id: group_section_id(g), title: name, collapsed });
+                    if !collapsed {
+                        rows.extend(favorites.into_iter().enumerate().map(|(i, f)| Row::Favorite((g, i), f)));
+                    }
+                }
+            }
             "tags" if ui.sidebar.section_shown("tags") && (!ui.tags.is_empty() || ui.tags.error.is_some()) => {
                 let collapsed = ui.sidebar.section_collapsed("tags");
                 rows.push(Row::SectionHeader {
@@ -447,6 +455,13 @@ fn rows(ui: &Ui, sections: &[Section]) -> Vec<Row> {
                             destination: SectionDestination::SavedQuery { id: query.id.clone() },
                         },
                     }));
+                }
+            }
+            "icloud" if ui.sidebar.section_shown("icloud") && ui.icloud.is_some() => {
+                let collapsed = ui.sidebar.section_collapsed("icloud");
+                rows.push(Row::SectionHeader { id: "icloud".into(), title: "iCloud".into(), collapsed });
+                if let (false, Some(folder)) = (collapsed, &ui.icloud) {
+                    rows.push(Row::ICloud(folder.clone()));
                 }
             }
             "recent" if ui.sidebar.section_shown("recent") && ui.sidebar.recent.show && !ui.recent_list.is_empty() => {
@@ -1158,6 +1173,7 @@ impl Sidebar {
                 f.name.as_deref().map_or_else(|| self.display_name(&f.path), |name| display_text(name).into_owned())
             }
             Row::Recent(path) => self.display_name(path),
+            Row::ICloud(_) => ICLOUD_DRIVE.to_owned(),
             Row::Volume(v) => display_text(&v.name).into_owned(),
             Row::PluginItem { row, .. } => display_text(&row.text).into_owned(),
             Row::SectionHeader { title, .. } => display_text(title).into_owned(),
@@ -1239,6 +1255,7 @@ impl Sidebar {
                     f.name.as_deref().map_or_else(|| self.display_name(&f.path), |name| display_text(name).into_owned())
                 }
                 Row::Recent(path) => self.display_name(path),
+                Row::ICloud(_) => ICLOUD_DRIVE.to_owned(),
                 Row::Volume(v) => display_text(&v.name).into_owned(),
                 Row::SectionHeader { title, .. } => display_text(title).into_owned(),
                 Row::PluginItem { row, .. } => display_text(&row.text).into_owned(),
@@ -1414,6 +1431,7 @@ impl Sidebar {
         match self.cursor_row(cx)? {
             Row::Favorite(..) => Some(CursorKind::Favorite),
             Row::Recent(_) => Some(CursorKind::Recent),
+            Row::ICloud(_) => Some(CursorKind::Plugin),
             Row::Volume(_) => Some(CursorKind::Volume),
             Row::PluginItem { .. } => Some(CursorKind::Plugin),
             Row::SectionHeader { .. } => None,
@@ -1429,6 +1447,7 @@ impl Sidebar {
                 Some((name.clone(), rows.len()))
             }
             Row::Recent(_) => Some(("Recent".into(), cx.global::<Ui>().recent_list.len())),
+            Row::ICloud(_) => Some(("iCloud".into(), 1)),
             Row::Volume(_) => Some(("Locations".into(), cx.global::<Ui>().volumes.len())),
             Row::PluginItem { section, .. } => Some((section.clone(), 1)),
             Row::SectionHeader { .. } => None,
@@ -1823,6 +1842,7 @@ impl Sidebar {
                 (SidebarMenuKind::Favorite, state)
             }
             Row::Recent(_) => (SidebarMenuKind::Recent, SidebarMenuState::default()),
+            Row::ICloud(_) => (SidebarMenuKind::ICloud, SidebarMenuState::default()),
             Row::Volume(v) => {
                 (SidebarMenuKind::Volume, SidebarMenuState { ejectable: v.ejectable, ..SidebarMenuState::default() })
             }
@@ -1841,6 +1861,7 @@ impl Sidebar {
         let target = match &row {
             Row::Favorite(_, favorite) => MenuTarget::Favorite(favorite.path.clone()),
             Row::Recent(path) => MenuTarget::Recent(path.clone()),
+            Row::ICloud(path) => MenuTarget::ICloud(path.clone()),
             Row::Volume(volume) => MenuTarget::Volume(volume.path.clone()),
             Row::PluginItem { section, row } => MenuTarget::Plugin { section: section.clone(), id: row.id.clone() },
             Row::SectionHeader { .. } => return,
@@ -1873,6 +1894,7 @@ impl Sidebar {
         self.selectable(cx).into_iter().enumerate().find(|(_, row)| match (target, row) {
             (MenuTarget::Favorite(path), Row::Favorite(_, actual)) => path == &actual.path,
             (MenuTarget::Recent(path), Row::Recent(actual)) => path == actual,
+            (MenuTarget::ICloud(path), Row::ICloud(actual)) => path == actual,
             (MenuTarget::Volume(path), Row::Volume(actual)) => path == &actual.path,
             (MenuTarget::Plugin { section, id }, Row::PluginItem { section: actual_section, row }) => {
                 section == actual_section && id == &row.id
@@ -2460,7 +2482,7 @@ impl Render for Sidebar {
                 _ => None,
             };
             // Plugin rows are navigable but never accept favorite or file drops.
-            let droppable = matches!(&row, Row::Favorite(..) | Row::Recent(_) | Row::Volume(_))
+            let droppable = matches!(&row, Row::Favorite(..) | Row::Recent(_) | Row::ICloud(_) | Row::Volume(_))
                 || matches!(&row, Row::PluginItem { row, .. } if row.folder_path().is_some());
             kinds.push((droppable.then_some(DropTarget::Row(i)), favorite_slot));
             let path = row.path().map(Path::to_path_buf).unwrap_or_default();
@@ -2507,6 +2529,7 @@ impl Render for Sidebar {
                     (f.icon.clone(), line, tint)
                 }
                 Row::Recent(_) => (None, Some(crate::icons::Glyph::Clock), None),
+                Row::ICloud(_) => (None, Some(crate::icons::Glyph::Cloud), None),
                 Row::PluginItem { row: item, .. } => (
                     None,
                     if matches!(item.destination, SectionDestination::Tag { .. }) {

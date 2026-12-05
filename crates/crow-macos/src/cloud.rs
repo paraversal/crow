@@ -100,6 +100,91 @@ fn classify(ubiquitous: Option<bool>, downloading: bool, dataless: bool, status:
     }
 }
 
+/// Ask the system to download one iCloud item (a folder downloads its
+/// contents). Blocking; returns once the request is accepted, not when the bytes
+/// have arrived. This moves no bytes Crow owns, so it does not go through
+/// `crow_fs::ops` and has no Undo.
+pub fn start_download(path: &Path) -> std::io::Result<()> {
+    if !crate::valid_path(path) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a usable path"));
+    }
+    autoreleasepool(|_| {
+        objc2_foundation::NSFileManager::defaultManager()
+            .startDownloadingUbiquitousItemAtURL_error(&crate::ns_url(path))
+            .map_err(|e| std::io::Error::other(e.localizedDescription().to_string()))
+    })
+}
+
+/// Remove the local copy of one iCloud item; the item stays in iCloud. Blocking.
+/// Like `start_download`, not a Crow file operation.
+pub fn evict(path: &Path) -> std::io::Result<()> {
+    if !crate::valid_path(path) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a usable path"));
+    }
+    autoreleasepool(|_| {
+        objc2_foundation::NSFileManager::defaultManager()
+            .evictUbiquitousItemAtURL_error(&crate::ns_url(path))
+            .map_err(|e| std::io::Error::other(e.localizedDescription().to_string()))
+    })
+}
+
+/// The extended attribute Finder's Keep Downloaded sets. There is no documented
+/// API for a client app to pin an item; setting this attribute is what makes
+/// iCloud keep (and fetch) the local copy, found by experiment on a real iCloud
+/// Drive (m10 A0). Because it is undocumented, `set_pinned` reads it back.
+const PIN_ATTRIBUTE: &std::ffi::CStr = c"com.apple.fileprovider.pinned#PX";
+
+/// Whether `path` is marked Keep Downloaded. A cheap attribute read, but still
+/// disk I/O: call it from a background task.
+pub fn is_pinned(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else { return false };
+    let mut value = [0u8; 8];
+    // SAFETY: both strings are NUL-terminated and `value` is valid for its length.
+    let read = unsafe {
+        libc::getxattr(
+            path.as_ptr(),
+            PIN_ATTRIBUTE.as_ptr(),
+            value.as_mut_ptr().cast(),
+            value.len(),
+            0,
+            libc::XATTR_NOFOLLOW,
+        )
+    };
+    read > 0 && value[0] == b'1'
+}
+
+/// Mark `path` Keep Downloaded (or not), then read the attribute back: an error
+/// names the item if the mark did not take. A folder's mark covers what is below it.
+/// Blocking. Not a Crow file operation, like `start_download`.
+pub fn set_pinned(path: &Path, pinned: bool) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    if !crate::valid_path(path) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a usable path"));
+    }
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a usable path"))?;
+    // SAFETY: both strings are NUL-terminated; the value is one byte read from a live array.
+    let result = unsafe {
+        if pinned {
+            libc::setxattr(c_path.as_ptr(), PIN_ATTRIBUTE.as_ptr(), b"1".as_ptr().cast(), 1, 0, libc::XATTR_NOFOLLOW)
+        } else {
+            libc::removexattr(c_path.as_ptr(), PIN_ATTRIBUTE.as_ptr(), libc::XATTR_NOFOLLOW)
+        }
+    };
+    if result != 0 {
+        let error = std::io::Error::last_os_error();
+        // Removing a mark that is not there is already what was asked.
+        if pinned || error.raw_os_error() != Some(libc::ENOATTR) {
+            return Err(error);
+        }
+    }
+    if is_pinned(path) != pinned {
+        return Err(std::io::Error::other("the mark did not take effect"));
+    }
+    Ok(())
+}
+
 /// The fresh app gate: cheap flags first, Foundation only for a known cloud
 /// candidate. A cloud symlink is ambiguous unless its target is positively local.
 pub struct SystemReadGate;
@@ -157,6 +242,20 @@ mod tests {
         assert_eq!(classify(Some(true), false, false, Some(not_downloaded())), CloudStatus::NotDownloaded);
         assert_eq!(classify(Some(true), false, false, None), CloudStatus::Unknown);
         assert_eq!(classify(Some(true), false, false, Some(&ns("something else"))), CloudStatus::Unknown);
+    }
+
+    #[test]
+    fn a_pin_is_read_back_and_removed() {
+        let dir = tempfile::tempdir().expect("temp");
+        let file = dir.path().join("kept.txt");
+        std::fs::write(&file, "x").expect("write");
+        assert!(!is_pinned(&file));
+        set_pinned(&file, false).expect("unpinning an unpinned item is fine");
+        set_pinned(&file, true).expect("the attribute takes on a local volume");
+        assert!(is_pinned(&file));
+        set_pinned(&file, false).expect("unpin");
+        assert!(!is_pinned(&file));
+        assert!(set_pinned(&dir.path().join("missing"), true).is_err(), "a missing item is an error");
     }
 
     #[test]
