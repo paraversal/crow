@@ -32,6 +32,10 @@ pub const SAVE_MAX_DELAY: Duration = Duration::from_secs(30);
 /// A pane that stops reporting (a closed window) stops keeping its rows alive.
 const SOURCE_TTL: Duration = Duration::from_secs(5);
 const WORKERS: usize = 2;
+/// A stale size is not walked again sooner than this after its last measurement...
+const REMEASURE_MIN: Duration = Duration::from_secs(30);
+/// ...or sooner than this many times the last walk's duration, if that is longer.
+const REMEASURE_WALK_FACTOR: u32 = 10;
 
 /// A pane's rows: `(source id, 0)` for its list, `(source id, k + 1)` for column k.
 pub type SourceKey = (u64, usize);
@@ -59,6 +63,8 @@ struct Outcome {
     path: PathBuf,
     generation: u64,
     measured: Option<Measured>,
+    /// How long the walk took; scales the re-measure throttle.
+    walk: Duration,
 }
 
 /// The size to show for a folder: measured automatically when the setting is on,
@@ -96,6 +102,8 @@ struct Scheduler {
     /// In-flight walks an event touched (inside the walked folder): their result
     /// is out of date when it arrives. Events elsewhere on the disk don't count.
     touched: HashSet<PathBuf>,
+    /// When each folder was last measured in this session, and how long it took.
+    measured: HashMap<PathBuf, (Instant, Duration)>,
     /// Paths whose walk failed (unreadable, or a symlink): do not retry until the
     /// row leaves the screen or an event touches it.
     failed: HashSet<PathBuf>,
@@ -147,7 +155,7 @@ impl Scheduler {
         self.visible_set = visible_set;
         let mut requests = Vec::new();
         for path in &visible {
-            if let Some(request) = self.request(path, cache) {
+            if let Some(request) = self.request(path, cache, false) {
                 requests.push(request);
             }
         }
@@ -156,7 +164,9 @@ impl Scheduler {
     }
 
     /// Queue one path unless it is fresh, in flight or known to fail.
-    fn request(&mut self, path: &Path, cache: &Cache) -> Option<Request> {
+    ///
+    /// `manual` (View ▸ Calculate Folder Sizes) ignores the re-measure throttle.
+    fn request(&mut self, path: &Path, cache: &Cache, manual: bool) -> Option<Request> {
         if let Some(entry) = cache.get(path) {
             if let Some(view) = self.sizes.get_mut(path) {
                 view.bytes = entry.bytes;
@@ -171,6 +181,9 @@ impl Scheduler {
         if self.inflight.contains_key(path) || self.failed.contains(path) {
             return None;
         }
+        if !manual && self.throttled(path) {
+            return None;
+        }
         tracing::debug!(
             target: "crow::sizes",
             "request {} ({})",
@@ -183,6 +196,14 @@ impl Scheduler {
         self.cancels.insert(path.to_path_buf(), cancel.clone());
         self.inflight.insert(path.to_path_buf(), generation);
         Some(Request { path: path.to_path_buf(), cancel, generation })
+    }
+
+    /// A stale size measured recently keeps showing; it is walked again once
+    /// `max(30 s, 10 x its last walk)` has passed.
+    fn throttled(&self, path: &Path) -> bool {
+        self.measured
+            .get(path)
+            .is_some_and(|(at, walk)| at.elapsed() < REMEASURE_MIN.max(*walk * REMEASURE_WALK_FACTOR))
     }
 
     fn complete(&mut self, outcome: Outcome) -> bool {
@@ -205,6 +226,7 @@ impl Scheduler {
         match outcome.measured {
             Some(measured) => {
                 self.failed.remove(&outcome.path);
+                self.measured.insert(outcome.path.clone(), (Instant::now(), outcome.walk));
                 self.version += 1;
                 self.sizes.insert(outcome.path, SizeView { bytes: measured.bytes, stale, version: self.version });
                 true
@@ -221,19 +243,45 @@ impl Scheduler {
     /// The cache already marked the event's folder and ancestors; sync the views
     /// and let the next `observe` re-request the visible stale rows.
     /// One pass over the views for a whole batch of event paths, not one per event.
-    fn mark_stale(&mut self, events: &[(PathBuf, bool)], cache: &Cache) {
+    fn mark_stale(&mut self, events: &[(PathBuf, bool)], cache: &Cache) -> bool {
+        let mut changed = false;
         for (entry_path, size) in &mut self.sizes {
             if let Some(entry) = cache.get(entry_path) {
+                changed |= size.stale != entry.stale;
                 size.stale = entry.stale;
             }
         }
+        let failed_before = self.failed.len();
         self.failed
             .retain(|failed| !events.iter().any(|(path, _)| failed.starts_with(path) || path.starts_with(failed)));
+        changed |= self.failed.len() != failed_before;
         // A walk is out of date when something changed inside the folder it walks
         // (or, for a subtree rescan, somewhere above it).
         for walked in self.inflight.keys() {
             if events.iter().any(|(path, subtree)| path.starts_with(walked) || (*subtree && walked.starts_with(path))) {
                 self.touched.insert(walked.clone());
+            }
+        }
+        changed
+    }
+
+    /// The cache belongs to another volume: forget every size.
+    fn forget_sizes(&mut self) {
+        for cancel in self.cancels.values() {
+            cancel.cancel();
+        }
+        self.cancels.clear();
+        self.inflight.clear();
+        self.touched.clear();
+        self.failed.clear();
+        self.sizes.clear();
+    }
+
+    /// These folders were replaced since the cache was saved: keep the bytes, mark them stale.
+    fn mark_all_stale_in(&mut self, paths: &[PathBuf]) {
+        for path in paths {
+            if let Some(size) = self.sizes.get_mut(path) {
+                size.stale = true;
             }
         }
     }
@@ -280,9 +328,9 @@ impl Scheduler {
     /// Every visible row has a fresh size (or a walk that failed, which will not
     /// produce one). Q3: the list re-sorts once, here.
     fn visible_complete(&self) -> bool {
-        self.visible
-            .iter()
-            .all(|path| self.sizes.get(path).is_some_and(|size| !size.stale) || self.failed.contains(path))
+        self.visible.iter().all(|path| {
+            self.failed.contains(path) || self.sizes.get(path).is_some_and(|size| !size.stale || self.throttled(path))
+        })
     }
 }
 
@@ -422,7 +470,7 @@ impl FolderSizes {
         for path in paths {
             self.manual.insert(path.clone());
             self.scheduler.failed.remove(path);
-            if let Some(request) = self.scheduler.request(path, &cache) {
+            if let Some(request) = self.scheduler.request(path, &cache, true) {
                 requests.push(request);
             }
         }
@@ -474,7 +522,8 @@ impl FolderSizes {
                 continue;
             }
             let measured = sizer.measure(&request.path, &request.cancel);
-            let outcome = Outcome { path: request.path, generation: request.generation, measured };
+            let outcome =
+                Outcome { path: request.path, generation: request.generation, measured, walk: Duration::ZERO };
             if self.scheduler.complete(outcome) {
                 changed = true;
             }
@@ -509,41 +558,58 @@ impl FolderSizes {
         })
         .detach();
 
-        let path = self.cache_path.clone();
+        // Startup load (the one disk read allowed on the main thread): the cache is a
+        // few KB, so the first window paints the sizes it holds. Checking that the
+        // folders are still the same ones happens in the background afterwards.
+        let started = Instant::now();
+        let loaded = Cache::load(&self.cache_path);
+        tracing::debug!(
+            target: "crow::sizes",
+            "cache loaded: {} entries in {} ms",
+            loaded.len(),
+            started.elapsed().as_millis()
+        );
+        {
+            let mut cache = self.cache.write().unwrap_or_else(|poisoned| poisoned.into_inner());
+            cache.absorb_loaded(loaded);
+            self.scheduler.seed(&cache);
+        }
+        let snapshot = self.cache.read().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
         cx.spawn(async move |this, cx| {
-            let (loaded, uuid) = cx
+            let (replaced, uuid) = cx
                 .background_spawn(async move {
                     let started = Instant::now();
-                    let mut cache = Cache::load(&path);
-                    let load_ms = started.elapsed().as_millis();
                     // io-ok: inside background_spawn; a recreated folder must not show the old inode's size.
-                    cache.validate_inodes();
+                    let replaced = snapshot.replaced_paths();
                     tracing::debug!(
                         target: "crow::sizes",
-                        "cache loaded: {} entries, load {load_ms} ms, validate {} ms",
-                        cache.len(),
-                        started.elapsed().as_millis() - load_ms
+                        "validated {} entries in {} ms, {} replaced",
+                        snapshot.len(),
+                        started.elapsed().as_millis(),
+                        replaced.len()
                     );
                     // io-ok: inside background_spawn
                     let dev = std::fs::metadata("/").map(|meta| device(&meta)).unwrap_or(0);
-                    (cache, crow_macos::volume_uuid(dev))
+                    (replaced, (snapshot.volume_uuid().map(str::to_owned), crow_macos::volume_uuid(dev)))
                 })
                 .await;
+            let (stored, current) = uuid;
             this.update(cx, |service, cx| {
-                let mut loaded = loaded;
-                if let (Some(stored), Some(current)) = (loaded.volume_uuid(), uuid.as_deref())
-                    && stored != current
-                {
-                    loaded.reset_history();
-                }
-                if loaded.volume_uuid().is_none() {
-                    loaded.set_volume_uuid(uuid.clone());
-                }
                 {
                     let mut cache = service.cache.write().unwrap_or_else(|poisoned| poisoned.into_inner());
-                    // Measurements finished while the file was loading are newer.
-                    cache.absorb_loaded(loaded);
-                    service.scheduler.seed(&cache);
+                    if let (Some(stored), Some(current)) = (stored.as_deref(), current.as_deref())
+                        && stored != current
+                    {
+                        // A different volume: the sizes and the event history belong to another disk.
+                        cache.reset_history();
+                        service.scheduler.forget_sizes();
+                    } else {
+                        cache.mark_paths_stale(&replaced);
+                        service.scheduler.mark_all_stale_in(&replaced);
+                    }
+                    if cache.volume_uuid().is_none() {
+                        cache.set_volume_uuid(current.clone());
+                    }
                 }
                 service.loaded = true;
                 service.ensure_watcher(cx);
@@ -598,7 +664,10 @@ impl FolderSizes {
     }
 
     fn on_events(&mut self, events: Vec<Event>, cx: &mut Context<Self>) {
+        // `changed`: something to save. `visible`: a size changed state or a failed
+        // row may be retried; only then does the service wake the panes.
         let mut changed = false;
+        let mut visible = false;
         let mut restart = false;
         let mut touched = Vec::new();
         {
@@ -613,7 +682,7 @@ impl FolderSizes {
                     );
                     // Events were lost: any size may be out of date, none is wrong
                     // enough to hide. Keep the bytes, show them dimmed, measure again.
-                    cache.mark_all_stale();
+                    visible |= cache.mark_all_stale();
                     cache.set_last_event_id(crow_macos::current_event_id());
                     self.scheduler.mark_all_stale(&cache);
                     changed = true;
@@ -638,25 +707,25 @@ impl FolderSizes {
                 let subtree = event.flags.must_scan_subdirs();
                 if subtree {
                     tracing::debug!(target: "crow::sizes", "must-scan {}", event.path.display());
-                    cache.mark_subtree_stale(&event.path);
+                    visible |= cache.mark_subtree_stale(&event.path);
                 } else {
-                    cache.mark_stale(&event.path);
+                    visible |= cache.mark_stale(&event.path);
                 }
                 cache.set_last_event_id(event.id);
                 touched.push((event.path, subtree));
                 changed = true;
             }
-            self.scheduler.mark_stale(&touched, &cache);
+            visible |= self.scheduler.mark_stale(&touched, &cache);
         }
         if restart {
             self.fsevents = None;
             self.ensure_watcher(cx);
         }
-        if changed {
+        if changed && let Some(save) = &self.save {
+            save.send(()).ok();
+        }
+        if visible {
             self.generation += 1;
-            if let Some(save) = &self.save {
-                save.send(()).ok();
-            }
             cx.notify();
         }
     }
@@ -688,7 +757,14 @@ fn spawn_workers(
 fn worker(rx: Receiver<Request>, cache: Arc<RwLock<Cache>>, results: UnboundedSender<Outcome>, sizer: Arc<dyn Sizer>) {
     while let Ok(request) = rx.recv() {
         if request.cancel.is_cancelled() {
-            results.unbounded_send(Outcome { path: request.path, generation: request.generation, measured: None }).ok();
+            results
+                .unbounded_send(Outcome {
+                    path: request.path,
+                    generation: request.generation,
+                    measured: None,
+                    walk: Duration::ZERO,
+                })
+                .ok();
             continue;
         }
         let start_event = cache.read().unwrap_or_else(|poisoned| poisoned.into_inner()).last_event_id();
@@ -708,7 +784,8 @@ fn worker(rx: Receiver<Request>, cache: Arc<RwLock<Cache>>, results: UnboundedSe
             cache.insert(&request.path, inode, measured, start_event, now());
             cache.prune(MAX_ENTRIES);
         }
-        results.unbounded_send(Outcome { path: request.path, generation: request.generation, measured }).ok();
+        let walk = walk_started.elapsed();
+        results.unbounded_send(Outcome { path: request.path, generation: request.generation, measured, walk }).ok();
     }
 }
 
@@ -854,6 +931,7 @@ mod tests {
             path: PathBuf::from("/a"),
             generation: a.generation,
             measured: Some(Measured { bytes: 10, ..Default::default() }),
+            walk: Duration::ZERO,
         }));
         assert_eq!(scheduler.size(Path::new("/a")), None);
     }
@@ -871,6 +949,7 @@ mod tests {
             path: PathBuf::from("/a"),
             generation: requests[0].generation,
             measured: Some(Measured { bytes: 50, ..Default::default() }),
+            walk: Duration::ZERO,
         }));
         assert_eq!(scheduler.size(Path::new("/a")), Some(SizeView { bytes: 50, stale: false, version: 1 }));
     }
@@ -885,6 +964,7 @@ mod tests {
             path: PathBuf::from("/a"),
             generation: requests[0].generation,
             measured: Some(Measured { bytes: 7, ..Default::default() }),
+            walk: Duration::ZERO,
         }));
         assert_eq!(scheduler.size(Path::new("/a")).map(|size| (size.bytes, size.stale)), Some((7, true)));
         // The saved cache finishes loading after the measurement: it must not erase it.
@@ -915,6 +995,7 @@ mod tests {
             path: PathBuf::from("/locked"),
             generation: requests[0].generation,
             measured: None,
+            walk: Duration::ZERO,
         }));
         assert!(scheduler.observe((0, 0), &paths(&["/locked"]), &cache).is_empty());
         scheduler.observe((0, 0), &[], &cache);
@@ -1020,6 +1101,7 @@ mod tests {
             path: request.path.clone(),
             generation: request.generation,
             measured: Some(Measured { bytes: 5, ..Default::default() }),
+            walk: Duration::ZERO,
         }));
         scheduler.size(&request.path).expect("sized")
     }
@@ -1065,5 +1147,46 @@ mod tests {
         assert_eq!(scheduler.size(Path::new("/a")), Some(SizeView { bytes: 42, stale: true, version: 0 }));
         let requests = scheduler.observe((0, 0), &paths(&["/a"]), &cache);
         assert_eq!(requests.len(), 1, "a stale size is measured again");
+    }
+
+    #[test]
+    fn a_stale_size_is_not_walked_again_until_the_throttle_passes() {
+        let mut scheduler = Scheduler::default();
+        let cache = Cache::default();
+        let requests = scheduler.observe((0, 0), &paths(&["/a"]), &cache);
+        scheduler.mark_stale(&[(PathBuf::from("/a/x"), false)], &cache);
+        finish(&mut scheduler, &requests[0]);
+        assert!(scheduler.size(Path::new("/a")).is_some_and(|size| size.stale));
+        assert!(scheduler.observe((0, 0), &paths(&["/a"]), &cache).is_empty(), "just measured: keeps showing");
+        assert!(scheduler.visible_complete(), "a throttled stale size does not hold the re-sort back");
+        // 31 s later a quick walk may be repeated.
+        let old = Instant::now() - Duration::from_secs(31);
+        scheduler.measured.insert(PathBuf::from("/a"), (old, Duration::from_millis(50)));
+        assert_eq!(scheduler.observe((0, 0), &paths(&["/a"]), &cache).len(), 1);
+    }
+
+    #[test]
+    fn the_throttle_grows_with_the_walk_time_and_manual_requests_bypass_it() {
+        let mut scheduler = Scheduler::default();
+        let cache = Cache::default();
+        scheduler.observe((0, 0), &paths(&["/a"]), &cache);
+        scheduler.inflight.clear();
+        scheduler.sizes.insert(PathBuf::from("/a"), SizeView { bytes: 1, stale: true, version: 1 });
+        // A 10 s walk 60 s ago: the throttle is 100 s.
+        let at = Instant::now() - Duration::from_secs(60);
+        scheduler.measured.insert(PathBuf::from("/a"), (at, Duration::from_secs(10)));
+        assert!(scheduler.request(Path::new("/a"), &cache, false).is_none());
+        assert!(scheduler.request(Path::new("/a"), &cache, true).is_some(), "Calculate Folder Sizes ignores it");
+    }
+
+    #[test]
+    fn an_event_that_changes_no_size_state_reports_no_change() {
+        let mut scheduler = Scheduler::default();
+        let mut cache = cache_with("/a", 5, false);
+        scheduler.seed(&cache);
+        assert!(!cache.mark_stale(Path::new("/elsewhere")));
+        assert!(!scheduler.mark_stale(&[(PathBuf::from("/elsewhere"), false)], &cache), "nothing visible changed");
+        assert!(cache.mark_stale(Path::new("/a/x")));
+        assert!(scheduler.mark_stale(&[(PathBuf::from("/a/x"), false)], &cache), "a cached size went stale");
     }
 }
