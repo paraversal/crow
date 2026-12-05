@@ -6,11 +6,12 @@ Everything Crow does today, by area. A change that adds or removes a feature upd
 - Four views: icons (Compact, Standard, Large, optional caption), list (resizable, hideable columns, nested folders), columns, and gallery (a filename rail beside a large preview, with a draggable divider (double-click resets it); two selected files compare side by side).
 - Per-folder view, sort and columns, saved when you change them. Folders open inside a list follow the sort, and a size sort re-orders as folder sizes arrive (the selection stays on its item and the view does not scroll). Rules by path pattern in `views.toml`.
 - Tabs, Back and Forward history, Enclosing Folder, Go to Folder, and several windows.
-- A sidebar of favorites in groups, Recent, Projects, Tags, saved searches and Locations (free space, eject). Five looks: ledger lines, cards, accordion, floating panel, pills. Groups take an icon; favorites take a name, icon, colour and Vim mark. The default Outline icons draw sidebar folders and special folders (Home, Desktop, Documents, Downloads, Applications…) as SF Symbol line glyphs, like Finder's sidebar, and the path bar and the title's folder icon follow; Finder keeps Finder's colored icons. An icon pack still wins.
+- A sidebar of favorites in groups, Recent, Projects, Tags, saved searches and Locations (free space, except on read-only volumes such as disk images; eject). Five looks: ledger lines, cards, accordion, floating panel, pills. Groups take an icon; favorites take a name, icon, colour and Vim mark. The default Outline icons draw sidebar folders and special folders (Home, Desktop, Documents, Downloads, Applications…) as SF Symbol line glyphs, like Finder's sidebar, and the path bar and the title's folder icon follow; Finder keeps Finder's colored icons. An icon pack still wins.
 - An opt-in Shelf at the bottom of the sidebar: carry files between folders, then Move or Copy Shelf Here.
 - A right sidebar with Preview, Info, Activity and Git Diff tabs: ⇧⌘P shows or hides it, ⌥⌘P opens it or cycles its tabs, ⌘I opens it on Info, ⌥⌘L opens it on Activity. The left sidebar hides with ⌃⌘S; both slide, and a chevron at each sidebar's edge hides it too, and a chevron in the toolbar brings a hidden one back.
 - Its Info tab shows kind, size, dates, tags, permissions and owner; a multi-selection shows totals and shared tags.
 - Quick Look thumbnails and previews, syntax-highlighted text, hidden-file toggle, folder sizes, and cloud placeholders with their download badge.
+- Folder sizes are measured for the visible rows and kept: a dimmed "…" shows while a folder waits for its first size, stale sizes stay on screen dimmed until they are measured again (not sooner than 30 s, or 10 times the last walk), and the bottom bar shows "Sizing 12 of 40 folders" with a thin bar when the wait lasts over 300 ms. Dropped file-system events keep the sizes; the cache loads before the first window paints.
 - A path bar you can type into (⌘L) with Tab completion and a pasted path in any form; every segment drags the folder it shows, and right-clicking one opens that folder's menu (open, new tab, copy path, Terminal, add to sidebar; New Folder and Paste on the folder shown). A breadcrumb or an always-visible field.
 - A toolbar folder-menu button (⌃⌘M) opens the shown folder's whole menu; its Pin to Toolbar submenu puts any of New Folder, New File, Paste, Copy Path, Show in Finder and Open Terminal on the toolbar as a button (right-click one to unpin). Narrow windows fold the pins back into the menu.
 - Same-named folders show their parent; symlinks are marked.
@@ -31,7 +32,7 @@ Everything Crow does today, by area. A change that adds or removes a feature upd
 
 ## File operations
 - Copy, move, duplicate, trash, delete permanently, empty Trash (home and every volume), new folder and file, rename, batch rename (find/replace, prefix/suffix, numbering, live preview, one undo). A setting (`folder_target`) chooses whether New Folder, New File and Paste work in the folder shown, as in Finder, or in the one folder selected.
-- Undo and redo for every operation, including trash and batch rename; older steps from the Activity tab (running jobs, queued conflicts and history; it stays open while you work).
+- Undo and redo for every operation, including trash and batch rename; older steps from the Activity tab (running jobs, queued conflicts and history; it stays open while you work). Undo buttons stay in place and show disabled while a job runs; undoing an entry whose item a later entry trashed says which entry to undo first; a redone entry returns to its own row.
 - Nothing is overwritten: name clashes ask first, Replace sends the old item to the Trash.
 - A copy queue with pause, conflicts shown up front and "Decide later"; Esc cancels cleanly, finished items stay undoable.
 - Drag and drop within Crow and from or to Finder and other apps; Option copies; spring-loaded folders with a way back.
@@ -39,6 +40,7 @@ Everything Crow does today, by area. A change that adds or removes a feature upd
 
 ## Git and Projects
 - A bundled, read-only plugin (approve it once): badges on changed files and folders, ignored files dimmed, branch and ahead/behind in the status bar, Lines changed column, a Git Diff tab, and Review Git Changes across pinned repositories.
+- A folder's Git mark is only a mark (clicking it selects the row, like anywhere else on it, and VoiceOver says "Git: untracked"). To review a folder's changes, right-click it and choose Review Git Changes…, or use the palette.
 - A Projects section lists the Git repositories directly inside one folder (`[projects] root`), by folder name, with the branch and a changed count. The heading takes a `name` and can show or hide the root. It is not a general folder list: use a custom favorites group for just the folders you want.
 
 ## Make it yours

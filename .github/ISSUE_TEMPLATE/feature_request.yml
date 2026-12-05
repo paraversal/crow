@@ -1,0 +1,25 @@
+name: Feature request
+description: Something Crow could do, or do differently
+labels: [enhancement]
+body:
+  - type: textarea
+    id: job
+    attributes:
+      label: What are you trying to do?
+      description: The task, not the feature. "Compare my export with the backup" is better than "add dual panes".
+    validations:
+      required: true
+  - type: textarea
+    id: today
+    attributes:
+      label: How do you do it today (in Crow, Finder or elsewhere)?
+  - type: textarea
+    id: idea
+    attributes:
+      label: What would you like Crow to do?
+  - type: checkboxes
+    id: keys
+    attributes:
+      label: If it is a new command
+      options:
+        - label: I have a key in mind for it (Finder keys first, Vim layer on top)

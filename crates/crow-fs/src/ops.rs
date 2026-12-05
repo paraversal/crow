@@ -17,7 +17,7 @@
 //! - Undo refuses to overwrite anything that appeared in the meantime.
 
 use crate::listing::{is_package_ext, is_package_ext_bytes};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::io;
@@ -307,12 +307,22 @@ impl Record {
     /// record trashed or deleted is not followed: that is `NotFound`, so a new
     /// item that later took the same name is never touched.
     pub fn forwarded<'a>(&self, later: impl IntoIterator<Item = &'a Record> + Clone) -> Result<Record, OpError> {
-        let forward = |path: &Path, ancestors_only: bool| -> Result<PathBuf, OpError> {
+        self.forwarded_blaming(later).map_err(|(error, _)| error)
+    }
+
+    /// [`forwarded`](Self::forwarded), and when an item was trashed or deleted by a
+    /// later record, the position of that record in `later` (so the caller can say
+    /// which entry to undo first).
+    pub fn forwarded_blaming<'a>(
+        &self,
+        later: impl IntoIterator<Item = &'a Record> + Clone,
+    ) -> Result<Record, (OpError, Option<usize>)> {
+        let forward = |path: &Path, ancestors_only: bool| -> Result<PathBuf, (OpError, Option<usize>)> {
             let mut current = path.to_path_buf();
-            for record in later.clone() {
+            for (position, record) in later.clone().into_iter().enumerate() {
                 match record.carries(&current, ancestors_only) {
                     Some(Some(next)) => current = next,
-                    Some(None) if !ancestors_only => return Err(OpError::NotFound(current)),
+                    Some(None) if !ancestors_only => return Err((OpError::NotFound(current), Some(position))),
                     _ => {}
                 }
             }
@@ -341,12 +351,12 @@ impl Record {
                                     ..entry.clone()
                                 })
                             })
-                            .collect::<Result<_, OpError>>()?,
+                            .collect::<Result<_, (OpError, Option<usize>)>>()?,
                     },
                     other => other.clone(),
                 })
             })
-            .collect::<Result<_, OpError>>()?;
+            .collect::<Result<_, (OpError, Option<usize>)>>()?;
         Ok(Record { label: self.label.clone(), steps })
     }
 
@@ -684,8 +694,64 @@ pub fn plan(request: Request) -> Result<Plan, OpError> {
     plan_cancellable(request, &NEVER)
 }
 
+/// The paths that are not inside another selected folder, in their order. A
+/// selected folder takes its selected children with it (trash, delete, copy, move,
+/// duplicate), so acting on the children too would fail or act twice. A symlink
+/// to a folder does not take what is lexically below it, and a repeated path
+/// counts once.
+pub fn outermost(paths: &[PathBuf]) -> Vec<PathBuf> {
+    let selected: HashSet<&Path> = paths.iter().map(PathBuf::as_path).collect();
+    let mut seen: HashSet<&Path> = HashSet::new();
+    let mut real_dir: HashMap<&Path, bool> = HashMap::new();
+    let mut out = Vec::with_capacity(paths.len());
+    for path in paths {
+        if !seen.insert(path.as_path()) {
+            continue;
+        }
+        let nested = path.ancestors().skip(1).any(|ancestor| {
+            selected.contains(ancestor)
+                && *real_dir.entry(ancestor).or_insert_with(|| {
+                    std::fs::symlink_metadata(ancestor).is_ok_and(|meta| meta.is_dir() && !meta.is_symlink())
+                })
+        });
+        if !nested {
+            out.push(path.clone());
+        }
+    }
+    out
+}
+
+/// How many paths [`outermost`] keeps, judged by names alone (no disk access), for
+/// labels shown before planning. A symlink to a folder with its children selected
+/// is the one case where this and `outermost` differ.
+pub fn outermost_count(paths: &[PathBuf]) -> usize {
+    let selected: HashSet<&Path> = paths.iter().map(PathBuf::as_path).collect();
+    let mut seen: HashSet<&Path> = HashSet::new();
+    paths
+        .iter()
+        .filter(|path| seen.insert(path.as_path()) && !path.ancestors().skip(1).any(|a| selected.contains(a)))
+        .count()
+}
+
+/// The request with every path list reduced to its outermost paths.
+fn without_nested_paths(request: Request) -> Request {
+    let reduce = |paths: Arc<[PathBuf]>| -> Arc<[PathBuf]> {
+        let reduced = outermost(&paths);
+        if reduced.len() == paths.len() { paths } else { reduced.into() }
+    };
+    match request {
+        Request::Duplicate { paths } => Request::Duplicate { paths: reduce(paths) },
+        Request::Copy { paths, into } => Request::Copy { paths: reduce(paths), into },
+        Request::Move { paths, into } => Request::Move { paths: reduce(paths), into },
+        Request::Trash { paths } => Request::Trash { paths: reduce(paths) },
+        Request::DeletePermanently { paths } => Request::DeletePermanently { paths: reduce(paths) },
+        other => other,
+    }
+}
+
 /// [`plan`], with a cancellation check between entries and inside tree measurement.
 pub fn plan_cancellable(request: Request, cancel: &AtomicBool) -> Result<Plan, OpError> {
+    let request = without_nested_paths(request);
     let count = |n: usize| if n == 1 { "1 item".to_owned() } else { format!("{n} items") };
     let dir_name = |p: &Path| p.file_name().map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into());
     let mut reserved: HashMap<PathBuf, ()> = HashMap::new();

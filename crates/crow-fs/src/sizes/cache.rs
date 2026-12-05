@@ -100,10 +100,10 @@ impl Cache {
         true
     }
 
-    /// Stat every entry and mark the ones whose folder was replaced (a different
-    /// inode), is no longer a folder, or is gone. Run off the main thread after
-    /// `load`: a recreated folder must not show the old folder's size.
-    pub fn validate_inodes(&mut self) {
+    /// Stat every entry and list the ones whose folder was replaced (a different
+    /// inode), is no longer a folder, or is gone. Run off the main thread, on a
+    /// clone: a recreated folder must not show the old folder's size.
+    pub fn replaced_paths(&self) -> Vec<PathBuf> {
         let mut replaced = Vec::new();
         for (path, entry) in &self.entries {
             let inode =
@@ -112,30 +112,56 @@ impl Cache {
                 replaced.push(path.clone());
             }
         }
-        for path in replaced {
-            if let Some(entry) = self.entries.get_mut(&path) {
+        replaced
+    }
+
+    /// Keep the bytes of these folders but mark them out of date.
+    pub fn mark_paths_stale(&mut self, paths: &[PathBuf]) {
+        for path in paths {
+            if let Some(entry) = self.entries.get_mut(path) {
                 entry.stale = true;
             }
         }
     }
 
-    /// Mark `path` and every ancestor that has an entry stale.
-    pub fn mark_stale(&mut self, path: &Path) {
+    /// `replaced_paths` then `mark_paths_stale`, in one step.
+    pub fn validate_inodes(&mut self) {
+        let replaced = self.replaced_paths();
+        self.mark_paths_stale(&replaced);
+    }
+
+    /// Mark `path` and every ancestor that has an entry stale. Returns whether
+    /// any entry went from fresh to stale (the visible state changed).
+    pub fn mark_stale(&mut self, path: &Path) -> bool {
+        let mut changed = false;
         for ancestor in path.ancestors() {
             if let Some(entry) = self.entries.get_mut(ancestor) {
-                entry.stale = true;
+                changed |= !std::mem::replace(&mut entry.stale, true);
             }
         }
+        changed
     }
 
     /// `MustScanSubDirs`: mark everything below `path`, then its ancestors.
-    pub fn mark_subtree_stale(&mut self, path: &Path) {
+    pub fn mark_subtree_stale(&mut self, path: &Path) -> bool {
+        let mut changed = false;
         for (key, entry) in &mut self.entries {
             if key.starts_with(path) {
-                entry.stale = true;
+                changed |= !std::mem::replace(&mut entry.stale, true);
             }
         }
-        self.mark_stale(path);
+        self.mark_stale(path) | changed
+    }
+
+    /// Every entry may be out of date (events were dropped), but the bytes are the
+    /// best known size until the next walk.
+    /// Returns whether any entry went from fresh to stale.
+    pub fn mark_all_stale(&mut self) -> bool {
+        let mut changed = false;
+        for entry in self.entries.values_mut() {
+            changed |= !std::mem::replace(&mut entry.stale, true);
+        }
+        changed
     }
 
     /// Drop the least recently measured entries until at most `max` remain.
@@ -309,6 +335,27 @@ mod tests {
         assert!(cache.get(Path::new("/a/b")).unwrap().stale);
         assert!(cache.get(Path::new("/a")).unwrap().stale);
         assert!(!cache.get(Path::new("/x")).unwrap().stale);
+    }
+
+    #[test]
+    fn marking_reports_whether_anything_changed_state() {
+        let mut cache = Cache::default();
+        cache.insert(Path::new("/a"), 1, &measured(10, 1, 0), 5, 1);
+        assert!(!cache.mark_stale(Path::new("/elsewhere/file")), "nothing cached there");
+        assert!(cache.mark_stale(Path::new("/a/x")));
+        assert!(!cache.mark_stale(Path::new("/a/x")), "already stale");
+        assert!(!cache.mark_all_stale());
+    }
+
+    #[test]
+    fn marking_everything_stale_keeps_the_bytes() {
+        let mut cache = Cache::default();
+        cache.insert(Path::new("/a"), 1, &measured(10, 1, 0), 5, 1);
+        cache.insert(Path::new("/b"), 2, &measured(20, 1, 0), 5, 1);
+        cache.mark_all_stale();
+        assert_eq!(cache.len(), 2);
+        assert!(cache.get(Path::new("/a")).is_some_and(|entry| entry.stale && entry.bytes == 10));
+        assert!(cache.get(Path::new("/b")).is_some_and(|entry| entry.stale && entry.bytes == 20));
     }
 
     #[test]

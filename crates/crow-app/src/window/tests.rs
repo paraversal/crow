@@ -275,7 +275,7 @@ fn a_folder_size_appears_after_the_measure(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("down");
     cx.run_until_parked();
     let measuring = label(&mut cx, "alpha");
-    assert!(measuring.contains("size not calculated"), "the measuring draw: {measuring}");
+    assert!(measuring.contains("calculating size"), "the measuring draw waits, it is not `--`: {measuring}");
     cx.update(|_, cx| {
         let service = cx.global::<crate::folder_sizes::SizeService>().0.clone();
         service.update(cx, |service, cx| service.measure_now(cx));
@@ -284,6 +284,27 @@ fn a_folder_size_appears_after_the_measure(cx: &mut TestAppContext) {
     cx.run_until_parked();
     let after = label(&mut cx, "alpha");
     assert!(after.contains("1.5 MB"), "after the measure: {after}");
+}
+
+#[gpui::test]
+fn the_row_height_measure_pass_does_not_shrink_the_visible_sizes(cx: &mut TestAppContext) {
+    let root = fixture("folder-size-measure-pass");
+    let (_view, mut cx) = open(cx, &root);
+    cx.update(|_, cx| crate::folder_sizes::init_for_tests(cx, std::sync::Arc::new(FixedSizer)));
+    cx.update(|_, cx| {
+        cx.global_mut::<crate::ui::Ui>().settings.folder_sizes = crow_core::FolderSizesMode::Visible;
+    });
+    cx.simulate_keystrokes("down");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("up");
+    cx.run_until_parked();
+    let (visible, live, cancelled) = cx.update(|_, cx| {
+        let service = cx.global::<crate::folder_sizes::SizeService>().0.clone();
+        service.read(cx).visible_and_live_requests()
+    });
+    assert!(visible > 1, "every folder row is reported, not only the one `uniform_list` measures: {visible}");
+    assert_eq!(live, visible, "one walk per row");
+    assert_eq!(cancelled, 0, "no frame cancelled a walk to ask for it again");
 }
 
 #[gpui::test]
@@ -1825,6 +1846,7 @@ fn disk_row_shows_free_space_and_keeps_its_aria_label(cx: &mut TestAppContext) {
             total_bytes: 494_384_795_648,
             free_bytes: 182_400_000_000,
             ejectable: true,
+            read_only: false,
         }];
         cx.refresh_windows();
     });
@@ -1846,6 +1868,24 @@ fn disk_row_shows_free_space_and_keeps_its_aria_label(cx: &mut TestAppContext) {
     let disk = looks.iter().find(|look| look.label == "Test HD").expect("volume row");
     assert_eq!(disk.bar.expect("a bar").1, crate::sidebar::BarTone::Warning);
     assert!(disk.spoken.ends_with(", ejectable, almost full"), "{}", disk.spoken);
+    // A read-only volume (a mounted disk image) shows no free space, no bar and no spoken space.
+    cx.update(|_, cx| {
+        cx.global_mut::<Ui>().volumes = vec![crow_macos::Volume {
+            name: "Image".into(),
+            path: root.to_path_buf(),
+            total_bytes: 494_384_795_648,
+            free_bytes: 0,
+            ejectable: true,
+            read_only: true,
+        }];
+        cx.refresh_windows();
+    });
+    cx.run_until_parked();
+    let looks = sidebar_looks(&view, &mut cx);
+    let image = looks.iter().find(|look| look.label == "Image").expect("volume row");
+    assert_eq!(image.right, None, "no free space on a read-only volume");
+    assert!(image.bar.is_none(), "and no capacity bar");
+    assert!(!image.spoken.contains("free"), "nor in what VoiceOver says: {}", image.spoken);
 }
 
 #[gpui::test]
@@ -4898,6 +4938,56 @@ fn context_menu_records_entries_and_runs_a_scripted_choice(cx: &mut TestAppConte
 }
 
 #[gpui::test]
+fn a_folder_row_in_a_repository_can_review_its_git_changes_from_its_context_menu(cx: &mut TestAppContext) {
+    use crate::effects::Call;
+    let root = fixture("context-git-review");
+    let output = std::process::Command::new("git").arg("-C").arg(&root.path).args(["init", "-q"]).output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let (view, mut cx) = open(cx, &root);
+    cx.update(|_, cx| crate::git::set_enabled_for_test(cx, true));
+    let dir = root.to_path_buf();
+    let mut ready = false;
+    for _ in 0..300 {
+        cx.update(|_, cx| crate::git::poll(cx));
+        settle(&view, &mut cx);
+        ready = cx.update(|_, cx| crate::git::snapshot_for_folder(cx, &dir).is_some());
+        if ready {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(ready, "the repository was scanned");
+    let git_line = |calls: &[Call]| {
+        calls.iter().find_map(|call| {
+            match call {
+            Call::ContextMenu(entries) => entries.iter().position(|entry| {
+                matches!(entry, crow_macos::ContextMenuEntry::Item { title, .. } if title == "Review Git Changes…")
+            }),
+            _ => None,
+        }
+        })
+    };
+
+    // A file row has no Git line.
+    effect_calls(&mut cx);
+    let at = row_center(&mut cx, "row-notes.txt");
+    right_click(&mut cx, at);
+    cx.run_until_parked();
+    assert_eq!(git_line(&effect_calls(&mut cx)), None, "files do not offer a folder review");
+    pane(&view, &cx).update_in(&mut cx, |p, window, cx| p.choose_context_item(None, window, cx));
+
+    // The folder row does, and choosing it opens the review for that folder.
+    let at = row_center(&mut cx, "row-alpha");
+    right_click(&mut cx, at);
+    cx.run_until_parked();
+    let ix = git_line(&effect_calls(&mut cx)).expect("the folder row offers Review Git Changes…");
+    pane(&view, &cx).update_in(&mut cx, |p, window, cx| p.choose_context_item(Some(ix), window, cx));
+    cx.run_until_parked();
+    let folder = view.read_with(&cx, |w, _| w.git_review.as_ref().map(|review| review.folder().to_path_buf()));
+    assert_eq!(folder, Some(root.join("alpha")), "the review is for the clicked folder");
+}
+
+#[gpui::test]
 fn fixing_the_file_clears_the_token(cx: &mut TestAppContext) {
     let root = fixture("bar-error-fixed");
     let (view, mut cx) = open(cx, &root);
@@ -7481,6 +7571,22 @@ fn search_results_copy_and_trash_the_selection(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn search_results_with_a_folder_and_its_contents_trash_without_an_error(cx: &mut TestAppContext) {
+    let root = fixture("search-trash-nested");
+    std::fs::write(root.join("alpha/alpha-notes.txt"), "x").expect("create fixture");
+    let (view, mut cx) = open(cx, &root);
+    cx.simulate_keystrokes("cmd-f");
+    cx.simulate_input("alpha");
+    wait_for_search(&view, &mut cx);
+    cx.simulate_keystrokes("tab cmd-a");
+    cx.simulate_keystrokes("cmd-backspace");
+    settle(&view, &mut cx);
+    assert!(!root.join("alpha").exists(), "the folder went to the trash");
+    let state = bar_state(&view, &mut cx);
+    assert!(state.error.is_none(), "no error: {:?}", state.error.map(|error| error.text));
+}
+
+#[gpui::test]
 fn search_result_return_navigates_and_closes(cx: &mut TestAppContext) {
     let root = fixture("search-open");
     let (view, mut cx) = open(cx, &root);
@@ -9919,6 +10025,70 @@ fn open_with_sizes(
     })
 }
 
+/// A window opened on a folder whose sizes are already cached, sorted by size, paints
+/// the sizes and the final order at once: nothing is measured, nothing reorders.
+#[gpui::test]
+fn a_cached_folder_sorted_by_size_paints_sizes_and_order_on_the_first_frame(cx: &mut TestAppContext) {
+    let root = TestRoot::new("cached-sizes-first-frame");
+    let sizes = [("aa", 1_000u64), ("mm", 2_000_000), ("zz", 3_000_000_000)];
+    for (dir, _) in sizes {
+        std::fs::create_dir_all(root.join(dir)).expect("create fixture");
+    }
+    let seeded = root.to_path_buf();
+    let bounds = Bounds::new(point(px(0.), px(0.)), size(px(900.), px(700.)));
+    let options = WindowOptions { window_bounds: Some(WindowBounds::Windowed(bounds)), ..Default::default() };
+    let (view, mut cx) = open_with_before(cx, &seeded, options, |cx| {
+        crate::folder_sizes::init_for_tests(cx, std::sync::Arc::new(NamedSizer));
+        cx.global_mut::<Ui>().settings.folder_sizes = crow_core::FolderSizesMode::Visible;
+        let service = cx.global::<crate::folder_sizes::SizeService>().0.clone();
+        service.update(cx, |service, _| {
+            for (dir, bytes) in sizes {
+                service.seed_for_tests(&seeded.join(dir), bytes);
+            }
+        });
+    });
+    let size_sort = crow_fs::Sort::default().toggled(crow_fs::SortKey::Size);
+    pane(&view, &cx).update(&mut cx, |p, cx| p.set_sort(size_sort, cx));
+    settle(&view, &mut cx);
+    cx.executor().advance_clock(Duration::from_millis(400));
+    cx.run_until_parked();
+    assert_eq!(names(&view, &cx), ["zz", "mm", "aa"], "the cached sizes ordered the list");
+    let label = |cx: &mut VisualTestContext, name: &str| {
+        let selector = format!("row-{name}");
+        cx.update(|window, _| window.debug_interactive_elements().expect("recorded").to_vec())
+            .into_iter()
+            .find(|element| element.selector.as_deref() == Some(selector.as_str()))
+            .and_then(|element| element.label)
+            .unwrap_or_default()
+    };
+    assert!(label(&mut cx, "zz").contains("3.0 GB"), "{}", label(&mut cx, "zz"));
+    let pending = cx.update(|_, cx| {
+        let service = cx.global::<crate::folder_sizes::SizeService>().0.clone();
+        service.read(cx).visible_and_live_requests().1
+    });
+    assert_eq!(pending, 0, "nothing was measured: the cache was fresh");
+}
+
+/// While sizes are still coming in the bottom bar says so, but only once the wait
+/// passes 300 ms, and it goes away when every visible folder has its size.
+#[gpui::test]
+fn the_bottom_bar_shows_sizing_progress_after_a_short_wait(cx: &mut TestAppContext) {
+    let root = fixture("sizing-progress");
+    let (view, mut cx) = open_with_sizes(cx, &root, 900., 700.);
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    assert_eq!(bar_state(&view, &mut cx).sizing, None, "a fast fill never flashes the line");
+    cx.executor().advance_clock(Duration::from_millis(350));
+    cx.run_until_parked();
+    assert_eq!(bar_state(&view, &mut cx).sizing, Some((0, 2)), "two folders wait");
+    cx.update(|_, cx| {
+        let service = cx.global::<crate::folder_sizes::SizeService>().0.clone();
+        service.update(cx, |service, cx| service.measure_now(cx));
+    });
+    cx.run_until_parked();
+    assert_eq!(bar_state(&view, &mut cx).sizing, None, "everything is in");
+}
+
 /// Rows inside an expanded folder sort like the rows above them, by size too.
 #[gpui::test]
 fn expanded_subfolders_follow_the_size_sort(cx: &mut TestAppContext) {
@@ -11106,6 +11276,50 @@ fn selection_and_trash_span_expanded_levels(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn trashing_a_folder_with_its_expanded_contents_works_and_undo_restores_the_tree(cx: &mut TestAppContext) {
+    let root = fixture("trash-folder-and-children");
+    let (a, b) = (root.join("alpha/a.txt"), root.join("alpha/b.txt"));
+    std::fs::write(&a, "a").expect("create fixture");
+    std::fs::write(&b, "b").expect("create fixture");
+    let (view, mut cx) = open(cx, &root);
+    cx.simulate_keystrokes("right");
+    settle(&view, &mut cx);
+    assert_eq!(selected(&view, &cx).as_deref(), Some("alpha"));
+    cx.simulate_keystrokes("shift-down shift-down");
+    let picked = pane(&view, &cx).read_with(&cx, |p, cx| p.selected_paths(cx));
+    assert!(picked.contains(&root.join("alpha")) && picked.contains(&a), "the folder and its children: {picked:?}");
+    cx.simulate_keystrokes("cmd-backspace");
+    settle(&view, &mut cx);
+    assert!(!root.join("alpha").exists(), "the folder went to the trash");
+    let state = bar_state(&view, &mut cx);
+    assert!(state.error.is_none(), "no error: {:?}", state.error.map(|error| error.text));
+    cx.simulate_keystrokes("cmd-z");
+    settle(&view, &mut cx);
+    assert!(a.exists() && b.exists() && root.join("alpha/inner").is_dir(), "undo brings back the whole tree");
+}
+
+#[gpui::test]
+fn pasting_a_folder_copied_with_its_expanded_contents_copies_it_once(cx: &mut TestAppContext) {
+    let root = fixture("copy-folder-and-children");
+    std::fs::write(root.join("alpha/a.txt"), "a").expect("create fixture");
+    std::fs::create_dir_all(root.join("beta")).expect("create fixture");
+    let (view, mut cx) = open(cx, &root);
+    cx.simulate_keystrokes("right");
+    settle(&view, &mut cx);
+    cx.simulate_keystrokes("shift-down shift-down cmd-c");
+    // Into beta: Down to the last folder row and open it.
+    let beta = root.join("beta");
+    pane(&view, &cx).update(&mut cx, |p, cx| p.navigate(beta.clone(), cx));
+    settle(&view, &mut cx);
+    cx.simulate_keystrokes("cmd-v");
+    settle(&view, &mut cx);
+    let state = bar_state(&view, &mut cx);
+    assert!(state.error.is_none(), "no error: {:?}", state.error.map(|error| error.text));
+    assert!(beta.join("alpha/a.txt").is_file(), "the folder arrived with its content");
+    assert!(!beta.join("a.txt").exists(), "the child did not arrive a second time on its own");
+}
+
+#[gpui::test]
 fn switching_to_list_view_keeps_the_folder_you_are_in(cx: &mut TestAppContext) {
     let root = fixture("switch");
     let (view, mut cx) = open(cx, &root);
@@ -11443,6 +11657,126 @@ fn activity_undo_of_a_renamed_new_file_trashes_it(cx: &mut TestAppContext) {
     assert!(!root.join("Notes").exists(), "the renamed file went to the Trash");
     assert!(!root.join("untitled").exists());
     assert!(cx.read(|cx| cx.global::<Operations>().log[0].undone), "the entry reads undone");
+}
+
+fn log_labels(cx: &VisualTestContext) -> Vec<(String, bool)> {
+    cx.read(|cx| cx.global::<Operations>().log.iter().map(|e| (e.record.label.clone(), e.undone)).collect())
+}
+
+fn last_message(cx: &VisualTestContext) -> Option<(String, bool)> {
+    cx.read(|cx| cx.global::<Operations>().message.as_ref().map(|(text, error)| (text.to_string(), *error)))
+}
+
+/// Create "untitled" through the real engine (New File), leaving the rename editor open.
+fn new_file_entry(view: &Entity<CrowWindow>, cx: &mut VisualTestContext) {
+    cx.simulate_keystrokes("cmd-alt-n");
+    settle(view, cx);
+    cx.run_until_parked();
+    cx.simulate_keystrokes("enter");
+    settle(view, cx);
+}
+
+#[gpui::test]
+fn undoing_a_new_file_that_a_later_entry_trashed_names_that_entry(cx: &mut TestAppContext) {
+    let root = fixture("activity-undo-blocked");
+    let (view, mut cx) = open(cx, &root);
+    new_file_entry(&view, &mut cx);
+    assert!(root.join("untitled").is_file());
+    cx.simulate_keystrokes("cmd-backspace");
+    settle(&view, &mut cx);
+    assert!(!root.join("untitled").exists(), "the later entry trashed it");
+    cx.update(|_, cx| crate::operations::undo(Some(0), cx, |_, _, _| {}));
+    settle(&view, &mut cx);
+    let (text, is_error) = last_message(&cx).expect("a message");
+    assert!(is_error, "{text}");
+    assert!(text.contains("untitled") && text.contains("Undo that first"), "{text}");
+    assert!(text.contains("Trash"), "it names the entry that removed it: {text}");
+    assert!(!log_labels(&cx)[0].1, "the New File entry was not marked undone");
+}
+
+#[gpui::test]
+fn a_failed_redo_leaves_the_redo_stack(cx: &mut TestAppContext) {
+    let root = fixture("redo-failed");
+    let (view, mut cx) = open(cx, &root);
+    new_file_entry(&view, &mut cx);
+    cx.update(|_, cx| crate::operations::undo(None, cx, |_, _, _| {}));
+    settle(&view, &mut cx);
+    assert!(!root.join("untitled").exists());
+    assert_eq!(cx.read(|cx| cx.global::<Operations>().redo_depth()), 1, "one redo waits");
+    // Something took the name: the redo cannot put the file back and says so.
+    std::fs::write(root.join("untitled"), "in the way").expect("create blocker");
+    cx.update(|_, cx| crate::operations::redo(cx, |_, _, _| {}));
+    settle(&view, &mut cx);
+    assert!(last_message(&cx).is_some_and(|(_, is_error)| is_error), "the redo failed");
+    assert_eq!(cx.read(|cx| cx.global::<Operations>().redo_depth()), 0, "the failed redo is gone, not stuck on top");
+}
+
+#[gpui::test]
+fn redo_clears_undone_on_the_original_row_instead_of_adding_one(cx: &mut TestAppContext) {
+    let root = fixture("redo-same-row");
+    let (view, mut cx) = open(cx, &root);
+    new_file_entry(&view, &mut cx);
+    let before = log_labels(&cx);
+    assert_eq!(before.len(), 1);
+    cx.update(|_, cx| crate::operations::undo(None, cx, |_, _, _| {}));
+    settle(&view, &mut cx);
+    assert!(log_labels(&cx)[0].1, "undone");
+    cx.update(|_, cx| crate::operations::redo(cx, |_, _, _| {}));
+    settle(&view, &mut cx);
+    let after = log_labels(&cx);
+    assert_eq!(after.len(), 1, "no new row: {after:?}");
+    assert!(!after[0].1, "the original row reads not undone");
+    assert!(root.join("untitled").is_file(), "redone");
+    // It can be undone again from the same row.
+    cx.update(|_, cx| crate::operations::undo(None, cx, |_, _, _| {}));
+    settle(&view, &mut cx);
+    assert!(!root.join("untitled").exists());
+    assert!(log_labels(&cx)[0].1);
+}
+
+#[gpui::test]
+fn undoing_an_older_rename_keeps_later_entries_undoable(cx: &mut TestAppContext) {
+    let root = fixture("undo-older-rename");
+    let (view, mut cx) = open(cx, &root);
+    // 0: rename alpha -> Alpha2; 1: create a file inside the renamed folder.
+    cx.update(|_, cx| {
+        crate::operations::enqueue(Request::Rename { path: root.join("alpha"), new_name: "Alpha2".into() }, None, cx);
+    });
+    settle(&view, &mut cx);
+    assert!(root.join("Alpha2").is_dir());
+    cx.update(|_, cx| {
+        crate::operations::enqueue(Request::NewFile { parent: root.join("Alpha2") }, None, cx);
+    });
+    settle(&view, &mut cx);
+    assert!(root.join("Alpha2/untitled").is_file());
+    // Undo the rename first: the folder is Alpha again, and the New File entry follows it.
+    cx.update(|_, cx| crate::operations::undo(Some(0), cx, |_, _, _| {}));
+    settle(&view, &mut cx);
+    assert!(root.join("alpha/untitled").is_file(), "the folder is back with the file inside");
+    cx.update(|_, cx| crate::operations::undo(Some(1), cx, |_, _, _| {}));
+    settle(&view, &mut cx);
+    assert!(!root.join("alpha/untitled").exists(), "the later entry still undoes, at the new path");
+    assert!(log_labels(&cx).iter().all(|(_, undone)| *undone));
+}
+
+#[gpui::test]
+fn activity_undo_buttons_show_disabled_while_a_job_runs(cx: &mut TestAppContext) {
+    let root = fixture("activity-undo-disabled");
+    let (view, mut cx) = open(cx, &root);
+    new_file_entry(&view, &mut cx);
+    cx.simulate_keystrokes("cmd-alt-l");
+    cx.run_until_parked();
+    let undo = |cx: &mut VisualTestContext| {
+        cx.update(|window, _| window.debug_interactive_elements().expect("recorded").to_vec())
+            .into_iter()
+            .find(|element| element.selector.as_deref() == Some("activity-undo-0"))
+    };
+    let idle = undo(&mut cx).expect("Undo shows when idle");
+    assert_ne!(idle.disabled, Some(true));
+    inject_running(&mut cx);
+    let busy = undo(&mut cx).expect("Undo stays while a job runs, so history rows do not shift");
+    assert_eq!(busy.disabled, Some(true), "but it is disabled");
+    clear_running(&mut cx);
 }
 
 #[gpui::test]
@@ -13294,6 +13628,10 @@ fn empty_trash_reports_what_it_could_not_remove(cx: &mut TestAppContext) {
             && text.contains("“locked”")),
         "{message:?}"
     );
+    // Activity names the action once; the message is the row's "stopped:" line, not also its label.
+    let entry = cx.read(|cx| cx.global::<Operations>().log.last().cloned()).expect("an Activity entry");
+    assert_eq!(entry.record.label, "Empty Trash");
+    assert!(entry.error.as_deref().is_some_and(|error| error.contains("could not be removed")), "{:?}", entry.error);
     let _ = std::fs::set_permissions(trash.join("locked"), std::fs::Permissions::from_mode(0o755));
 }
 
@@ -20910,6 +21248,7 @@ fn cmd_e_ejects_the_volume_under_the_sidebar_cursor(cx: &mut TestAppContext) {
             total_bytes: 1_000_000,
             free_bytes: 500_000,
             ejectable: true,
+            read_only: false,
         }];
         cx.refresh_windows();
     });

@@ -421,7 +421,12 @@ impl CrowWindow {
                 })
                 .await;
             cx.update(|cx| {
-                operations::log_maintenance(&text, is_error, cx);
+                if is_error {
+                    // The row's state line already says what stopped it; the label does not repeat it.
+                    operations::log_maintenance("Empty Trash", Some(&text), cx);
+                } else {
+                    operations::log_maintenance(&text, None, cx);
+                }
                 operations::message(text, is_error, cx);
                 if play {
                     crate::feedback::play(crow_core::motion::Event::EmptyTrash, cx);
@@ -1131,11 +1136,14 @@ impl CrowWindow {
                             .child(label)
                             .child(div().text_size(px(11.)).text_color(muted).child(when)),
                     )
-                    .when(undoable && idle, |row| {
-                        row.child(
-                            pill(("activity-undo", i as u64), "Undo", false, cx)
-                                .on_click(cx.listener(move |this, _, _, cx| this.undo(Some(i), cx))),
-                        )
+                    .when(undoable, |row| {
+                        // Shown disabled while a job runs, so the rows do not shift (Principle 3).
+                        let button = pill(("activity-undo", i as u64), "Undo", false, cx).aria_disabled(!idle);
+                        row.child(if idle {
+                            button.on_click(cx.listener(move |this, _, _, cx| this.undo(Some(i), cx)))
+                        } else {
+                            button.opacity(0.5)
+                        })
                     })
             })
             .collect();

@@ -1996,6 +1996,10 @@ impl CrowWindow {
             message_id: ops.message_generation,
             progress_done,
             progress_id,
+            sizing: cx
+                .try_global::<crate::folder_sizes::SizeService>()
+                .and_then(|service| service.0.read(cx).sizing())
+                .filter(|_| ui.settings.folder_sizes == crow_core::FolderSizesMode::Visible),
             status: None,
             status_spoken: None,
         };

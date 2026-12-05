@@ -206,6 +206,56 @@ fn redoing_a_trash_works_when_its_old_trash_name_was_reused() {
 }
 
 #[test]
+fn outermost_drops_paths_inside_another_selected_folder_and_keeps_order() {
+    let f = Fixture::new("outermost");
+    f.file("a/x/1.txt", "1");
+    f.file("b/x/1.txt", "1");
+    f.file("c.txt", "c");
+    let picked =
+        vec![f.path("b/x"), f.path("a/x/1.txt"), f.path("a"), f.path("c.txt"), f.path("b/x/1.txt"), f.path("c.txt")];
+    // `a` takes `a/x/1.txt`; `b/x` takes `b/x/1.txt`; the repeated `c.txt` counts once.
+    assert_eq!(outermost(&picked), vec![f.path("b/x"), f.path("a"), f.path("c.txt")]);
+    assert_eq!(outermost(&[]), Vec::<PathBuf>::new());
+}
+
+#[test]
+fn outermost_keeps_same_names_under_different_parents_and_handles_the_root() {
+    let f = Fixture::new("outermost-names");
+    f.file("a/same/f.txt", "1");
+    f.file("b/same/f.txt", "2");
+    let picked = vec![f.path("a/same/f.txt"), f.path("b/same/f.txt"), f.path("a/same"), f.path("b")];
+    assert_eq!(outermost(&picked), vec![f.path("a/same"), f.path("b")]);
+    // "/" is an ancestor of everything (a real folder), so it stands alone.
+    assert_eq!(outermost(&[PathBuf::from("/tmp"), PathBuf::from("/")]), vec![PathBuf::from("/")]);
+}
+
+#[test]
+fn outermost_does_not_treat_a_symlink_as_holding_what_is_below_its_name() {
+    let f = Fixture::new("outermost-symlink");
+    f.file("real/inner.txt", "i");
+    std::os::unix::fs::symlink(f.path("real"), f.path("link")).unwrap();
+    // Trashing the link leaves `real` alone, so a path written through it stays.
+    let picked = vec![f.path("link"), f.path("link/inner.txt")];
+    assert_eq!(outermost(&picked), picked);
+}
+
+#[test]
+fn trashing_a_folder_together_with_its_contents_trashes_it_once_and_undo_restores_the_tree() {
+    let f = Fixture::new("trash-nested");
+    f.file("tree/deep/b.txt", "b");
+    f.file("tree/a.txt", "a");
+    f.file("other.txt", "o");
+    let before = f.snapshot();
+    let request = Request::Trash { paths: paths(vec![f.path("tree"), f.path("tree/a.txt"), f.path("tree/deep")]) };
+    assert_eq!(plan(request.clone()).unwrap().items.len(), 1, "one item is planned, the children ride along");
+    let out = f.run(request);
+    ok(&out);
+    assert_eq!(f.snapshot().keys().cloned().collect::<Vec<_>>(), ["other.txt"]);
+    undo(&out.record, &f.trash).unwrap();
+    assert_eq!(f.snapshot(), before, "the whole tree is back");
+}
+
+#[test]
 fn redoing_a_trash_of_files_and_folders_round_trips_every_time() {
     let f = Fixture::new("redo-trash-many");
     f.file("a.txt", "a");

@@ -115,9 +115,17 @@ pub struct BarState {
     /// A finished operation's fraction while its bar fades, and its id.
     pub progress_done: Option<f32>,
     pub progress_id: u64,
+    /// Folder sizes still coming in: `(done, total)` visible folder rows, after the
+    /// service's short delay.
+    pub sizing: Option<(usize, usize)>,
     /// The first nonempty plugin Status value and its descriptor title.
     pub status: Option<SharedString>,
     pub status_spoken: Option<SharedString>,
+}
+
+/// The bottom bar's line while folder sizes are still coming in.
+pub fn sizing_label(done: usize, total: usize) -> SharedString {
+    format!("Sizing {done} of {total} folders").into()
 }
 
 /// The transient slot's one primary item.
@@ -487,7 +495,11 @@ pub fn fit_to_window(state: &mut BarState, window: &Window, left: Pixels) {
     let ellipsis = px(8.) + measure("…") + px(12.) + measure("›");
 
     let bar = window.viewport_size().width - left - px(24.);
-    let fixed = measure(&state.count.text) + px(12. + 1.) + px(2. * GAP);
+    let sizing_text = state.sizing.map(|(done, total)| sizing_label(done, total));
+    let fixed = measure(&state.count.text)
+        + px(12. + 1.)
+        + px(2. * GAP)
+        + sizing_text.as_ref().map_or(px(0.), |text| measure(text) + px(GAP));
     let mut other = match &state.primary {
         Primary::Pending(text) => measure(text),
         Primary::Message(text) => measure(text),
@@ -1210,6 +1222,34 @@ pub fn render(
         )
     });
 
+    let sizing_spoken = state.sizing.map(|(done, total)| sizing_label(done, total));
+    let sizing_el = state.sizing.zip(sizing_spoken).map(|((done, total), label)| {
+        div()
+            .id("bar-sizing")
+            .debug_selector(|| "bar-sizing".into())
+            .role(Role::ProgressIndicator)
+            .aria_label(label.clone())
+            .aria_numeric_value(done as f64)
+            .aria_min_numeric_value(0.)
+            .aria_max_numeric_value(total as f64)
+            .flex_none()
+            .whitespace_nowrap()
+            .text_color(muted)
+            .child(label)
+    });
+    let sizing_bar = state.sizing.filter(|_| ui.feedback.mode != Effective::Off).map(|(done, total)| {
+        let fraction = if total == 0 { 0.0 } else { done as f32 / total as f32 };
+        div()
+            .id("bar-sizing-progress")
+            .debug_selector(|| "bar-sizing-progress".into())
+            .absolute()
+            .top_0()
+            .left_0()
+            .h(px(2.))
+            .w(relative(fraction))
+            .bg(color(theme.role("accent")))
+            .into_any_element()
+    });
     let progress: Option<AnyElement> = match &state.primary {
         Primary::Running(running) if running.indeterminate => {
             let segment = div()
@@ -1402,6 +1442,7 @@ pub fn render(
         }
         bar_children.push(transient);
     }
+    bar_children.extend(sizing_el.map(IntoElement::into_any_element));
     bar_children.extend(counts.map(IntoElement::into_any_element));
 
     div()
@@ -1421,7 +1462,7 @@ pub fn render(
         .text_size(px(12.))
         .text_color(muted)
         .children(bar_children)
-        .children(progress)
+        .children(progress.or(sizing_bar))
 }
 
 #[cfg(test)]
