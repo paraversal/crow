@@ -617,11 +617,17 @@ pub fn request_label(request: &ops::Request) -> String {
         ops::Request::BatchRename { moves } => {
             format!("Rename {} item{}", moves.len(), if moves.len() == 1 { "" } else { "s" })
         }
-        ops::Request::Duplicate { paths } => format!("Duplicate {}", count(paths.len())),
-        ops::Request::Copy { paths, into } => format!("Copy {} to {}", count(paths.len()), dir_name(into)),
-        ops::Request::Move { paths, into } => format!("Move {} to {}", count(paths.len()), dir_name(into)),
-        ops::Request::Trash { paths } => format!("Move {} to Trash", count(paths.len())),
-        ops::Request::DeletePermanently { paths } => format!("Delete {} permanently", count(paths.len())),
+        ops::Request::Duplicate { paths } => format!("Duplicate {}", count(ops::outermost_count(paths))),
+        ops::Request::Copy { paths, into } => {
+            format!("Copy {} to {}", count(ops::outermost_count(paths)), dir_name(into))
+        }
+        ops::Request::Move { paths, into } => {
+            format!("Move {} to {}", count(ops::outermost_count(paths)), dir_name(into))
+        }
+        ops::Request::Trash { paths } => format!("Move {} to Trash", count(ops::outermost_count(paths))),
+        ops::Request::DeletePermanently { paths } => {
+            format!("Delete {} permanently", count(ops::outermost_count(paths)))
+        }
     }
 }
 
@@ -1493,6 +1499,13 @@ mod tests {
             "Copy 1 item to b"
         );
         assert_eq!(request_label(&ops::Request::Trash { paths }), "Move 1 item to Trash");
+    }
+
+    #[test]
+    fn a_queued_label_counts_the_outermost_paths() {
+        let paths: Arc<[PathBuf]> =
+            vec![PathBuf::from("/a/dir"), PathBuf::from("/a/dir/x"), PathBuf::from("/a/other")].into();
+        assert_eq!(request_label(&ops::Request::Trash { paths }), "Move 2 items to Trash");
     }
 
     #[test]

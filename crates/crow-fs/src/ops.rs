@@ -721,6 +721,18 @@ pub fn outermost(paths: &[PathBuf]) -> Vec<PathBuf> {
     out
 }
 
+/// How many paths [`outermost`] keeps, judged by names alone (no disk access), for
+/// labels shown before planning. A symlink to a folder with its children selected
+/// is the one case where this and `outermost` differ.
+pub fn outermost_count(paths: &[PathBuf]) -> usize {
+    let selected: HashSet<&Path> = paths.iter().map(PathBuf::as_path).collect();
+    let mut seen: HashSet<&Path> = HashSet::new();
+    paths
+        .iter()
+        .filter(|path| seen.insert(path.as_path()) && !path.ancestors().skip(1).any(|a| selected.contains(a)))
+        .count()
+}
+
 /// The request with every path list reduced to its outermost paths.
 fn without_nested_paths(request: Request) -> Request {
     let reduce = |paths: Arc<[PathBuf]>| -> Arc<[PathBuf]> {
