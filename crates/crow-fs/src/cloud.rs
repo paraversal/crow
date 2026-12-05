@@ -191,6 +191,8 @@ pub fn icloud_drive(home: &Path) -> PathBuf {
 pub struct CloudItem {
     pub status: CloudStatus,
     pub is_dir: bool,
+    /// Marked Keep Downloaded.
+    pub pinned: bool,
 }
 
 /// Which iCloud commands a selection offers.
@@ -198,6 +200,11 @@ pub struct CloudItem {
 pub struct CloudCommands {
     pub download_now: bool,
     pub remove_download: bool,
+    /// Keep Downloaded applies: the selection holds an item that is in iCloud.
+    pub keep_downloaded: bool,
+    /// Every item Keep Downloaded applies to is already pinned: the command is on,
+    /// and running it turns it off.
+    pub kept: bool,
 }
 
 /// The availability rule. Download Now when any item is `NotDownloaded`;
@@ -207,7 +214,12 @@ pub struct CloudCommands {
 /// and mid-download items offer neither.
 pub fn cloud_commands(items: &[CloudItem]) -> CloudCommands {
     let mut commands = CloudCommands::default();
+    let (mut in_icloud, mut pinned) = (0usize, 0usize);
     for item in items {
+        if !matches!(item.status, CloudStatus::Local | CloudStatus::Unknown) {
+            in_icloud += 1;
+            pinned += usize::from(item.pinned);
+        }
         match (item.status, item.is_dir) {
             (CloudStatus::NotDownloaded, _) => commands.download_now = true,
             (CloudStatus::Downloaded, true) => {
@@ -218,6 +230,8 @@ pub fn cloud_commands(items: &[CloudItem]) -> CloudCommands {
             (CloudStatus::Local | CloudStatus::Downloading | CloudStatus::Unknown, _) => {}
         }
     }
+    commands.keep_downloaded = in_icloud > 0;
+    commands.kept = in_icloud > 0 && pinned == in_icloud;
     commands
 }
 
@@ -248,12 +262,16 @@ pub fn describe_failure(action: CloudAction, name: &str, system_message: &str) -
     let verb = match action {
         CloudAction::Download => "download",
         CloudAction::RemoveDownload => "remove the download of",
+        CloudAction::Pin => "keep downloaded",
+        CloudAction::Unpin => "stop keeping downloaded",
     };
     let lower = system_message.to_lowercase();
     let reason = if lower.contains("couldn’t be saved") || lower.contains("couldn't be saved") {
         match action {
             CloudAction::RemoveDownload => "it has changes that haven't been uploaded yet".to_owned(),
-            CloudAction::Download => "it isn't in iCloud, or iCloud can't be reached".to_owned(),
+            CloudAction::Download | CloudAction::Pin | CloudAction::Unpin => {
+                "it isn't in iCloud, or iCloud can't be reached".to_owned()
+            }
         }
     } else if lower.contains("couldn’t be locked") || lower.contains("couldn't be locked") {
         "it is in use".to_owned()
@@ -272,6 +290,10 @@ pub fn describe_failure(action: CloudAction, name: &str, system_message: &str) -
 pub enum CloudAction {
     Download,
     RemoveDownload,
+    /// Keep Downloaded on.
+    Pin,
+    /// Keep Downloaded off.
+    Unpin,
 }
 
 #[cfg(test)]
@@ -279,33 +301,58 @@ mod tests {
     use super::*;
 
     fn item(status: CloudStatus, is_dir: bool) -> CloudItem {
-        CloudItem { status, is_dir }
+        CloudItem { status, is_dir, pinned: false }
+    }
+
+    fn pinned(status: CloudStatus) -> CloudItem {
+        CloudItem { status, is_dir: false, pinned: true }
     }
 
     #[test]
     fn availability_follows_the_statuses_of_a_mixed_selection() {
-        let none = CloudCommands::default();
-        assert_eq!(cloud_commands(&[]), none);
-        assert_eq!(cloud_commands(&[item(CloudStatus::Local, false), item(CloudStatus::Local, true)]), none);
-        assert_eq!(cloud_commands(&[item(CloudStatus::Downloading, false), item(CloudStatus::Unknown, false)]), none);
-        let download = CloudCommands { download_now: true, remove_download: false };
-        let remove = CloudCommands { download_now: false, remove_download: true };
-        let both = CloudCommands { download_now: true, remove_download: true };
-        assert_eq!(cloud_commands(&[item(CloudStatus::NotDownloaded, false)]), download);
-        assert_eq!(cloud_commands(&[item(CloudStatus::Downloaded, false)]), remove);
+        // (Download Now, Remove Download) for a selection.
+        let pair = |items: &[CloudItem]| {
+            let commands = cloud_commands(items);
+            (commands.download_now, commands.remove_download)
+        };
+        assert_eq!(cloud_commands(&[]), CloudCommands::default());
+        assert_eq!(pair(&[item(CloudStatus::Local, false), item(CloudStatus::Local, true)]), (false, false));
+        assert_eq!(pair(&[item(CloudStatus::Downloading, false), item(CloudStatus::Unknown, false)]), (false, false));
+        assert_eq!(pair(&[item(CloudStatus::NotDownloaded, false)]), (true, false));
+        assert_eq!(pair(&[item(CloudStatus::Downloaded, false)]), (false, true));
         assert_eq!(
-            cloud_commands(&[item(CloudStatus::NotDownloaded, false), item(CloudStatus::Downloaded, false)]),
-            both,
+            pair(&[item(CloudStatus::NotDownloaded, false), item(CloudStatus::Downloaded, false)]),
+            (true, true),
             "any placeholder offers Download Now, any local copy offers Remove Download"
         );
-        assert_eq!(
-            cloud_commands(&[item(CloudStatus::Local, false), item(CloudStatus::NotDownloaded, false)]),
-            download
-        );
+        assert_eq!(pair(&[item(CloudStatus::Local, false), item(CloudStatus::NotDownloaded, false)]), (true, false));
         // A folder's status doesn't describe its contents.
-        assert_eq!(cloud_commands(&[item(CloudStatus::Downloaded, true)]), both);
-        assert_eq!(cloud_commands(&[item(CloudStatus::NotDownloaded, true)]), download);
-        assert_eq!(cloud_commands(&[item(CloudStatus::Local, true)]), none, "a plain folder is not in iCloud");
+        assert_eq!(pair(&[item(CloudStatus::Downloaded, true)]), (true, true));
+        assert_eq!(pair(&[item(CloudStatus::NotDownloaded, true)]), (true, false));
+        assert_eq!(pair(&[item(CloudStatus::Local, true)]), (false, false), "a plain folder is not in iCloud");
+    }
+
+    #[test]
+    fn keep_downloaded_is_a_toggle_over_the_items_in_icloud() {
+        let kept = |items: &[CloudItem]| {
+            let commands = cloud_commands(items);
+            (commands.keep_downloaded, commands.kept)
+        };
+        assert_eq!(kept(&[]), (false, false));
+        assert_eq!(kept(&[item(CloudStatus::Local, false), item(CloudStatus::Unknown, true)]), (false, false));
+        assert_eq!(kept(&[item(CloudStatus::Downloaded, false)]), (true, false));
+        assert_eq!(kept(&[item(CloudStatus::NotDownloaded, false)]), (true, false), "a placeholder can be pinned");
+        assert_eq!(kept(&[pinned(CloudStatus::Downloaded)]), (true, true));
+        assert_eq!(
+            kept(&[pinned(CloudStatus::Downloaded), item(CloudStatus::Downloaded, false)]),
+            (true, false),
+            "one unpinned item makes the command pin them all"
+        );
+        assert_eq!(
+            kept(&[pinned(CloudStatus::Downloaded), item(CloudStatus::Local, false)]),
+            (true, true),
+            "local items don't count against it"
+        );
     }
 
     #[test]

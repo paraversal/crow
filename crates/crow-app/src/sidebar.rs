@@ -409,15 +409,18 @@ fn set_collapsed(id: String, collapsed: bool, cx: &mut gpui::App) {
 
 fn rows(ui: &Ui, sections: &[Section]) -> Vec<Row> {
     let mut rows = Vec::new();
-    for (g, (name, favorites)) in ui.favorites().into_iter().enumerate() {
-        let collapsed = ui.sidebar.group_collapsed(g);
-        rows.push(Row::SectionHeader { id: group_section_id(g), title: name, collapsed });
-        if !collapsed {
-            rows.extend(favorites.into_iter().enumerate().map(|(i, f)| Row::Favorite((g, i), f)));
-        }
-    }
     for id in section_order(ui, sections) {
         match id.as_str() {
+            // All the favorites groups, in their own order, as one block.
+            "favorites" => {
+                for (g, (name, favorites)) in ui.favorites().into_iter().enumerate() {
+                    let collapsed = ui.sidebar.group_collapsed(g);
+                    rows.push(Row::SectionHeader { id: group_section_id(g), title: name, collapsed });
+                    if !collapsed {
+                        rows.extend(favorites.into_iter().enumerate().map(|(i, f)| Row::Favorite((g, i), f)));
+                    }
+                }
+            }
             "tags" if ui.sidebar.section_shown("tags") && (!ui.tags.is_empty() || ui.tags.error.is_some()) => {
                 let collapsed = ui.sidebar.section_collapsed("tags");
                 rows.push(Row::SectionHeader {

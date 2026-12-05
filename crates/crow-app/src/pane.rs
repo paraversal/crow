@@ -36,8 +36,9 @@ use gpui::{
 use crate::actions::{
     BeginJump, BeginMark, ChooseTags, ClearFilter, CopyFiles, CopyPath, CutFiles, DeletePermanently, DownloadNow,
     Duplicate, EnterRow, ExtendDown, ExtendToFirst, ExtendToLast, ExtendUp, FilterFocusField, FilterFocusResults,
-    MoveDown, MoveLeft, MoveRight, MoveToFirst, MoveToLast, MoveToTrash, MoveUp, NewFile, NewFolder, OpenSelection,
-    OpenTerminal, PasteFiles, PasteMoveFiles, QuickLook, RemoveDownload, Rename, SelectAll, ShowInFinder, StartFilter,
+    KeepDownloaded, MoveDown, MoveLeft, MoveRight, MoveToFirst, MoveToLast, MoveToTrash, MoveUp, NewFile, NewFolder,
+    OpenSelection, OpenTerminal, PasteFiles, PasteMoveFiles, QuickLook, RemoveDownload, Rename, SelectAll,
+    ShowInFinder, StartFilter,
 };
 use crate::chrome::with_tooltip;
 use crate::cloud_status::{self, CloudSource, CloudStatusService};
@@ -1853,6 +1854,7 @@ impl Pane {
             CommandId::OpenTerminal => self.open_terminal(&OpenTerminal, window, cx),
             CommandId::DownloadNow => self.download_now(&DownloadNow, window, cx),
             CommandId::RemoveDownload => self.remove_download(&RemoveDownload, window, cx),
+            CommandId::KeepDownloaded => self.keep_downloaded(&KeepDownloaded, window, cx),
             CommandId::SelectAll => self.select_all(&SelectAll, window, cx),
             CommandId::ExtendSelectionToStart => self.extend_to_first(&ExtendToFirst, window, cx),
             CommandId::ExtendSelectionToEnd => self.extend_to_last(&ExtendToLast, window, cx),
@@ -3317,6 +3319,8 @@ impl Pane {
             selected_folders,
             can_download: cloud.download_now,
             can_remove_download: cloud.remove_download,
+            can_keep: cloud.keep_downloaded,
+            kept: cloud.kept,
             ..self.folder_menu_state(true, cx)
         }
     }
@@ -3335,6 +3339,12 @@ impl Pane {
         self.run_cloud_command(crow_fs::CloudAction::RemoveDownload, cx);
     }
 
+    /// A toggle: it keeps the selection downloaded, or lets go when every item is already kept.
+    fn keep_downloaded(&mut self, _: &KeepDownloaded, _: &mut Window, cx: &mut Context<Self>) {
+        let action = if self.cloud_commands(cx).kept { crow_fs::CloudAction::Unpin } else { crow_fs::CloudAction::Pin };
+        self.run_cloud_command(action, cx);
+    }
+
     /// Download Now / Remove Download on the selection. The keys and the menu bar
     /// only reach this when the selection offers it (the listener isn't there
     /// otherwise); the palette always does, so it says why nothing happened.
@@ -3344,6 +3354,7 @@ impl Pane {
             let text = match action {
                 crow_fs::CloudAction::Download => "Nothing selected needs downloading from iCloud",
                 crow_fs::CloudAction::RemoveDownload => "Nothing selected has a downloaded iCloud copy to remove",
+                crow_fs::CloudAction::Pin | crow_fs::CloudAction::Unpin => "Nothing selected is in iCloud",
             };
             crate::operations::message(text, false, cx);
         }
@@ -3392,6 +3403,7 @@ impl Pane {
                 title: crate::context_menu::title(review).to_owned(),
                 shortcut: None,
                 enabled: true,
+                checked: false,
             });
         }
         if !plugins.is_empty() {
@@ -3399,6 +3411,7 @@ impl Pane {
                 title,
                 shortcut: None,
                 enabled: true,
+                checked: false,
             }));
         }
         self.context_menu = Some(kind);
@@ -6687,6 +6700,7 @@ impl Render for Pane {
                     .on_action(cx.listener(Self::open_terminal))
                     .when(cloud.download_now, |list| list.on_action(cx.listener(Self::download_now)))
                     .when(cloud.remove_download, |list| list.on_action(cx.listener(Self::remove_download)))
+                    .when(cloud.keep_downloaded, |list| list.on_action(cx.listener(Self::keep_downloaded)))
                     .on_action(cx.listener(Self::begin_mark))
                     .on_action(cx.listener(Self::begin_jump))
                     .on_action(cx.listener(Self::start_filter))

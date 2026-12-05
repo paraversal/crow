@@ -118,6 +118,8 @@ pub struct BarState {
     /// Folder sizes still coming in: `(done, total)` visible folder rows, after the
     /// service's short delay.
     pub sizing: Option<(usize, usize)>,
+    /// Files still arriving from a folder's Download Now, after the same short delay.
+    pub downloading: Option<usize>,
     /// The first nonempty plugin Status value and its descriptor title.
     pub status: Option<SharedString>,
     pub status_spoken: Option<SharedString>,
@@ -126,6 +128,11 @@ pub struct BarState {
 /// The bottom bar's line while folder sizes are still coming in.
 pub fn sizing_label(done: usize, total: usize) -> SharedString {
     format!("Sizing {done} of {total} folders").into()
+}
+
+/// The bottom bar's line while a folder's iCloud download is still arriving.
+pub fn downloading_label(items: usize) -> SharedString {
+    if items == 1 { "Downloading 1 item".into() } else { format!("Downloading {items} items").into() }
 }
 
 /// The transient slot's one primary item.
@@ -496,10 +503,12 @@ pub fn fit_to_window(state: &mut BarState, window: &Window, left: Pixels) {
 
     let bar = window.viewport_size().width - left - px(24.);
     let sizing_text = state.sizing.map(|(done, total)| sizing_label(done, total));
+    let downloading_text = state.downloading.map(downloading_label);
     let fixed = measure(&state.count.text)
         + px(12. + 1.)
         + px(2. * GAP)
-        + sizing_text.as_ref().map_or(px(0.), |text| measure(text) + px(GAP));
+        + sizing_text.as_ref().map_or(px(0.), |text| measure(text) + px(GAP))
+        + downloading_text.as_ref().map_or(px(0.), |text| measure(text) + px(GAP));
     let mut other = match &state.primary {
         Primary::Pending(text) => measure(text),
         Primary::Message(text) => measure(text),
@@ -1237,6 +1246,18 @@ pub fn render(
             .text_color(muted)
             .child(label)
     });
+    let downloading_el = state.downloading.map(|items| {
+        let label = downloading_label(items);
+        div()
+            .id("bar-downloading")
+            .debug_selector(|| "bar-downloading".into())
+            .role(Role::ProgressIndicator)
+            .aria_label(label.clone())
+            .flex_none()
+            .whitespace_nowrap()
+            .text_color(muted)
+            .child(label)
+    });
     let sizing_bar = state.sizing.filter(|_| ui.feedback.mode != Effective::Off).map(|(done, total)| {
         let fraction = if total == 0 { 0.0 } else { done as f32 / total as f32 };
         div()
@@ -1443,6 +1464,7 @@ pub fn render(
         bar_children.push(transient);
     }
     bar_children.extend(sizing_el.map(IntoElement::into_any_element));
+    bar_children.extend(downloading_el.map(IntoElement::into_any_element));
     bar_children.extend(counts.map(IntoElement::into_any_element));
 
     div()

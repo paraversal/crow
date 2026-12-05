@@ -38,6 +38,7 @@ const ITEMS: &[Slot] = &[
     None,
     Some(CommandId::DownloadNow),
     Some(CommandId::RemoveDownload),
+    Some(CommandId::KeepDownloaded),
     None,
     // New items always land in the shown folder, as Finder's New Folder does,
     // even when the row under the pointer is a folder (F7.2).
@@ -77,6 +78,10 @@ pub struct MenuState {
     pub can_download: bool,
     /// The selection holds an iCloud item that Remove Download applies to.
     pub can_remove_download: bool,
+    /// Keep Downloaded applies to the selection.
+    pub can_keep: bool,
+    /// Every iCloud item selected is already kept: the line shows checked.
+    pub kept: bool,
 }
 
 pub fn enabled(id: CommandId, state: MenuState) -> bool {
@@ -90,6 +95,7 @@ pub fn enabled(id: CommandId, state: MenuState) -> bool {
         CommandId::OpenTerminal => state.selected <= 1,
         CommandId::DownloadNow => state.can_download,
         CommandId::RemoveDownload => state.can_remove_download,
+        CommandId::KeepDownloaded => state.can_keep,
         _ => true,
     }
 }
@@ -115,6 +121,7 @@ pub fn entries(kind: MenuKind, state: MenuState, scope: KeyScope, cx: &App) -> V
                     title: title(command).to_owned(),
                     shortcut: shortcut(command, scope, cx),
                     enabled: enabled(*id, state),
+                    checked: *id == CommandId::KeepDownloaded && state.kept,
                 }
             }
         })
@@ -248,6 +255,7 @@ pub fn sidebar_entries(kind: SidebarMenuKind, state: SidebarMenuState, cx: &App)
                     title: own_title.unwrap_or_else(|| title(command)).to_owned(),
                     shortcut: row_key.then(|| shortcut(command, KeyScope::Sidebar, cx)).flatten(),
                     enabled: sidebar_enabled(*id, state),
+                    checked: false,
                 }
             }
         })
@@ -361,6 +369,7 @@ pub fn path_entries(slots: &[TitledSlot], shown: bool, can_paste: bool, cx: &App
                         CommandId::Paste => can_paste,
                         _ => true,
                     },
+                    checked: false,
                 }
             }
         })
@@ -398,6 +407,7 @@ pub fn search_entries(cx: &App) -> Vec<ContextMenuEntry> {
                     title: own_title.unwrap_or_else(|| title(command)).to_owned(),
                     shortcut: shortcut(command, KeyScope::SearchResults, cx),
                     enabled: true,
+                    checked: false,
                 }
             }
         })

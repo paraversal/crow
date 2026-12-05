@@ -1,26 +1,31 @@
-//! Download Now and Remove Download for iCloud items.
+//! Download Now, Remove Download and Keep Downloaded for iCloud items.
 //!
-//! These ask the system to fetch an item or drop its local copy; they move no
-//! bytes Crow owns, so they do not go through `crow_fs::ops` and have no Undo.
-//! The calls block, so they run on a background task. A folder's download
+//! These ask the system to fetch an item, drop its local copy or keep it; they
+//! move no bytes Crow owns, so they do not go through `crow_fs::ops` and have no
+//! Undo. The calls block, so they run on a background task. A folder's download
 //! request does not recurse in the system (checked against a real iCloud Drive),
-//! so Download Now on a folder asks for each placeholder file below it.
+//! so Download Now on a folder asks for each placeholder file below it, and a
+//! `DownloadJobs` entry counts the files still arriving for the bottom bar.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crow_fs::{CloudAction, CloudCommands, CloudItem, CloudStatus};
 use gpui::{App, AppContext as _, Global};
 
 use crate::cloud_status::CloudStatusService;
 
-/// What the system does for the two commands. Tests swap in a recorder.
+/// What the system does for the commands. Tests swap in a recorder.
 pub trait CloudBackend: Send + Sync {
     /// The files at or below `root` with no local data.
     fn placeholders(&self, root: &Path) -> Vec<PathBuf>;
+    /// How many of `files` still have no local data.
+    fn remaining(&self, files: &[PathBuf]) -> usize;
     fn start_download(&self, path: &Path) -> Result<(), String>;
     fn evict(&self, path: &Path) -> Result<(), String>;
+    /// Mark or unmark Keep Downloaded and read the mark back.
+    fn set_pinned(&self, path: &Path, pinned: bool) -> Result<(), String>;
 }
 
 struct SystemBackend;
@@ -31,12 +36,24 @@ impl CloudBackend for SystemBackend {
         crow_fs::placeholder_files(root, &crow_fs::dataless_metadata)
     }
 
+    fn remaining(&self, files: &[PathBuf]) -> usize {
+        files
+            .iter()
+            // io-ok: runs on a background task.
+            .filter(|file| std::fs::symlink_metadata(file).is_ok_and(|meta| crow_fs::dataless_metadata(&meta)))
+            .count()
+    }
+
     fn start_download(&self, path: &Path) -> Result<(), String> {
         crow_macos::cloud_start_download(path).map_err(|error| error.to_string())
     }
 
     fn evict(&self, path: &Path) -> Result<(), String> {
         crow_macos::cloud_evict(path).map_err(|error| error.to_string())
+    }
+
+    fn set_pinned(&self, path: &Path, pinned: bool) -> Result<(), String> {
+        crow_macos::cloud_set_pinned(path, pinned).map_err(|error| error.to_string())
     }
 }
 
@@ -47,11 +64,18 @@ impl Global for Backend {}
 
 pub fn init_at(cx: &mut App) {
     cx.set_global(Backend(Arc::new(SystemBackend)));
+    cx.set_global(DownloadJobs::default());
 }
 
 /// How long after a command the status is read again; the system needs about a
 /// second to show `Downloading` (A0).
 const FOLLOW_UP: Duration = Duration::from_millis(1200);
+/// A folder download shows in the bottom bar only after this long, like the sizing line.
+pub const DOWNLOAD_LINE_AFTER: Duration = Duration::from_millis(300);
+/// How often a folder download counts what is left.
+const JOB_POLL: Duration = Duration::from_secs(1);
+/// A folder download whose count has not moved for this long is given up on, with a message.
+const JOB_STALL: Duration = Duration::from_secs(90);
 
 /// Which commands the selection offers, from the cached statuses.
 pub fn available(items: &[(PathBuf, bool)], cx: &App) -> CloudCommands {
@@ -59,9 +83,95 @@ pub fn available(items: &[(PathBuf, bool)], cx: &App) -> CloudCommands {
     let statuses = service.0.read(cx);
     let items: Vec<CloudItem> = items
         .iter()
-        .filter_map(|(path, is_dir)| Some(CloudItem { status: statuses.status(path)?, is_dir: *is_dir }))
+        .filter_map(|(path, is_dir)| {
+            Some(CloudItem { status: statuses.status(path)?, is_dir: *is_dir, pinned: statuses.pinned(path) })
+        })
         .collect();
     crow_fs::cloud_commands(&items)
+}
+
+/// The folder downloads under way: one entry per Download Now on a folder.
+#[derive(Default)]
+pub struct DownloadJobs {
+    jobs: Vec<Job>,
+    next: u64,
+}
+
+impl Global for DownloadJobs {}
+
+struct Job {
+    id: u64,
+    remaining: usize,
+    started: Instant,
+    last_progress: Instant,
+}
+
+/// The files still arriving for the bottom bar's "Downloading n items", once a
+/// folder download has lasted `DOWNLOAD_LINE_AFTER`.
+pub fn downloading(cx: &App) -> Option<usize> {
+    let jobs = cx.try_global::<DownloadJobs>()?;
+    let total: usize = jobs
+        .jobs
+        .iter()
+        .filter(|job| crate::clock::elapsed(job.started) >= DOWNLOAD_LINE_AFTER)
+        .map(|job| job.remaining)
+        .sum();
+    (total > 0).then_some(total)
+}
+
+/// Follow a folder download until its files are in, or it stalls.
+fn track_job(backend: Arc<dyn CloudBackend>, files: Vec<PathBuf>, cx: &mut App) {
+    if files.is_empty() {
+        return;
+    }
+    let now = crate::clock::now();
+    let id = {
+        let jobs = cx.default_global::<DownloadJobs>();
+        jobs.next += 1;
+        let id = jobs.next;
+        jobs.jobs.push(Job { id, remaining: files.len(), started: now, last_progress: now });
+        id
+    };
+    cx.refresh_windows();
+    cx.spawn(async move |cx| {
+        // The line appears after its delay even if no count changes by then.
+        cx.background_executor().timer(DOWNLOAD_LINE_AFTER).await;
+        cx.update(|cx| cx.refresh_windows());
+        loop {
+            cx.background_executor().timer(JOB_POLL).await;
+            let (files, counting) = (files.clone(), backend.clone());
+            let remaining = cx.background_spawn(async move { counting.remaining(&files) }).await;
+            let finished = cx.update(|cx| {
+                let jobs = cx.default_global::<DownloadJobs>();
+                let Some(position) = jobs.jobs.iter().position(|job| job.id == id) else { return true };
+                let job = &mut jobs.jobs[position];
+                if remaining < job.remaining {
+                    job.last_progress = crate::clock::now();
+                }
+                job.remaining = remaining;
+                let stalled = remaining > 0 && crate::clock::elapsed(job.last_progress) >= JOB_STALL;
+                let done = remaining == 0 || stalled;
+                if done {
+                    jobs.jobs.remove(position);
+                    if stalled {
+                        crate::operations::message(
+                            format!(
+                                "Downloading from iCloud has stalled with {remaining} items left; iCloud may be offline"
+                            ),
+                            true,
+                            cx,
+                        );
+                    }
+                }
+                cx.refresh_windows();
+                done
+            });
+            if finished {
+                break;
+            }
+        }
+    })
+    .detach();
 }
 
 /// Run `action` on the items that can take it. Errors go to the status line and
@@ -75,10 +185,12 @@ pub fn run(action: CloudAction, items: Vec<(PathBuf, bool)>, cx: &mut App) -> us
             .into_iter()
             .filter(|(path, is_dir)| {
                 let Some(status) = statuses.status(path) else { return false };
-                let offered = crow_fs::cloud_commands(&[CloudItem { status, is_dir: *is_dir }]);
+                let offered =
+                    crow_fs::cloud_commands(&[CloudItem { status, is_dir: *is_dir, pinned: statuses.pinned(path) }]);
                 match action {
                     CloudAction::Download => offered.download_now,
                     CloudAction::RemoveDownload => offered.remove_download,
+                    CloudAction::Pin | CloudAction::Unpin => offered.keep_downloaded,
                 }
             })
             .collect()
@@ -96,32 +208,53 @@ pub fn run(action: CloudAction, items: Vec<(PathBuf, bool)>, cx: &mut App) -> us
     }
     let count = targets.len();
     let paths: Vec<PathBuf> = targets.iter().map(|(path, _)| path.clone()).collect();
+    let worker = backend.clone();
     let task = cx.background_spawn(async move {
+        let backend = worker;
         let mut errors = Vec::new();
+        let mut done: Vec<PathBuf> = Vec::new();
+        let mut folder_files: Vec<PathBuf> = Vec::new();
         for (path, is_dir) in targets {
             let name =
                 path.file_name().map_or_else(|| path.to_string_lossy(), |name| name.to_string_lossy()).into_owned();
             let result = match action {
                 CloudAction::RemoveDownload => backend.evict(&path),
+                CloudAction::Pin => backend.set_pinned(&path, true),
+                CloudAction::Unpin => backend.set_pinned(&path, false),
                 CloudAction::Download if is_dir => {
-                    backend.placeholders(&path).iter().try_for_each(|file| backend.start_download(file))
+                    let files = backend.placeholders(&path);
+                    let mut first_error = None;
+                    for file in files {
+                        match backend.start_download(&file) {
+                            Ok(()) => folder_files.push(file),
+                            Err(error) => {
+                                first_error.get_or_insert(error);
+                            }
+                        }
+                    }
+                    first_error.map_or(Ok(()), Err)
                 }
                 CloudAction::Download => backend.start_download(&path),
             };
-            if let Err(error) = result {
-                errors.push(crow_fs::describe_failure(action, &name, &error));
+            match result {
+                Ok(()) => done.push(path),
+                Err(error) => errors.push(crow_fs::describe_failure(action, &name, &error)),
             }
         }
-        errors
+        (errors, done, folder_files)
     });
     cx.spawn(async move |cx| {
-        let errors = task.await;
+        let (errors, done, folder_files) = task.await;
         cx.update(|cx| {
             if let Some(first) = errors.first() {
                 let text =
                     if errors.len() == 1 { first.clone() } else { format!("{first} (and {} more)", errors.len() - 1) };
                 crate::operations::message(text, true, cx);
             }
+            if matches!(action, CloudAction::Pin | CloudAction::Unpin) {
+                service.update(cx, |service, cx| service.set_pins(&done, action == CloudAction::Pin, cx));
+            }
+            track_job(backend, folder_files, cx);
             refresh_after(&service, &paths, cx);
         });
         cx.background_executor().timer(FOLLOW_UP).await;
@@ -145,12 +278,29 @@ pub struct Recorder {
     pub calls: std::sync::Mutex<Vec<String>>,
     pub placeholders: std::sync::Mutex<Vec<PathBuf>>,
     pub fail: std::sync::Mutex<Option<String>>,
+    /// What `remaining` answers; the file count when unset.
+    pub remaining: std::sync::Mutex<Option<usize>>,
+    /// The system's side of the pin: what the status service reads back.
+    pub pins: crate::cloud_status::TestPins,
 }
 
 #[cfg(test)]
 impl CloudBackend for Recorder {
     fn placeholders(&self, root: &Path) -> Vec<PathBuf> {
         self.placeholders.lock().unwrap().iter().filter(|path| path.starts_with(root)).cloned().collect()
+    }
+
+    fn remaining(&self, files: &[PathBuf]) -> usize {
+        self.remaining.lock().unwrap().unwrap_or(files.len())
+    }
+
+    fn set_pinned(&self, path: &Path, pinned: bool) -> Result<(), String> {
+        self.calls.lock().unwrap().push(format!("{} {}", if pinned { "pin" } else { "unpin" }, path.display()));
+        let failed = self.fail.lock().unwrap().clone();
+        if failed.is_none() {
+            self.pins.set(path, pinned);
+        }
+        failed.map_or(Ok(()), Err)
     }
 
     fn start_download(&self, path: &Path) -> Result<(), String> {
@@ -171,6 +321,14 @@ struct SharedRecorder(Arc<Recorder>);
 impl CloudBackend for SharedRecorder {
     fn placeholders(&self, root: &Path) -> Vec<PathBuf> {
         self.0.placeholders(root)
+    }
+
+    fn remaining(&self, files: &[PathBuf]) -> usize {
+        self.0.remaining(files)
+    }
+
+    fn set_pinned(&self, path: &Path, pinned: bool) -> Result<(), String> {
+        self.0.set_pinned(path, pinned)
     }
 
     fn start_download(&self, path: &Path) -> Result<(), String> {
@@ -195,7 +353,10 @@ pub fn init_for_tests(cx: &mut App) {
         calls: std::sync::Mutex::new(Vec::new()),
         placeholders: std::sync::Mutex::new(Vec::new()),
         fail: std::sync::Mutex::new(None),
+        remaining: std::sync::Mutex::new(None),
+        pins: cx.global::<crate::cloud_status::TestPins>().clone(),
     });
+    cx.set_global(DownloadJobs::default());
     cx.set_global(TestRecorder(recorder.clone()));
     cx.set_global(Backend(Arc::new(SharedRecorder(recorder))));
 }

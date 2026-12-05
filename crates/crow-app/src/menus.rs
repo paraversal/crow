@@ -332,6 +332,7 @@ mod tests {
                 "—",
                 "Download Now",
                 "Remove Download",
+                "Keep Downloaded",
                 "—",
                 "Save Search…",
                 "—",

@@ -35,6 +35,8 @@ pub enum ContextMenuEntry {
         title: String,
         shortcut: Option<MenuShortcut>,
         enabled: bool,
+        /// Drawn with a check mark: the setting the line toggles is on.
+        checked: bool,
     },
     Separator,
     /// A line that opens a submenu of checkable lines (`(title, checked)`). Choosing one
@@ -127,7 +129,7 @@ pub fn show_context_menu(
                     item.setSubmenu(Some(&sub));
                     item
                 }
-                ContextMenuEntry::Item { title, shortcut, enabled } => {
+                ContextMenuEntry::Item { title, shortcut, enabled, checked } => {
                     let key = shortcut.as_ref().map_or_else(String::new, |s| key_equivalent(&s.key));
                     // SAFETY: the selector is implemented by MenuTarget, set as the target below.
                     let item = unsafe {
@@ -146,6 +148,7 @@ pub fn show_context_menu(
                     unsafe { item.setTarget(Some(&*target as &AnyObject)) };
                     item.setTag(ix as NSInteger);
                     item.setEnabled(*enabled);
+                    item.setState(if *checked { 1 } else { 0 });
                     item
                 }
             };

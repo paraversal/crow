@@ -2000,6 +2000,7 @@ impl CrowWindow {
                 .try_global::<crate::folder_sizes::SizeService>()
                 .and_then(|service| service.0.read(cx).sizing())
                 .filter(|_| ui.settings.folder_sizes == crow_core::FolderSizesMode::Visible),
+            downloading: crate::cloud_commands::downloading(cx),
             status: None,
             status_spoken: None,
         };
@@ -2237,6 +2238,7 @@ impl CrowWindow {
             title: "Unpin from Toolbar".to_owned(),
             shortcut: None,
             enabled: true,
+            checked: false,
         }];
         self.open_native_menu(entries, window, cx, move |this, chosen, _, cx| {
             if chosen == Some(0) {

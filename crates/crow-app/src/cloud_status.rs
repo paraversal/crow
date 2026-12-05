@@ -42,6 +42,12 @@ pub trait CloudProvider: Send + Sync {
     fn batch(&self, paths: &[PathBuf]) -> Vec<CloudStatus> {
         paths.iter().map(|path| self.status(path)).collect()
     }
+
+    /// Whether the item is marked Keep Downloaded. Runs on the same background
+    /// task as `batch`.
+    fn pinned(&self, _path: &Path) -> bool {
+        false
+    }
 }
 
 pub struct SystemProvider;
@@ -55,6 +61,11 @@ impl CloudProvider for SystemProvider {
     fn batch(&self, paths: &[PathBuf]) -> Vec<CloudStatus> {
         // io-ok: the cloud status service probes on a background task.
         crow_macos::cloud_status_batch(paths)
+    }
+
+    fn pinned(&self, path: &Path) -> bool {
+        // io-ok: an attribute read on the status service's background task.
+        crow_fs::is_cloud_candidate(path) && crow_macos::cloud_is_pinned(path)
     }
 }
 
@@ -91,6 +102,8 @@ pub struct CloudStatuses {
     /// report `Downloading`; until then a `NotDownloaded` read shows as downloading,
     /// so the row doesn't flicker back.
     requested: HashMap<PathBuf, Instant>,
+    /// Items marked Keep Downloaded, as last read.
+    pins: HashSet<PathBuf>,
 }
 
 /// How long after a download request a `NotDownloaded` read still shows as downloading.
@@ -132,7 +145,9 @@ pub fn init_at(cx: &mut App) {
 pub fn init_for_tests(cx: &mut App) {
     let statuses = Arc::new(std::sync::Mutex::new(HashMap::new()));
     cx.set_global(TestStatuses(statuses.clone()));
-    install(cx, Arc::new(TestProvider(statuses.clone())), Arc::new(TestGate(statuses)));
+    let pins = TestPins::default();
+    cx.set_global(pins.clone());
+    install(cx, Arc::new(TestProvider(statuses.clone(), pins)), Arc::new(TestGate(statuses)));
     crate::cloud_commands::init_for_tests(cx);
 }
 
@@ -150,6 +165,7 @@ fn install(cx: &mut App, provider: Arc<dyn CloudProvider>, gate: Arc<dyn ReadGat
         batch_in_flight: false,
         poll_scheduled: false,
         requested: HashMap::new(),
+        pins: HashSet::new(),
     });
     cx.set_global(CloudStatusService(entity));
 }
@@ -180,6 +196,23 @@ impl CloudStatuses {
         }
         cx.notify();
         self.request_stale(cx);
+    }
+
+    /// Whether the item was last read as marked Keep Downloaded.
+    pub fn pinned(&self, path: &Path) -> bool {
+        self.pins.contains(path)
+    }
+
+    /// Keep Downloaded was turned on or off for `paths` and read back: show it now.
+    pub fn set_pins(&mut self, paths: &[PathBuf], pinned: bool, cx: &mut Context<Self>) {
+        for path in paths {
+            if pinned {
+                self.pins.insert(path.clone());
+            } else {
+                self.pins.remove(path);
+            }
+        }
+        cx.notify();
     }
 
     /// The fresh gate for automatic readers. It never trusts this cache.
@@ -284,15 +317,25 @@ impl CloudStatuses {
         let provider = self.provider.clone();
         let paths: Vec<PathBuf> = requests.iter().map(|request| request.path.clone()).collect();
         cx.spawn(async move |this, cx| {
-            let statuses = cx.background_spawn(async move { provider.batch(&paths) }).await;
-            this.update(cx, |this, cx| this.accept(&requests, statuses, cx)).ok();
+            let (statuses, pins) = cx
+                .background_spawn(async move {
+                    let statuses = provider.batch(&paths);
+                    let pins: Vec<bool> = paths.iter().map(|path| provider.pinned(path)).collect();
+                    (statuses, pins)
+                })
+                .await;
+            this.update(cx, |this, cx| this.accept(&requests, statuses, pins, cx)).ok();
         })
         .detach();
     }
 
-    fn accept(&mut self, requests: &[Request], statuses: Vec<CloudStatus>, cx: &mut Context<Self>) {
+    fn accept(&mut self, requests: &[Request], statuses: Vec<CloudStatus>, pins: Vec<bool>, cx: &mut Context<Self>) {
         self.batch_in_flight = false;
-        let changed = self.apply(requests, statuses);
+        let mut changed = false;
+        for (request, pinned) in requests.iter().zip(pins) {
+            changed |= if pinned { self.pins.insert(request.path.clone()) } else { self.pins.remove(&request.path) };
+        }
+        changed |= self.apply(requests, statuses);
         if changed {
             cx.notify();
         }
@@ -392,6 +435,26 @@ pub struct TestStatuses(Arc<std::sync::Mutex<HashMap<PathBuf, CloudStatus>>>);
 #[cfg(test)]
 impl Global for TestStatuses {}
 
+/// Test setup: the items `TestProvider` reads as marked Keep Downloaded.
+#[cfg(test)]
+#[derive(Clone, Default)]
+pub struct TestPins(Arc<std::sync::Mutex<HashSet<PathBuf>>>);
+
+#[cfg(test)]
+impl Global for TestPins {}
+
+#[cfg(test)]
+impl TestPins {
+    pub fn set(&self, path: &Path, pinned: bool) {
+        let mut pins = self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if pinned {
+            pins.insert(path.to_path_buf());
+        } else {
+            pins.remove(path);
+        }
+    }
+}
+
 #[cfg(test)]
 pub fn set_test_status(cx: &mut App, path: impl Into<PathBuf>, status: CloudStatus) {
     if let Some(global) = cx.try_global::<TestStatuses>() {
@@ -400,12 +463,16 @@ pub fn set_test_status(cx: &mut App, path: impl Into<PathBuf>, status: CloudStat
 }
 
 #[cfg(test)]
-struct TestProvider(Arc<std::sync::Mutex<HashMap<PathBuf, CloudStatus>>>);
+struct TestProvider(Arc<std::sync::Mutex<HashMap<PathBuf, CloudStatus>>>, TestPins);
 
 #[cfg(test)]
 impl CloudProvider for TestProvider {
     fn status(&self, path: &Path) -> CloudStatus {
         self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get(path).copied().unwrap_or(CloudStatus::Local)
+    }
+
+    fn pinned(&self, path: &Path) -> bool {
+        self.1.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).contains(path)
     }
 }
 
@@ -467,6 +534,7 @@ mod tests {
                 batch_in_flight: false,
                 poll_scheduled: false,
                 requested: HashMap::new(),
+                pins: HashSet::new(),
             },
             Arc::new(crow_fs::AllowAll),
         )
