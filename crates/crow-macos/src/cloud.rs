@@ -100,6 +100,34 @@ fn classify(ubiquitous: Option<bool>, downloading: bool, dataless: bool, status:
     }
 }
 
+/// Ask the system to download one iCloud item (a folder downloads its
+/// contents). Blocking; returns once the request is accepted, not when the bytes
+/// have arrived. This moves no bytes Crow owns, so it does not go through
+/// `crow_fs::ops` and has no Undo.
+pub fn start_download(path: &Path) -> std::io::Result<()> {
+    if !crate::valid_path(path) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a usable path"));
+    }
+    autoreleasepool(|_| {
+        objc2_foundation::NSFileManager::defaultManager()
+            .startDownloadingUbiquitousItemAtURL_error(&crate::ns_url(path))
+            .map_err(|e| std::io::Error::other(e.localizedDescription().to_string()))
+    })
+}
+
+/// Remove the local copy of one iCloud item; the item stays in iCloud. Blocking.
+/// Like `start_download`, not a Crow file operation.
+pub fn evict(path: &Path) -> std::io::Result<()> {
+    if !crate::valid_path(path) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a usable path"));
+    }
+    autoreleasepool(|_| {
+        objc2_foundation::NSFileManager::defaultManager()
+            .evictUbiquitousItemAtURL_error(&crate::ns_url(path))
+            .map_err(|e| std::io::Error::other(e.localizedDescription().to_string()))
+    })
+}
+
 /// The fresh app gate: cheap flags first, Foundation only for a known cloud
 /// candidate. A cloud symlink is ambiguous unless its target is positively local.
 pub struct SystemReadGate;

@@ -14,7 +14,8 @@ pub mod trash;
 mod watch;
 
 pub use cloud::{
-    AllowAll, CloudStatus, ReadDecision, ReadGate, ReadHint, dataless_flags, dataless_metadata, is_cloud_candidate,
+    AllowAll, CloudAction, CloudCommands, CloudItem, CloudStatus, ReadDecision, ReadGate, ReadHint, cloud_commands,
+    dataless_flags, dataless_metadata, describe_failure, icloud_drive, is_cloud_candidate, placeholder_files,
     status_age_limit,
 };
 pub use listing::{

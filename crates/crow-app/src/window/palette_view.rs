@@ -234,9 +234,13 @@ impl CrowWindow {
         let folders = {
             let ui = cx.global::<Ui>();
             let projects = crate::git::project_folders(cx);
-            palette::folder_candidates(favorites, recents, projects, subfolders, &home, |path| {
+            let mut folders = palette::folder_candidates(favorites, recents, projects, subfolders, &home, |path| {
                 ui.recent.last_visit(path)
-            })
+            });
+            if let Some(icloud) = &ui.icloud {
+                palette::with_icloud_drive(&mut folders, icloud);
+            }
+            folders
         };
         let (mode, text) = match query.strip_prefix('>') {
             Some(rest) => (PaletteMode::Commands, rest.to_owned()),

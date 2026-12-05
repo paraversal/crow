@@ -232,11 +232,12 @@ show = true
 # tags from Spotlight; Finder's unused list is private). Case-sensitive.
 # pinned_tags = ["Work", "review"]
 
-# Optional section layout. `tags`, `saved-queries`, `recent` and `locations` are
-# built-ins; a plugin section uses its exact package ID. Unlisted sections follow
-# in the usual order.
+# Optional section layout. `icloud`, `tags`, `saved-queries`, `recent` and
+# `locations` are built-ins; a plugin section uses its exact package ID. Unlisted
+# sections follow in the usual order. `icloud` (iCloud Drive) shows only while
+# iCloud Drive is on; `[section.icloud]` with `show = false` hides it.
 # [sections]
-# order = ["tags", "saved-queries", "recent", "example.p1b-fixture.folders", "locations"]
+# order = ["icloud", "tags", "saved-queries", "recent", "example.p1b-fixture.folders", "locations"]
 #
 # [section."example.p1b-fixture.folders"]
 # show = true

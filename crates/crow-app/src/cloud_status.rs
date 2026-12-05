@@ -87,7 +87,14 @@ pub struct CloudStatuses {
     next_source: Cell<u64>,
     batch_in_flight: bool,
     poll_scheduled: bool,
+    /// Items a Download Now was just sent for. The system takes about a second to
+    /// report `Downloading`; until then a `NotDownloaded` read shows as downloading,
+    /// so the row doesn't flicker back.
+    requested: HashMap<PathBuf, Instant>,
 }
+
+/// How long after a download request a `NotDownloaded` read still shows as downloading.
+const REQUEST_HOLD: Duration = Duration::from_secs(4);
 
 #[derive(Clone)]
 pub struct CloudStatusService(pub Entity<CloudStatuses>);
@@ -116,6 +123,7 @@ pub fn read_gate(cx: &App) -> Arc<dyn ReadGate> {
 
 pub fn init_at(cx: &mut App) {
     install(cx, Arc::new(SystemProvider), Arc::new(crow_macos::SystemReadGate));
+    crate::cloud_commands::init_at(cx);
 }
 
 /// Test app setup: a controllable provider and gate. `ui::init_for_tests` uses
@@ -125,6 +133,7 @@ pub fn init_for_tests(cx: &mut App) {
     let statuses = Arc::new(std::sync::Mutex::new(HashMap::new()));
     cx.set_global(TestStatuses(statuses.clone()));
     install(cx, Arc::new(TestProvider(statuses.clone())), Arc::new(TestGate(statuses)));
+    crate::cloud_commands::init_for_tests(cx);
 }
 
 fn install(cx: &mut App, provider: Arc<dyn CloudProvider>, gate: Arc<dyn ReadGate>) {
@@ -140,6 +149,7 @@ fn install(cx: &mut App, provider: Arc<dyn CloudProvider>, gate: Arc<dyn ReadGat
         next_source: Cell::new(0),
         batch_in_flight: false,
         poll_scheduled: false,
+        requested: HashMap::new(),
     });
     cx.set_global(CloudStatusService(entity));
 }
@@ -155,6 +165,21 @@ impl CloudStatuses {
     /// cache, not `Unknown`.
     pub fn status(&self, path: &Path) -> Option<CloudStatus> {
         self.cache.get(path).map(|entry| entry.status)
+    }
+
+    /// Download Now was requested for `paths`: show them as downloading at once and
+    /// keep showing it until the system reports the state itself.
+    pub fn mark_download_requested(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
+        let now = Instant::now();
+        for path in paths {
+            self.requested.insert(path.clone(), now);
+            self.next_version += 1;
+            self.versions.insert(path.clone(), self.next_version);
+            self.pending.remove(path);
+            self.cache.insert(path.clone(), Cached { status: CloudStatus::Downloading, checked: now });
+        }
+        cx.notify();
+        self.request_stale(cx);
     }
 
     /// The fresh gate for automatic readers. It never trusts this cache.
@@ -280,6 +305,11 @@ impl CloudStatuses {
         for (request, status) in requests.iter().zip(statuses) {
             if self.versions.get(&request.path) != Some(&request.version) || !self.pending.remove(&request.path) {
                 continue;
+            }
+            let held = self.requested.get(&request.path).is_some_and(|at| at.elapsed() < REQUEST_HOLD);
+            let status = if held && status == CloudStatus::NotDownloaded { CloudStatus::Downloading } else { status };
+            if !held || status != CloudStatus::Downloading {
+                self.requested.remove(&request.path);
             }
             if self.cache.get(&request.path).is_none_or(|entry| entry.status != status) {
                 changed = true;
@@ -436,6 +466,7 @@ mod tests {
                 next_source: Cell::new(0),
                 batch_in_flight: false,
                 poll_scheduled: false,
+                requested: HashMap::new(),
             },
             Arc::new(crow_fs::AllowAll),
         )

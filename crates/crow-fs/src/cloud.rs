@@ -180,9 +180,167 @@ pub fn status_age_limit(status: CloudStatus) -> std::time::Duration {
     }
 }
 
+/// The folder iCloud Drive syncs into. It exists only while iCloud Drive is on.
+pub fn icloud_drive(home: &Path) -> PathBuf {
+    home.join("Library/Mobile Documents/com~apple~CloudDocs")
+}
+
+/// One selected item as the iCloud commands see it: its cached status and
+/// whether it is a folder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CloudItem {
+    pub status: CloudStatus,
+    pub is_dir: bool,
+}
+
+/// Which iCloud commands a selection offers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CloudCommands {
+    pub download_now: bool,
+    pub remove_download: bool,
+}
+
+/// The availability rule. Download Now when any item is `NotDownloaded`;
+/// Remove Download when any is `Downloaded`. A folder's own status says nothing
+/// about its contents (a folder with only placeholders reads `Downloaded`), so a
+/// folder that is part of iCloud, in either state, offers both. Local, unknown
+/// and mid-download items offer neither.
+pub fn cloud_commands(items: &[CloudItem]) -> CloudCommands {
+    let mut commands = CloudCommands::default();
+    for item in items {
+        match (item.status, item.is_dir) {
+            (CloudStatus::NotDownloaded, _) => commands.download_now = true,
+            (CloudStatus::Downloaded, true) => {
+                commands.download_now = true;
+                commands.remove_download = true;
+            }
+            (CloudStatus::Downloaded, false) => commands.remove_download = true,
+            (CloudStatus::Local | CloudStatus::Downloading | CloudStatus::Unknown, _) => {}
+        }
+    }
+    commands
+}
+
+/// The files below `root` (or `root` itself, when it is a file) that `is_placeholder`
+/// says have no local data. Needed because the system's download request does not
+/// recurse into a folder. Symlinks are not followed and nothing is opened; listing
+/// a placeholder folder downloads nothing. Unreadable folders are skipped.
+pub fn placeholder_files(root: &Path, is_placeholder: &dyn Fn(&Metadata) -> bool) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(path) = stack.pop() {
+        let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
+        if meta.is_dir() {
+            if let Ok(children) = std::fs::read_dir(&path) {
+                stack.extend(children.flatten().map(|child| child.path()));
+            }
+        } else if meta.is_file() && is_placeholder(&meta) {
+            found.push(path);
+        }
+    }
+    found.sort();
+    found
+}
+
+/// A refusal from the system turned into a sentence about the item. The system's
+/// own wording ("The file couldn't be saved.") does not say why.
+pub fn describe_failure(action: CloudAction, name: &str, system_message: &str) -> String {
+    let verb = match action {
+        CloudAction::Download => "download",
+        CloudAction::RemoveDownload => "remove the download of",
+    };
+    let lower = system_message.to_lowercase();
+    let reason = if lower.contains("couldn’t be saved") || lower.contains("couldn't be saved") {
+        match action {
+            CloudAction::RemoveDownload => "it has changes that haven't been uploaded yet".to_owned(),
+            CloudAction::Download => "it isn't in iCloud, or iCloud can't be reached".to_owned(),
+        }
+    } else if lower.contains("couldn’t be locked") || lower.contains("couldn't be locked") {
+        "it is in use".to_owned()
+    } else if lower.contains("not supported") {
+        "this folder's provider doesn't support it".to_owned()
+    } else if lower.contains("doesn’t exist") || lower.contains("doesn't exist") {
+        "it no longer exists".to_owned()
+    } else {
+        system_message.trim_end_matches('.').to_owned()
+    };
+    format!("Couldn't {verb} '{name}': {reason}")
+}
+
+/// Which iCloud command ran, for messages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CloudAction {
+    Download,
+    RemoveDownload,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn item(status: CloudStatus, is_dir: bool) -> CloudItem {
+        CloudItem { status, is_dir }
+    }
+
+    #[test]
+    fn availability_follows_the_statuses_of_a_mixed_selection() {
+        let none = CloudCommands::default();
+        assert_eq!(cloud_commands(&[]), none);
+        assert_eq!(cloud_commands(&[item(CloudStatus::Local, false), item(CloudStatus::Local, true)]), none);
+        assert_eq!(cloud_commands(&[item(CloudStatus::Downloading, false), item(CloudStatus::Unknown, false)]), none);
+        let download = CloudCommands { download_now: true, remove_download: false };
+        let remove = CloudCommands { download_now: false, remove_download: true };
+        let both = CloudCommands { download_now: true, remove_download: true };
+        assert_eq!(cloud_commands(&[item(CloudStatus::NotDownloaded, false)]), download);
+        assert_eq!(cloud_commands(&[item(CloudStatus::Downloaded, false)]), remove);
+        assert_eq!(
+            cloud_commands(&[item(CloudStatus::NotDownloaded, false), item(CloudStatus::Downloaded, false)]),
+            both,
+            "any placeholder offers Download Now, any local copy offers Remove Download"
+        );
+        assert_eq!(
+            cloud_commands(&[item(CloudStatus::Local, false), item(CloudStatus::NotDownloaded, false)]),
+            download
+        );
+        // A folder's status doesn't describe its contents.
+        assert_eq!(cloud_commands(&[item(CloudStatus::Downloaded, true)]), both);
+        assert_eq!(cloud_commands(&[item(CloudStatus::NotDownloaded, true)]), download);
+        assert_eq!(cloud_commands(&[item(CloudStatus::Local, true)]), none, "a plain folder is not in iCloud");
+    }
+
+    #[test]
+    fn placeholder_walk_finds_files_without_following_links() {
+        let dir = crate::test_support::TempDir::new("crow-fs-cloud-walk-");
+        let root: &Path = &dir;
+        std::fs::create_dir_all(root.join("a/b")).unwrap();
+        std::fs::write(root.join("a/one.txt"), "1").unwrap();
+        std::fs::write(root.join("a/b/two.txt"), "22").unwrap();
+        std::fs::write(root.join("three.bin"), "333").unwrap();
+        std::os::unix::fs::symlink(root.join("a"), root.join("link")).unwrap();
+        // The test marks files by size, standing in for the dataless flag.
+        let big = |meta: &Metadata| meta.len() >= 2;
+        let found = placeholder_files(root, &big);
+        assert_eq!(found, vec![root.join("a/b/two.txt"), root.join("three.bin")]);
+        assert_eq!(placeholder_files(&root.join("three.bin"), &big), vec![root.join("three.bin")]);
+        assert!(placeholder_files(&root.join("missing"), &big).is_empty());
+    }
+
+    #[test]
+    fn failures_name_the_item_and_a_reason() {
+        let message = describe_failure(CloudAction::RemoveDownload, "Report.pdf", "The file couldn’t be saved.");
+        assert_eq!(
+            message,
+            "Couldn't remove the download of 'Report.pdf': it has changes that haven't been uploaded yet"
+        );
+        assert_eq!(
+            describe_failure(CloudAction::RemoveDownload, "a", "The file couldn’t be locked."),
+            "Couldn't remove the download of 'a': it is in use"
+        );
+        assert_eq!(
+            describe_failure(CloudAction::Download, "a", "The operation couldn’t be completed. Offline."),
+            "Couldn't download 'a': The operation couldn’t be completed. Offline"
+        );
+    }
 
     #[test]
     fn downloading_wins_in_the_status_contract() {

@@ -21,7 +21,10 @@ mod system_colors;
 mod titlebar_drag;
 mod volumes;
 
-pub use cloud::{SystemReadGate, status as cloud_status, status_batch as cloud_status_batch};
+pub use cloud::{
+    SystemReadGate, evict as cloud_evict, start_download as cloud_start_download, status as cloud_status,
+    status_batch as cloud_status_batch,
+};
 pub use context_menu::{
     ContextMenuEntry, MenuShortcut, SUBMENU_BASE, SUBMENU_STRIDE, show_context_menu, submenu_choice,
 };
