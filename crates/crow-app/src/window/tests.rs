@@ -275,7 +275,7 @@ fn a_folder_size_appears_after_the_measure(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("down");
     cx.run_until_parked();
     let measuring = label(&mut cx, "alpha");
-    assert!(measuring.contains("size not calculated"), "the measuring draw: {measuring}");
+    assert!(measuring.contains("calculating size"), "the measuring draw waits, it is not `--`: {measuring}");
     cx.update(|_, cx| {
         let service = cx.global::<crate::folder_sizes::SizeService>().0.clone();
         service.update(cx, |service, cx| service.measure_now(cx));
@@ -9938,6 +9938,70 @@ fn open_with_sizes(
         crate::folder_sizes::init_for_tests(cx, std::sync::Arc::new(NamedSizer));
         cx.global_mut::<Ui>().settings.folder_sizes = crow_core::FolderSizesMode::Visible;
     })
+}
+
+/// A window opened on a folder whose sizes are already cached, sorted by size, paints
+/// the sizes and the final order at once: nothing is measured, nothing reorders.
+#[gpui::test]
+fn a_cached_folder_sorted_by_size_paints_sizes_and_order_on_the_first_frame(cx: &mut TestAppContext) {
+    let root = TestRoot::new("cached-sizes-first-frame");
+    let sizes = [("aa", 1_000u64), ("mm", 2_000_000), ("zz", 3_000_000_000)];
+    for (dir, _) in sizes {
+        std::fs::create_dir_all(root.join(dir)).expect("create fixture");
+    }
+    let seeded = root.to_path_buf();
+    let bounds = Bounds::new(point(px(0.), px(0.)), size(px(900.), px(700.)));
+    let options = WindowOptions { window_bounds: Some(WindowBounds::Windowed(bounds)), ..Default::default() };
+    let (view, mut cx) = open_with_before(cx, &seeded, options, |cx| {
+        crate::folder_sizes::init_for_tests(cx, std::sync::Arc::new(NamedSizer));
+        cx.global_mut::<Ui>().settings.folder_sizes = crow_core::FolderSizesMode::Visible;
+        let service = cx.global::<crate::folder_sizes::SizeService>().0.clone();
+        service.update(cx, |service, _| {
+            for (dir, bytes) in sizes {
+                service.seed_for_tests(&seeded.join(dir), bytes);
+            }
+        });
+    });
+    let size_sort = crow_fs::Sort::default().toggled(crow_fs::SortKey::Size);
+    pane(&view, &cx).update(&mut cx, |p, cx| p.set_sort(size_sort, cx));
+    settle(&view, &mut cx);
+    cx.executor().advance_clock(Duration::from_millis(400));
+    cx.run_until_parked();
+    assert_eq!(names(&view, &cx), ["zz", "mm", "aa"], "the cached sizes ordered the list");
+    let label = |cx: &mut VisualTestContext, name: &str| {
+        let selector = format!("row-{name}");
+        cx.update(|window, _| window.debug_interactive_elements().expect("recorded").to_vec())
+            .into_iter()
+            .find(|element| element.selector.as_deref() == Some(selector.as_str()))
+            .and_then(|element| element.label)
+            .unwrap_or_default()
+    };
+    assert!(label(&mut cx, "zz").contains("3.0 GB"), "{}", label(&mut cx, "zz"));
+    let pending = cx.update(|_, cx| {
+        let service = cx.global::<crate::folder_sizes::SizeService>().0.clone();
+        service.read(cx).visible_and_live_requests().1
+    });
+    assert_eq!(pending, 0, "nothing was measured: the cache was fresh");
+}
+
+/// While sizes are still coming in the bottom bar says so, but only once the wait
+/// passes 300 ms, and it goes away when every visible folder has its size.
+#[gpui::test]
+fn the_bottom_bar_shows_sizing_progress_after_a_short_wait(cx: &mut TestAppContext) {
+    let root = fixture("sizing-progress");
+    let (view, mut cx) = open_with_sizes(cx, &root, 900., 700.);
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    assert_eq!(bar_state(&view, &mut cx).sizing, None, "a fast fill never flashes the line");
+    cx.executor().advance_clock(Duration::from_millis(350));
+    cx.run_until_parked();
+    assert_eq!(bar_state(&view, &mut cx).sizing, Some((0, 2)), "two folders wait");
+    cx.update(|_, cx| {
+        let service = cx.global::<crate::folder_sizes::SizeService>().0.clone();
+        service.update(cx, |service, cx| service.measure_now(cx));
+    });
+    cx.run_until_parked();
+    assert_eq!(bar_state(&view, &mut cx).sizing, None, "everything is in");
 }
 
 /// Rows inside an expanded folder sort like the rows above them, by size too.

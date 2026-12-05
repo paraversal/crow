@@ -451,6 +451,9 @@ pub struct ColumnContext<'a> {
     pub time: &'a dyn Fn(Option<SystemTime>) -> String,
     /// A folder's measured size, when the size service has one.
     pub size: &'a dyn Fn(&Entry) -> Option<KnownSize>,
+    /// A folder whose first size is on its way: it shows a dimmed placeholder
+    /// instead of `--`, which keeps meaning "not calculated".
+    pub size_waiting: &'a dyn Fn(&Entry) -> bool,
     /// A ready plugin cell for this entry, keyed by descriptor and version.
     pub plugin_value: Option<PluginValueFn<'a>>,
     /// The entry version the cache was keyed by.
@@ -601,6 +604,9 @@ impl Column for SizeColumn {
             ColumnCell { text: "--".into(), spoken: Some("size not calculated".into()), opacity: 1.0, fade: None }
         } else if entry.is_dir {
             match (cx.size)(entry) {
+                None if (cx.size_waiting)(entry) => {
+                    ColumnCell { text: "…".into(), spoken: Some("calculating size".into()), opacity: 0.5, fade: None }
+                }
                 None => ColumnCell {
                     text: "--".into(),
                     spoken: Some("size not calculated".into()),
@@ -892,7 +898,15 @@ mod tests {
         let kind = |_: &Entry| Arc::<str>::from("Folder");
         let time = |_: Option<SystemTime>| "—".to_owned();
         let size = |_: &Entry| Some(KnownSize { bytes: 1024, stale: false, version: 1 });
-        let cx = ColumnContext { kind: &kind, time: &time, size: &size, plugin_value: None, plugin_version: None };
+        let waiting = |_: &Entry| false;
+        let cx = ColumnContext {
+            kind: &kind,
+            time: &time,
+            size: &size,
+            size_waiting: &waiting,
+            plugin_value: None,
+            plugin_version: None,
+        };
         let cell = SizeColumn.cell(&entry, &cx);
         assert_eq!(cell.text, "--", "Crow does not follow the link, so it has no size");
         assert_eq!(cell.spoken.as_deref(), Some("size not calculated"));

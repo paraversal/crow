@@ -4224,6 +4224,13 @@ impl Pane {
             }
             None => HashMap::new(),
         };
+        let size_waiting: HashSet<PathBuf> = match cx.try_global::<SizeService>() {
+            Some(service) if sizes_enabled => {
+                let service = service.0.read(cx);
+                visible.iter().filter(|path| service.waiting(path)).cloned().collect()
+            }
+            _ => HashSet::new(),
+        };
         if !is_measure_pass(&range, 1, self.folders[0].read(cx).row_count()) {
             self.observe_sizes((self.size_source, 0), &visible, cx);
         }
@@ -4263,10 +4270,12 @@ impl Pane {
         let glide = mode == Effective::Full && self.view_motion.is_none() && active;
         let selection_bg = if active { active_selection(theme) } else { inactive_selection(theme) };
         let size = |entry: &Entry| size_snapshot.get(&entry.path).copied();
+        let waiting = |entry: &Entry| size_waiting.contains(&entry.path);
         let column_cx = ColumnContext {
             kind: &kind,
             time: &format_time,
             size: &size,
+            size_waiting: &waiting,
             plugin_value: Some(&plugin_value),
             plugin_version: Some(&plugin_version),
         };

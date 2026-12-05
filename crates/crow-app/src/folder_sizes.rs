@@ -32,6 +32,8 @@ pub const SAVE_MAX_DELAY: Duration = Duration::from_secs(30);
 /// A pane that stops reporting (a closed window) stops keeping its rows alive.
 const SOURCE_TTL: Duration = Duration::from_secs(5);
 const WORKERS: usize = 2;
+/// The bottom bar's "Sizing n of m folders" waits this long, so a quick fill doesn't flash it.
+pub const SIZING_SHOWS_AFTER: Duration = Duration::from_millis(300);
 /// A stale size is not walked again sooner than this after its last measurement...
 const REMEASURE_MIN: Duration = Duration::from_secs(30);
 /// ...or sooner than this many times the last walk's duration, if that is longer.
@@ -325,6 +327,29 @@ impl Scheduler {
         self.sizes.get(path).copied()
     }
 
+    fn waiting(&self, path: &Path) -> bool {
+        !self.sizes.contains_key(path) && !self.failed.contains(path)
+    }
+
+    /// `(still waiting, visible)`: rows with no size yet, or a stale one to be walked
+    /// again (not throttled), against every visible folder row.
+    fn progress(&self) -> (usize, usize) {
+        let (waiting, total) = self.waiting_and_total();
+        (total - waiting, total)
+    }
+
+    fn waiting_and_total(&self) -> (usize, usize) {
+        let waiting = self
+            .visible
+            .iter()
+            .filter(|path| {
+                !self.failed.contains(*path)
+                    && self.sizes.get(*path).is_none_or(|size| size.stale && !self.throttled(path))
+            })
+            .count();
+        (waiting, self.visible.len())
+    }
+
     /// Every visible row has a fresh size (or a walk that failed, which will not
     /// produce one). Q3: the list re-sorts once, here.
     fn visible_complete(&self) -> bool {
@@ -354,6 +379,8 @@ pub struct FolderSizes {
     /// Paths the one-off command measured while the setting is off; the Size
     /// column shows these even though automatic measuring is off.
     manual: HashSet<PathBuf>,
+    /// Since when visible rows have waited for a size (on the motion clock).
+    busy_since: Option<Instant>,
     /// Tests measure synchronously on the main thread with this fake sizer.
     #[cfg(test)]
     test_sizer: Option<Arc<dyn Sizer>>,
@@ -392,6 +419,7 @@ pub fn init_at(cx: &mut App, cache_dir: PathBuf, watcher: bool) {
         generation: 0,
         next_source: Cell::new(0),
         manual: HashSet::new(),
+        busy_since: None,
         #[cfg(test)]
         test_sizer: None,
         #[cfg(test)]
@@ -422,6 +450,7 @@ pub fn init_for_tests(cx: &mut App, sizer: Arc<dyn Sizer>) {
         generation: 0,
         next_source: Cell::new(0),
         manual: HashSet::new(),
+        busy_since: None,
         test_sizer: Some(sizer),
         pending: Vec::new(),
     });
@@ -441,6 +470,39 @@ impl FolderSizes {
 
     pub fn size(&self, path: &Path) -> Option<SizeView> {
         self.scheduler.size(path)
+    }
+
+    /// A folder row whose first size has not arrived and whose walk did not fail:
+    /// the Size column shows a placeholder, not `--`.
+    pub fn waiting(&self, path: &Path) -> bool {
+        self.scheduler.waiting(path)
+    }
+
+    /// `(done, total)` visible folder rows while some still wait for a size, once
+    /// that has lasted `SIZING_SHOWS_AFTER`: a fast fill never shows it.
+    pub fn sizing(&self) -> Option<(usize, usize)> {
+        let since = self.busy_since?;
+        (crate::clock::elapsed(since) >= SIZING_SHOWS_AFTER).then(|| self.scheduler.progress())
+    }
+
+    /// Start or stop the "busy" clock behind `sizing`. When it starts, wake the
+    /// panes once the delay has passed so the line can appear.
+    fn track_busy(&mut self, cx: &mut Context<Self>) {
+        let (waiting, _) = self.scheduler.waiting_and_total();
+        if waiting == 0 {
+            if self.busy_since.take().is_some() {
+                cx.notify();
+            }
+            return;
+        }
+        if self.busy_since.is_none() {
+            self.busy_since = Some(crate::clock::now());
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(SIZING_SHOWS_AFTER).await;
+                this.update(cx, |_, cx| cx.notify()).ok();
+            })
+            .detach();
+        }
     }
 
     /// Whether every visible row's size is in (or its walk failed). The pane
@@ -492,6 +554,7 @@ impl FolderSizes {
         let cache = self.cache.read().unwrap_or_else(|poisoned| poisoned.into_inner());
         let requests = self.scheduler.observe(source, paths, &cache);
         drop(cache);
+        self.track_busy(cx);
         #[cfg(test)]
         if self.test_sizer.is_some() {
             self.pending.extend(requests);
@@ -500,6 +563,16 @@ impl FolderSizes {
         for request in requests {
             self.dispatch(request);
         }
+    }
+
+    /// A size the saved cache would have held when the app started.
+    #[cfg(test)]
+    pub fn seed_for_tests(&mut self, path: &Path, bytes: u64) {
+        let mut cache = self.cache.write().unwrap_or_else(|poisoned| poisoned.into_inner());
+        // io-ok: test seeding; the inode must match the folder or validation would stale it.
+        let inode = std::fs::metadata(path).map(|meta| inode(&meta)).unwrap_or(0);
+        cache.insert(path, inode, &Measured { bytes, ..Default::default() }, 0, 1);
+        self.scheduler.seed(&cache);
     }
 
     /// How many rows the panes' reports leave visible, and how many walks are queued
@@ -530,6 +603,7 @@ impl FolderSizes {
         }
         if changed {
             self.generation += 1;
+            self.track_busy(cx);
             cx.notify();
         }
     }
@@ -659,6 +733,7 @@ impl FolderSizes {
             if let Some(save) = &self.save {
                 save.send(()).ok();
             }
+            self.track_busy(cx);
             cx.notify();
         }
     }
@@ -726,6 +801,7 @@ impl FolderSizes {
         }
         if visible {
             self.generation += 1;
+            self.track_busy(cx);
             cx.notify();
         }
     }

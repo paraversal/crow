@@ -128,10 +128,12 @@ mod tests {
         let kind = |_: &Entry| "Text".into();
         let time = |_: Option<std::time::SystemTime>| String::new();
         let size = |_: &Entry| None;
+        let waiting = |_: &Entry| false;
         let cx = ColumnContext {
             kind: &kind,
             time: &time,
             size: &size,
+            size_waiting: &waiting,
             plugin_value: Some(&value),
             plugin_version: Some(&version),
         };
