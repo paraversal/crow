@@ -1,7 +1,7 @@
 //! App-wide UI state: settings, view settings, the sidebar's configuration,
 //! recent folders, volumes and the theme, reloaded live for every window.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -477,6 +477,8 @@ struct Watchers {
     colors_rx: Receiver<()>,
     _colors: Option<crow_macos::SystemColorWatcher>,
     _config: Option<RecommendedWatcher>,
+    /// Folders watched because a config file is a symlink into them.
+    config_links: BTreeSet<PathBuf>,
     _icon: Option<RecommendedWatcher>,
     _mounts: Option<crow_macos::MountWatcher>,
 }
@@ -550,6 +552,8 @@ pub fn init_at(cx: &mut App, config_dir: PathBuf, state_dir: PathBuf, home: Path
     .and_then(|mut w| w.watch(&config_dir, RecursiveMode::NonRecursive).map(|()| w))
     .inspect_err(|e| tracing::warn!("config watch: {e}"))
     .ok();
+    // io-ok: startup: edits behind symlinked config files must reload from the first frame
+    let links = crow_core::linked_dirs(&config_dir);
     let (icon_tx, icon_rx) = mpsc::channel();
     let icon_watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
         if res.is_ok() {
@@ -578,7 +582,9 @@ pub fn init_at(cx: &mut App, config_dir: PathBuf, state_dir: PathBuf, home: Path
         _config: config_watcher,
         _icon: icon_watcher,
         _mounts: mounts,
+        config_links: BTreeSet::new(),
     });
+    watch_config_links(links, cx);
 
     refresh_volumes(cx);
     refresh_icloud(cx);
@@ -845,6 +851,7 @@ struct LoadedConfig {
     sidebar: Result<SidebarConfig, String>,
     exclude: Result<crow_core::Exclude, String>,
     keys: Result<crow_core::keymap_edit::KeyOverrides, String>,
+    links: BTreeSet<PathBuf>,
     /// `Ui::write_epoch` when the read started.
     epochs: [u64; KEYS + 1],
 }
@@ -871,18 +878,41 @@ pub fn reload_config(cx: &mut App) {
             exclude: crow_core::load_exclude(&config),
             // io-ok: background task
             keys: read_keys(&config),
+            // io-ok: background task
+            links: crow_core::linked_dirs(&config),
             epochs,
         }
     });
     cx.spawn(async move |cx| {
-        let loaded = task.await;
+        let mut loaded = task.await;
         cx.update(|cx| {
+            watch_config_links(std::mem::take(&mut loaded.links), cx);
             if cx.global::<Ui>().config_reload_generation == generation {
                 apply_loaded_config(loaded, cx);
             }
         });
     })
     .detach();
+}
+
+/// Also watch the folders behind symlinked config files; links can appear while Crow runs.
+fn watch_config_links(links: BTreeSet<PathBuf>, cx: &mut App) {
+    if cx.try_global::<Watchers>().is_none() {
+        return;
+    }
+    let watchers = cx.global_mut::<Watchers>();
+    let Some(watcher) = watchers._config.as_mut() else { return };
+    for dir in links {
+        if watchers.config_links.contains(&dir) {
+            continue;
+        }
+        match watcher.watch(&dir, RecursiveMode::NonRecursive) {
+            Ok(()) => {
+                watchers.config_links.insert(dir);
+            }
+            Err(error) => tracing::warn!("config watch {}: {error}", dir.display()),
+        }
+    }
 }
 
 fn apply_loaded_config(loaded: LoadedConfig, cx: &mut App) {
@@ -897,6 +927,7 @@ fn apply_loaded_config(loaded: LoadedConfig, cx: &mut App) {
         exclude: new_exclude,
         keys: new_keys,
         epochs,
+        links: _,
     } = loaded;
     let current = ui.write_epoch;
     let fresh = |which: usize| current[which] == epochs[which];

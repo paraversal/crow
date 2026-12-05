@@ -32,8 +32,8 @@ mod usage;
 mod views;
 
 pub use config::{
-    abbreviate_home, cache_dir, edit_toml, expand_home, file_message, home, parse_error, set_value, state_dir,
-    write_atomic,
+    abbreviate_home, cache_dir, edit_toml, expand_home, file_message, home, linked_dirs, parse_error, set_value,
+    state_dir, write_atomic,
 };
 pub use exclude::{
     DEFAULT_EXCLUDE, Exclude, ExcludeSet, SetName, SetRules, exclude_path, load_exclude, save_exclude_enabled,
