@@ -138,6 +138,14 @@ impl Cache {
         self.mark_stale(path);
     }
 
+    /// Every entry may be out of date (events were dropped), but the bytes are the
+    /// best known size until the next walk.
+    pub fn mark_all_stale(&mut self) {
+        for entry in self.entries.values_mut() {
+            entry.stale = true;
+        }
+    }
+
     /// Drop the least recently measured entries until at most `max` remain.
     pub fn prune(&mut self, max: usize) {
         if self.entries.len() <= max {
@@ -309,6 +317,17 @@ mod tests {
         assert!(cache.get(Path::new("/a/b")).unwrap().stale);
         assert!(cache.get(Path::new("/a")).unwrap().stale);
         assert!(!cache.get(Path::new("/x")).unwrap().stale);
+    }
+
+    #[test]
+    fn marking_everything_stale_keeps_the_bytes() {
+        let mut cache = Cache::default();
+        cache.insert(Path::new("/a"), 1, &measured(10, 1, 0), 5, 1);
+        cache.insert(Path::new("/b"), 2, &measured(20, 1, 0), 5, 1);
+        cache.mark_all_stale();
+        assert_eq!(cache.len(), 2);
+        assert!(cache.get(Path::new("/a")).is_some_and(|entry| entry.stale && entry.bytes == 10));
+        assert!(cache.get(Path::new("/b")).is_some_and(|entry| entry.stale && entry.bytes == 20));
     }
 
     #[test]
