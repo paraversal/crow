@@ -2106,6 +2106,66 @@ fn favorites_can_be_placed_after_another_section_and_the_cursor_walks_them_in_th
 }
 
 #[gpui::test]
+fn a_moved_favorites_block_still_reorders_collapses_and_takes_additions(cx: &mut TestAppContext) {
+    let root = fixture("sidebar-favorites-moved-edit");
+    let drive = fixture("sidebar-favorites-moved-edit-drive");
+    let (view, mut cx) = open_with_icloud(cx, &root, Some(drive.to_path_buf()));
+    let (alpha, beta) = (root.join("alpha"), root.join("beta"));
+    let config = format!("{}\n[sections]\norder = [\"icloud\", \"favorites\"]\n", favorites_toml(&[&alpha, &beta]));
+    write_config(&view, &mut cx, "sidebar.toml", &config);
+    cx.update(|_, cx| cx.global_mut::<crate::ui::Ui>().feedback.mode = crow_core::motion::Effective::Off);
+    let sidebar = view.read_with(&cx, |w, _| w.sidebar.clone());
+
+    // Drag: rows 3 and 4 are the favorites now (iCloud title, iCloud Drive, Favorites title).
+    let from = cx.debug_bounds("sidebar-3").expect("first favorite row");
+    let to = cx.debug_bounds("sidebar-4").expect("second favorite row");
+    let start = gpui::point(from.left() + gpui::px(20.), from.top() + gpui::px(6.));
+    let over = gpui::point(to.left() + gpui::px(20.), to.bottom() - gpui::px(3.));
+    cx.simulate_mouse_down(start, gpui::MouseButton::Left, gpui::Modifiers::default());
+    cx.simulate_mouse_move(over, Some(gpui::MouseButton::Left), gpui::Modifiers::default());
+    assert_eq!(sidebar.read_with(&cx, |s, _| s.insert_slot()), Some((0, 2)), "one slot below beta");
+    cx.simulate_mouse_up(over, gpui::MouseButton::Left, gpui::Modifiers::default());
+    settle(&view, &mut cx);
+    let favorites = |cx: &VisualTestContext| -> Vec<PathBuf> {
+        sidebar_paths(cx).into_iter().filter(|path| *path != drive.to_path_buf()).collect()
+    };
+    assert_eq!(favorites(&cx), [beta.clone(), alpha.clone()], "the drag reorders the moved block");
+    let spoken: Vec<String> = sidebar_looks(&view, &mut cx).into_iter().map(|look| look.spoken).collect();
+    assert_eq!(spoken[..3], ["iCloud section, expanded", "iCloud Drive", "Favorites section, expanded"]);
+
+    // Add to Sidebar from the list goes to the favorites group, wherever the block sits.
+    let gamma = root.join("gamma");
+    std::fs::create_dir_all(&gamma).expect("gamma");
+    cx.update(|_, cx| crate::ui::reload_config(cx));
+    settle(&view, &mut cx);
+    pane(&view, &cx).update(&mut cx, |pane, cx| pane.navigate(root.to_path_buf(), cx));
+    settle(&view, &mut cx);
+    click_selector(&mut cx, "row-gamma");
+    cx.simulate_keystrokes("ctrl-cmd-t");
+    settle(&view, &mut cx);
+    assert_eq!(favorites(&cx), [beta.clone(), alpha.clone(), gamma.clone()], "added at the group's end");
+
+    // The group's title collapses the favorites alone, not the iCloud section.
+    click_selector(&mut cx, "sidebar-header-favorites-group-0");
+    settle(&view, &mut cx);
+    assert_eq!(sidebar_paths(&cx), [drive.to_path_buf()], "only iCloud Drive is left");
+    let spoken: Vec<String> = sidebar_looks(&view, &mut cx).into_iter().map(|look| look.spoken).collect();
+    assert_eq!(spoken, ["iCloud section, expanded", "iCloud Drive", "Favorites section, collapsed"]);
+    click_selector(&mut cx, "sidebar-header-favorites-group-0");
+    settle(&view, &mut cx);
+
+    // Keyboard reorder from the cursor: Cmd-Option-Up on the second favorite.
+    if !sidebar_focused(&view, &mut cx) {
+        cx.simulate_keystrokes("tab");
+    }
+    sidebar.update(&mut cx, |sidebar, cx| sidebar.set_cursor_for_test(4, cx));
+    cx.simulate_keystrokes("cmd-alt-up");
+    settle(&view, &mut cx);
+    assert_eq!(favorites(&cx), [alpha, beta, gamma], "Cmd-Option-Up moves the favorite under the cursor");
+    assert_eq!(sidebar.read_with(&cx, |s, _| s.cursor()), 3, "…and the cursor goes with it");
+}
+
+#[gpui::test]
 fn the_icloud_row_has_a_context_menu_and_is_a_palette_place(cx: &mut TestAppContext) {
     use crate::context_menu::SidebarMenuKind;
     let root = fixture("sidebar-icloud-menu");
