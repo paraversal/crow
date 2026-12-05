@@ -15,8 +15,8 @@ use objc2_app_kit::{
 use objc2_foundation::{
     NSArray, NSFileManager, NSNotification, NSNumber, NSOperationQueue, NSString, NSURLResourceKey,
     NSURLVolumeAvailableCapacityForImportantUsageKey, NSURLVolumeAvailableCapacityKey, NSURLVolumeIsBrowsableKey,
-    NSURLVolumeIsEjectableKey, NSURLVolumeIsInternalKey, NSURLVolumeIsRemovableKey, NSURLVolumeLocalizedNameKey,
-    NSURLVolumeTotalCapacityKey, NSVolumeEnumerationOptions,
+    NSURLVolumeIsEjectableKey, NSURLVolumeIsInternalKey, NSURLVolumeIsReadOnlyKey, NSURLVolumeIsRemovableKey,
+    NSURLVolumeLocalizedNameKey, NSURLVolumeTotalCapacityKey, NSVolumeEnumerationOptions,
 };
 
 use crate::main_thread;
@@ -31,6 +31,16 @@ pub struct Volume {
     pub free_bytes: u64,
     /// Removable media, disk images and network shares, which get an Eject button.
     pub ejectable: bool,
+    /// Mounted read-only (most disk images, the sealed system volume's own mount).
+    pub read_only: bool,
+}
+
+impl Volume {
+    /// Whether the sidebar shows "n GB free": not for a read-only volume (a mounted
+    /// disk image has none worth showing, as in Finder).
+    pub fn shows_free_space(&self) -> bool {
+        self.total_bytes > 0 && !self.read_only
+    }
 }
 
 /// The volumes Finder lists, root first. Safe on any thread; network volumes can
@@ -47,6 +57,7 @@ pub fn volumes() -> Vec<Volume> {
                 NSURLVolumeIsEjectableKey,
                 NSURLVolumeIsRemovableKey,
                 NSURLVolumeIsInternalKey,
+                NSURLVolumeIsReadOnlyKey,
                 NSURLVolumeIsBrowsableKey,
             ]
         };
@@ -88,6 +99,7 @@ pub fn volumes() -> Vec<Volume> {
                         total_bytes: number(NSURLVolumeTotalCapacityKey).unwrap_or(0),
                         free_bytes: free,
                         ejectable,
+                        read_only: flag(NSURLVolumeIsReadOnlyKey),
                         path,
                     })
                 }
@@ -170,5 +182,21 @@ mod tests {
         assert_eq!(root.path, Path::new("/"));
         assert!(!root.ejectable);
         assert!(root.total_bytes >= root.free_bytes && root.total_bytes > 0, "{root:?}");
+        assert!(root.shows_free_space(), "the startup disk always shows its space: {root:?}");
+    }
+
+    #[test]
+    fn read_only_volumes_show_no_free_space() {
+        let volume = |path: &str, read_only: bool, total_bytes: u64| Volume {
+            name: "V".into(),
+            path: PathBuf::from(path),
+            total_bytes,
+            free_bytes: 1,
+            ejectable: true,
+            read_only,
+        };
+        assert!(volume("/Volumes/Data", false, 10).shows_free_space());
+        assert!(!volume("/Volumes/Image", true, 10).shows_free_space(), "a read-only disk image");
+        assert!(!volume("/Volumes/Empty", false, 0).shows_free_space(), "no capacity, nothing to show");
     }
 }

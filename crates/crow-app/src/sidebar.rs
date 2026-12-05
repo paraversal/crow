@@ -1299,14 +1299,14 @@ impl Sidebar {
         for (i, row) in selectable.into_iter().enumerate() {
             let label = labels[i].clone();
             let bar = match row {
-                Row::Volume(v) if v.total_bytes > 0 => {
+                Row::Volume(v) if v.shows_free_space() => {
                     let used = (1.0 - v.free_bytes as f32 / v.total_bytes as f32).clamp(0.0, 1.0);
                     Some((used, bar_tone(used)))
                 }
                 _ => None,
             };
             let right = match row {
-                Row::Volume(v) if v.total_bytes > 0 => Some(format!("{} free", short_bytes(v.free_bytes))),
+                Row::Volume(v) if v.shows_free_space() => Some(format!("{} free", short_bytes(v.free_bytes))),
                 Row::Favorite(_, f) => f.key.filter(|_| vim).map(|key| key.to_string()),
                 // Projects rows put the branch after the name, like pinned repositories.
                 Row::PluginItem { section, .. } if section == crate::git::PROJECTS_SECTION => None,
@@ -1327,13 +1327,22 @@ impl Sidebar {
                 }
                 None => {
                     let spoken = match row {
-                        Row::Volume(v) => format!(
-                            "{label}, {} free of {}{}{}",
-                            human_bytes(v.free_bytes),
-                            human_bytes(v.total_bytes),
-                            if v.ejectable { ", ejectable" } else { "" },
-                            if bar.is_some_and(|(_, tone)| tone == BarTone::Warning) { ", almost full" } else { "" }
-                        ),
+                        Row::Volume(v) => {
+                            let space = if v.shows_free_space() {
+                                format!(", {} free of {}", human_bytes(v.free_bytes), human_bytes(v.total_bytes))
+                            } else {
+                                String::new()
+                            };
+                            format!(
+                                "{label}{space}{}{}",
+                                if v.ejectable { ", ejectable" } else { "" },
+                                if bar.is_some_and(|(_, tone)| tone == BarTone::Warning) {
+                                    ", almost full"
+                                } else {
+                                    ""
+                                }
+                            )
+                        }
                         Row::Favorite(_, f) => match f.key {
                             Some(k) if vim => format!("{label}, mark {k}"),
                             _ => label.clone(),
@@ -2523,7 +2532,9 @@ impl Render for Sidebar {
                 _ => (None, None, None),
             };
             let volume_label = match &row {
-                Row::Volume(v) => Some(format!("{} free of {}", human_bytes(v.free_bytes), human_bytes(v.total_bytes))),
+                Row::Volume(v) if v.shows_free_space() => {
+                    Some(format!("{} free of {}", human_bytes(v.free_bytes), human_bytes(v.total_bytes)))
+                }
                 _ => None,
             };
             let receive_tint = self.receive.as_ref().filter(|(target, _)| target == &path).and_then(|(_, started)| {

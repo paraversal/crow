@@ -1846,6 +1846,7 @@ fn disk_row_shows_free_space_and_keeps_its_aria_label(cx: &mut TestAppContext) {
             total_bytes: 494_384_795_648,
             free_bytes: 182_400_000_000,
             ejectable: true,
+            read_only: false,
         }];
         cx.refresh_windows();
     });
@@ -1867,6 +1868,24 @@ fn disk_row_shows_free_space_and_keeps_its_aria_label(cx: &mut TestAppContext) {
     let disk = looks.iter().find(|look| look.label == "Test HD").expect("volume row");
     assert_eq!(disk.bar.expect("a bar").1, crate::sidebar::BarTone::Warning);
     assert!(disk.spoken.ends_with(", ejectable, almost full"), "{}", disk.spoken);
+    // A read-only volume (a mounted disk image) shows no free space, no bar and no spoken space.
+    cx.update(|_, cx| {
+        cx.global_mut::<Ui>().volumes = vec![crow_macos::Volume {
+            name: "Image".into(),
+            path: root.to_path_buf(),
+            total_bytes: 494_384_795_648,
+            free_bytes: 0,
+            ejectable: true,
+            read_only: true,
+        }];
+        cx.refresh_windows();
+    });
+    cx.run_until_parked();
+    let looks = sidebar_looks(&view, &mut cx);
+    let image = looks.iter().find(|look| look.label == "Image").expect("volume row");
+    assert_eq!(image.right, None, "no free space on a read-only volume");
+    assert!(image.bar.is_none(), "and no capacity bar");
+    assert!(!image.spoken.contains("free"), "nor in what VoiceOver says: {}", image.spoken);
 }
 
 #[gpui::test]
@@ -21105,6 +21124,7 @@ fn cmd_e_ejects_the_volume_under_the_sidebar_cursor(cx: &mut TestAppContext) {
             total_bytes: 1_000_000,
             free_bytes: 500_000,
             ejectable: true,
+            read_only: false,
         }];
         cx.refresh_windows();
     });
