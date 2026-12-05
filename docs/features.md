@@ -32,7 +32,7 @@ Everything Crow does today, by area. A change that adds or removes a feature upd
 
 ## File operations
 - Copy, move, duplicate, trash, delete permanently, empty Trash (home and every volume), new folder and file, rename, batch rename (find/replace, prefix/suffix, numbering, live preview, one undo). A setting (`folder_target`) chooses whether New Folder, New File and Paste work in the folder shown, as in Finder, or in the one folder selected.
-- Undo and redo for every operation, including trash and batch rename; older steps from the Activity tab (running jobs, queued conflicts and history; it stays open while you work).
+- Undo and redo for every operation, including trash and batch rename; older steps from the Activity tab (running jobs, queued conflicts and history; it stays open while you work). Undo buttons stay in place and show disabled while a job runs; undoing an entry whose item a later entry trashed says which entry to undo first; a redone entry returns to its own row.
 - Nothing is overwritten: name clashes ask first, Replace sends the old item to the Trash.
 - A copy queue with pause, conflicts shown up front and "Decide later"; Esc cancels cleanly, finished items stay undoable.
 - Drag and drop within Crow and from or to Finder and other apps; Option copies; spring-loaded folders with a way back.

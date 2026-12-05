@@ -307,12 +307,22 @@ impl Record {
     /// record trashed or deleted is not followed: that is `NotFound`, so a new
     /// item that later took the same name is never touched.
     pub fn forwarded<'a>(&self, later: impl IntoIterator<Item = &'a Record> + Clone) -> Result<Record, OpError> {
-        let forward = |path: &Path, ancestors_only: bool| -> Result<PathBuf, OpError> {
+        self.forwarded_blaming(later).map_err(|(error, _)| error)
+    }
+
+    /// [`forwarded`](Self::forwarded), and when an item was trashed or deleted by a
+    /// later record, the position of that record in `later` (so the caller can say
+    /// which entry to undo first).
+    pub fn forwarded_blaming<'a>(
+        &self,
+        later: impl IntoIterator<Item = &'a Record> + Clone,
+    ) -> Result<Record, (OpError, Option<usize>)> {
+        let forward = |path: &Path, ancestors_only: bool| -> Result<PathBuf, (OpError, Option<usize>)> {
             let mut current = path.to_path_buf();
-            for record in later.clone() {
+            for (position, record) in later.clone().into_iter().enumerate() {
                 match record.carries(&current, ancestors_only) {
                     Some(Some(next)) => current = next,
-                    Some(None) if !ancestors_only => return Err(OpError::NotFound(current)),
+                    Some(None) if !ancestors_only => return Err((OpError::NotFound(current), Some(position))),
                     _ => {}
                 }
             }
@@ -341,12 +351,12 @@ impl Record {
                                     ..entry.clone()
                                 })
                             })
-                            .collect::<Result<_, OpError>>()?,
+                            .collect::<Result<_, (OpError, Option<usize>)>>()?,
                     },
                     other => other.clone(),
                 })
             })
-            .collect::<Result<_, OpError>>()?;
+            .collect::<Result<_, (OpError, Option<usize>)>>()?;
         Ok(Record { label: self.label.clone(), steps })
     }
 

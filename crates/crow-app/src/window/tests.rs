@@ -11659,6 +11659,126 @@ fn activity_undo_of_a_renamed_new_file_trashes_it(cx: &mut TestAppContext) {
     assert!(cx.read(|cx| cx.global::<Operations>().log[0].undone), "the entry reads undone");
 }
 
+fn log_labels(cx: &VisualTestContext) -> Vec<(String, bool)> {
+    cx.read(|cx| cx.global::<Operations>().log.iter().map(|e| (e.record.label.clone(), e.undone)).collect())
+}
+
+fn last_message(cx: &VisualTestContext) -> Option<(String, bool)> {
+    cx.read(|cx| cx.global::<Operations>().message.as_ref().map(|(text, error)| (text.to_string(), *error)))
+}
+
+/// Create "untitled" through the real engine (New File), leaving the rename editor open.
+fn new_file_entry(view: &Entity<CrowWindow>, cx: &mut VisualTestContext) {
+    cx.simulate_keystrokes("cmd-alt-n");
+    settle(view, cx);
+    cx.run_until_parked();
+    cx.simulate_keystrokes("enter");
+    settle(view, cx);
+}
+
+#[gpui::test]
+fn undoing_a_new_file_that_a_later_entry_trashed_names_that_entry(cx: &mut TestAppContext) {
+    let root = fixture("activity-undo-blocked");
+    let (view, mut cx) = open(cx, &root);
+    new_file_entry(&view, &mut cx);
+    assert!(root.join("untitled").is_file());
+    cx.simulate_keystrokes("cmd-backspace");
+    settle(&view, &mut cx);
+    assert!(!root.join("untitled").exists(), "the later entry trashed it");
+    cx.update(|_, cx| crate::operations::undo(Some(0), cx, |_, _, _| {}));
+    settle(&view, &mut cx);
+    let (text, is_error) = last_message(&cx).expect("a message");
+    assert!(is_error, "{text}");
+    assert!(text.contains("untitled") && text.contains("Undo that first"), "{text}");
+    assert!(text.contains("Trash"), "it names the entry that removed it: {text}");
+    assert!(!log_labels(&cx)[0].1, "the New File entry was not marked undone");
+}
+
+#[gpui::test]
+fn a_failed_redo_leaves_the_redo_stack(cx: &mut TestAppContext) {
+    let root = fixture("redo-failed");
+    let (view, mut cx) = open(cx, &root);
+    new_file_entry(&view, &mut cx);
+    cx.update(|_, cx| crate::operations::undo(None, cx, |_, _, _| {}));
+    settle(&view, &mut cx);
+    assert!(!root.join("untitled").exists());
+    assert_eq!(cx.read(|cx| cx.global::<Operations>().redo_depth()), 1, "one redo waits");
+    // Something took the name: the redo cannot put the file back and says so.
+    std::fs::write(root.join("untitled"), "in the way").expect("create blocker");
+    cx.update(|_, cx| crate::operations::redo(cx, |_, _, _| {}));
+    settle(&view, &mut cx);
+    assert!(last_message(&cx).is_some_and(|(_, is_error)| is_error), "the redo failed");
+    assert_eq!(cx.read(|cx| cx.global::<Operations>().redo_depth()), 0, "the failed redo is gone, not stuck on top");
+}
+
+#[gpui::test]
+fn redo_clears_undone_on_the_original_row_instead_of_adding_one(cx: &mut TestAppContext) {
+    let root = fixture("redo-same-row");
+    let (view, mut cx) = open(cx, &root);
+    new_file_entry(&view, &mut cx);
+    let before = log_labels(&cx);
+    assert_eq!(before.len(), 1);
+    cx.update(|_, cx| crate::operations::undo(None, cx, |_, _, _| {}));
+    settle(&view, &mut cx);
+    assert!(log_labels(&cx)[0].1, "undone");
+    cx.update(|_, cx| crate::operations::redo(cx, |_, _, _| {}));
+    settle(&view, &mut cx);
+    let after = log_labels(&cx);
+    assert_eq!(after.len(), 1, "no new row: {after:?}");
+    assert!(!after[0].1, "the original row reads not undone");
+    assert!(root.join("untitled").is_file(), "redone");
+    // It can be undone again from the same row.
+    cx.update(|_, cx| crate::operations::undo(None, cx, |_, _, _| {}));
+    settle(&view, &mut cx);
+    assert!(!root.join("untitled").exists());
+    assert!(log_labels(&cx)[0].1);
+}
+
+#[gpui::test]
+fn undoing_an_older_rename_keeps_later_entries_undoable(cx: &mut TestAppContext) {
+    let root = fixture("undo-older-rename");
+    let (view, mut cx) = open(cx, &root);
+    // 0: rename alpha -> Alpha2; 1: create a file inside the renamed folder.
+    cx.update(|_, cx| {
+        crate::operations::enqueue(Request::Rename { path: root.join("alpha"), new_name: "Alpha2".into() }, None, cx);
+    });
+    settle(&view, &mut cx);
+    assert!(root.join("Alpha2").is_dir());
+    cx.update(|_, cx| {
+        crate::operations::enqueue(Request::NewFile { parent: root.join("Alpha2") }, None, cx);
+    });
+    settle(&view, &mut cx);
+    assert!(root.join("Alpha2/untitled").is_file());
+    // Undo the rename first: the folder is Alpha again, and the New File entry follows it.
+    cx.update(|_, cx| crate::operations::undo(Some(0), cx, |_, _, _| {}));
+    settle(&view, &mut cx);
+    assert!(root.join("alpha/untitled").is_file(), "the folder is back with the file inside");
+    cx.update(|_, cx| crate::operations::undo(Some(1), cx, |_, _, _| {}));
+    settle(&view, &mut cx);
+    assert!(!root.join("alpha/untitled").exists(), "the later entry still undoes, at the new path");
+    assert!(log_labels(&cx).iter().all(|(_, undone)| *undone));
+}
+
+#[gpui::test]
+fn activity_undo_buttons_show_disabled_while_a_job_runs(cx: &mut TestAppContext) {
+    let root = fixture("activity-undo-disabled");
+    let (view, mut cx) = open(cx, &root);
+    new_file_entry(&view, &mut cx);
+    cx.simulate_keystrokes("cmd-alt-l");
+    cx.run_until_parked();
+    let undo = |cx: &mut VisualTestContext| {
+        cx.update(|window, _| window.debug_interactive_elements().expect("recorded").to_vec())
+            .into_iter()
+            .find(|element| element.selector.as_deref() == Some("activity-undo-0"))
+    };
+    let idle = undo(&mut cx).expect("Undo shows when idle");
+    assert_ne!(idle.disabled, Some(true));
+    inject_running(&mut cx);
+    let busy = undo(&mut cx).expect("Undo stays while a job runs, so history rows do not shift");
+    assert_eq!(busy.disabled, Some(true), "but it is disabled");
+    clear_running(&mut cx);
+}
+
 #[gpui::test]
 fn new_file_creates_and_renames(cx: &mut TestAppContext) {
     let root = fixture("newfile");
@@ -13508,6 +13628,10 @@ fn empty_trash_reports_what_it_could_not_remove(cx: &mut TestAppContext) {
             && text.contains("“locked”")),
         "{message:?}"
     );
+    // Activity names the action once; the message is the row's "stopped:" line, not also its label.
+    let entry = cx.read(|cx| cx.global::<Operations>().log.last().cloned()).expect("an Activity entry");
+    assert_eq!(entry.record.label, "Empty Trash");
+    assert!(entry.error.as_deref().is_some_and(|error| error.contains("could not be removed")), "{:?}", entry.error);
     let _ = std::fs::set_permissions(trash.join("locked"), std::fs::Permissions::from_mode(0o755));
 }
 

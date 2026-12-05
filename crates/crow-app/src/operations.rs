@@ -341,7 +341,8 @@ pub fn pasteboard_paths(cx: &App) -> (Arc<[PathBuf]>, bool) {
 pub struct Operations {
     trash: Arc<dyn Trash>,
     pub(crate) undo_stack: Vec<usize>,
-    redo_stack: Vec<Arc<Record>>,
+    /// Undone entries, newest last: the reversing record and the log row it undid.
+    redo_stack: Vec<(Arc<Record>, usize)>,
     pub log: Vec<LogEntry>,
     /// The request at the head of the session queue, if any.
     pub active: Option<ActiveJob>,
@@ -455,10 +456,16 @@ impl Operations {
             .sum()
     }
 
+    /// How many undone entries wait for a redo.
+    #[cfg(test)]
+    pub fn redo_depth(&self) -> usize {
+        self.redo_stack.len()
+    }
+
     /// The paths the next redo would touch.
     #[cfg(feature = "fuzz")]
     pub fn redo_paths(&self) -> usize {
-        self.redo_stack.last().map_or(0, |record| Self::record_paths(record))
+        self.redo_stack.last().map_or(0, |(record, _)| Self::record_paths(record))
     }
 }
 
@@ -1263,10 +1270,22 @@ pub fn undo(index: Option<usize>, cx: &mut App, on_done: impl FnOnce(Vec<PathBuf
         let Some(entry) = ops.log.get(index).filter(|e| !e.undone && e.record.is_undoable()) else { return };
         // An older entry's items may have been renamed or moved since: follow them.
         let later = ops.log[index + 1..].iter().filter(|e| !e.undone).map(|e| e.record.as_ref());
-        match entry.record.forwarded(later) {
+        match entry.record.forwarded_blaming(later) {
             Ok(record) => (index, Arc::new(record), ops.trash.clone()),
-            Err(e) => {
-                message(e.to_string(), true, cx);
+            Err((e, blame)) => {
+                // An item a later entry trashed: name that entry, so the user knows what to undo first.
+                let blocking = blame.and_then(|position| {
+                    ops.log[index + 1..].iter().filter(|e| !e.undone).nth(position).map(|e| e.record.label.clone())
+                });
+                let text = match (&e, blocking) {
+                    (ops::OpError::NotFound(path), Some(label)) => {
+                        let name =
+                            path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into());
+                        format!("“{name}” is gone: “{label}” removed it. Undo that first.")
+                    }
+                    _ => e.to_string(),
+                };
+                message(text, true, cx);
                 cx.refresh_windows();
                 return;
             }
@@ -1287,7 +1306,13 @@ pub fn undo(index: Option<usize>, cx: &mut App, on_done: impl FnOnce(Vec<PathBuf
                     }
                     let restored = reversed.results();
                     let renamed = reversed.rename_map();
-                    ops.redo_stack.push(Arc::new(reversed));
+                    // Later entries that name paths this undo moved back follow them.
+                    for later in ops.log.iter_mut().skip(index + 1).filter(|entry| !entry.undone) {
+                        if let Ok(updated) = later.record.forwarded([&reversed]) {
+                            later.record = Arc::new(updated);
+                        }
+                    }
+                    ops.redo_stack.push((Arc::new(reversed), index));
                     message(label, false, cx);
                     crate::feedback::play(crow_core::motion::Event::Undo, cx);
                     crate::plugins::notify_operation_done(cx);
@@ -1308,15 +1333,15 @@ pub fn undo(index: Option<usize>, cx: &mut App, on_done: impl FnOnce(Vec<PathBuf
 
 /// Redo the most recently undone operation.
 pub fn redo(cx: &mut App, on_done: impl FnOnce(Vec<PathBuf>, RenameMap, &mut App) + 'static) {
-    let (reversed, trash) = {
+    let (reversed, original, trash) = {
         let ops = cx.global::<Operations>();
         if ops.stopping || !ops.is_idle() {
             message("Another operation is still running", true, cx);
             cx.refresh_windows();
             return;
         }
-        let Some(reversed) = ops.redo_stack.last().cloned() else { return };
-        (reversed, ops.trash.clone())
+        let Some((reversed, original)) = ops.redo_stack.last().cloned() else { return };
+        (reversed, original, ops.trash.clone())
     };
     cx.global_mut::<Operations>().maintenance = Some(Maintenance::Redo);
     cx.spawn(async move |cx| {
@@ -1330,14 +1355,13 @@ pub fn redo(cx: &mut App, on_done: impl FnOnce(Vec<PathBuf>, RenameMap, &mut App
                     let results = redone.results();
                     let renamed = redone.rename_map();
                     ops.redo_stack.pop();
-                    ops.log.push(LogEntry {
-                        record: Arc::new(Record { label: label.clone(), steps: redone.steps }),
-                        at: SystemTime::now(),
-                        error: None,
-                        cancelled: false,
-                        undone: false,
-                    });
-                    ops.undo_stack.push(ops.log.len() - 1);
+                    // The original row comes back as not undone, now holding what the redo did.
+                    if let Some(entry) = ops.log.get_mut(original) {
+                        entry.record = Arc::new(Record { label: label.clone(), steps: redone.steps });
+                        entry.undone = false;
+                    }
+                    let at = ops.undo_stack.partition_point(|&i| i < original);
+                    ops.undo_stack.insert(at, original);
                     message(format!("Redo {label}"), false, cx);
                     crate::feedback::play(crow_core::motion::Event::Undo, cx);
                     crate::plugins::notify_operation_done(cx);
@@ -1345,6 +1369,8 @@ pub fn redo(cx: &mut App, on_done: impl FnOnce(Vec<PathBuf>, RenameMap, &mut App
                     on_done(results, renamed, cx);
                 }
                 Err(e) => {
+                    // A redo that failed would fail again: drop it instead of leaving it on top.
+                    ops.redo_stack.pop();
                     message(e.to_string(), true, cx);
                     crate::plugins::notify_operation_done(cx);
                 }
@@ -1357,11 +1383,11 @@ pub fn redo(cx: &mut App, on_done: impl FnOnce(Vec<PathBuf>, RenameMap, &mut App
 }
 
 /// Record a finished non-undoable maintenance action (Empty Trash) in Activity.
-pub fn log_maintenance(label: &str, is_error: bool, cx: &mut App) {
+pub fn log_maintenance(label: &str, error: Option<&str>, cx: &mut App) {
     cx.global_mut::<Operations>().log.push(LogEntry {
         record: Arc::new(Record { label: label.to_owned(), steps: Vec::new() }),
         at: SystemTime::now(),
-        error: is_error.then(|| label.to_owned()),
+        error: error.map(str::to_owned),
         cancelled: false,
         undone: false,
     });
