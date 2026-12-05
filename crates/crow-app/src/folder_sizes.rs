@@ -117,6 +117,9 @@ impl Scheduler {
     }
 
     fn observe(&mut self, source: SourceKey, paths: &[PathBuf], cache: &Cache) -> Vec<Request> {
+        if self.sources.get(&source).is_none_or(|old| old.paths != paths) {
+            tracing::debug!(target: "crow::sizes", "source {source:?} reports {} rows", paths.len());
+        }
         self.sources.insert(source, Source { paths: paths.to_vec(), seen: Instant::now() });
         self.sources.retain(|_, source| source.seen.elapsed() < SOURCE_TTL);
         let mut ordered: Vec<&Source> = self.sources.values().collect();
@@ -132,6 +135,7 @@ impl Scheduler {
         }
         let visible_set: HashSet<PathBuf> = visible.iter().cloned().collect();
         for path in self.visible_set.difference(&visible_set) {
+            tracing::debug!(target: "crow::sizes", "row left the screen: {}", path.display());
             if let Some(cancel) = self.cancels.remove(path) {
                 cancel.cancel();
             }
@@ -165,6 +169,12 @@ impl Scheduler {
         if self.inflight.contains_key(path) || self.failed.contains(path) {
             return None;
         }
+        tracing::debug!(
+            target: "crow::sizes",
+            "request {} ({})",
+            path.display(),
+            if self.sizes.contains_key(path) { "stale" } else { "new" }
+        );
         let cancel = Cancel::new();
         self.next_generation += 1;
         let generation = self.next_generation;
@@ -179,6 +189,16 @@ impl Scheduler {
         }
         self.inflight.remove(&outcome.path);
         self.cancels.remove(&outcome.path);
+        tracing::debug!(
+            target: "crow::sizes",
+            "outcome {}: {}",
+            outcome.path.display(),
+            match (&outcome.measured, outcome.stale) {
+                (Some(_), false) => "fresh",
+                (Some(_), true) => "stale (event during walk)",
+                (None, _) => "failed",
+            }
+        );
         match outcome.measured {
             Some(measured) => {
                 self.failed.remove(&outcome.path);
@@ -466,9 +486,17 @@ impl FolderSizes {
         cx.spawn(async move |this, cx| {
             let (loaded, uuid) = cx
                 .background_spawn(async move {
+                    let started = Instant::now();
                     let mut cache = Cache::load(&path);
+                    let load_ms = started.elapsed().as_millis();
                     // io-ok: inside background_spawn; a recreated folder must not show the old inode's size.
                     cache.validate_inodes();
+                    tracing::debug!(
+                        target: "crow::sizes",
+                        "cache loaded: {} entries, load {load_ms} ms, validate {} ms",
+                        cache.len(),
+                        started.elapsed().as_millis() - load_ms
+                    );
                     // io-ok: inside background_spawn
                     let dev = std::fs::metadata("/").map(|meta| device(&meta)).unwrap_or(0);
                     (cache, crow_macos::volume_uuid(dev))
@@ -515,6 +543,11 @@ impl FolderSizes {
             if id == 0 { crow_macos::current_event_id() } else { id }
         };
         let Some(tx) = self.events_tx.clone() else { return };
+        tracing::debug!(
+            target: "crow::sizes",
+            "watcher start since event {since} (now {})",
+            crow_macos::current_event_id()
+        );
         self.fsevents = crow_macos::watch(since, FSEVENTS_LATENCY, move |events| {
             tx.unbounded_send(events).ok();
         });
@@ -538,6 +571,12 @@ impl FolderSizes {
             let mut cache = self.cache.write().unwrap_or_else(|poisoned| poisoned.into_inner());
             for event in events {
                 if event.flags.dropped() {
+                    tracing::debug!(
+                        target: "crow::sizes",
+                        "dropped events flag on {} (cache had {} entries)",
+                        event.path.display(),
+                        cache.len()
+                    );
                     cache.reset_history();
                     cache.set_last_event_id(crow_macos::current_event_id());
                     self.scheduler.clear();
@@ -545,6 +584,7 @@ impl FolderSizes {
                     continue;
                 }
                 if event.flags.root_changed() {
+                    tracing::debug!(target: "crow::sizes", "root changed: {}", event.path.display());
                     // The root the stream watches is gone or renamed; skip past
                     // this event before starting again so it cannot replay into a
                     // restart loop.
@@ -560,6 +600,7 @@ impl FolderSizes {
                     continue;
                 }
                 if event.flags.must_scan_subdirs() {
+                    tracing::debug!(target: "crow::sizes", "must-scan {}", event.path.display());
                     cache.mark_subtree_stale(&event.path);
                 } else {
                     cache.mark_stale(&event.path);
@@ -623,7 +664,15 @@ fn worker(rx: Receiver<Request>, cache: Arc<RwLock<Cache>>, results: UnboundedSe
         let start_event = cache.read().unwrap_or_else(|poisoned| poisoned.into_inner()).last_event_id();
         // io-ok: size worker thread
         let inode = std::fs::metadata(&request.path).map(|meta| inode(&meta)).unwrap_or(0);
+        let walk_started = Instant::now();
         let measured = sizer.measure(&request.path, &request.cancel);
+        tracing::debug!(
+            target: "crow::sizes",
+            "walk {}: {} ms, {}",
+            request.path.display(),
+            walk_started.elapsed().as_millis(),
+            if measured.is_some() { "measured" } else { "no result" }
+        );
         let mut stale = false;
         if let Some(measured) = &measured {
             let mut cache = cache.write().unwrap_or_else(|poisoned| poisoned.into_inner());
