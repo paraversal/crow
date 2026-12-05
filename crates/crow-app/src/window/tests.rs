@@ -7502,6 +7502,22 @@ fn search_results_copy_and_trash_the_selection(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn search_results_with_a_folder_and_its_contents_trash_without_an_error(cx: &mut TestAppContext) {
+    let root = fixture("search-trash-nested");
+    std::fs::write(root.join("alpha/alpha-notes.txt"), "x").expect("create fixture");
+    let (view, mut cx) = open(cx, &root);
+    cx.simulate_keystrokes("cmd-f");
+    cx.simulate_input("alpha");
+    wait_for_search(&view, &mut cx);
+    cx.simulate_keystrokes("tab cmd-a");
+    cx.simulate_keystrokes("cmd-backspace");
+    settle(&view, &mut cx);
+    assert!(!root.join("alpha").exists(), "the folder went to the trash");
+    let state = bar_state(&view, &mut cx);
+    assert!(state.error.is_none(), "no error: {:?}", state.error.map(|error| error.text));
+}
+
+#[gpui::test]
 fn search_result_return_navigates_and_closes(cx: &mut TestAppContext) {
     let root = fixture("search-open");
     let (view, mut cx) = open(cx, &root);
@@ -11188,6 +11204,50 @@ fn selection_and_trash_span_expanded_levels(cx: &mut TestAppContext) {
     settle(&view, &mut cx);
     assert!(!a.exists() && !b.exists(), "both nested files went to the trash");
     assert!(root.join("alpha").is_dir(), "their folder stays");
+}
+
+#[gpui::test]
+fn trashing_a_folder_with_its_expanded_contents_works_and_undo_restores_the_tree(cx: &mut TestAppContext) {
+    let root = fixture("trash-folder-and-children");
+    let (a, b) = (root.join("alpha/a.txt"), root.join("alpha/b.txt"));
+    std::fs::write(&a, "a").expect("create fixture");
+    std::fs::write(&b, "b").expect("create fixture");
+    let (view, mut cx) = open(cx, &root);
+    cx.simulate_keystrokes("right");
+    settle(&view, &mut cx);
+    assert_eq!(selected(&view, &cx).as_deref(), Some("alpha"));
+    cx.simulate_keystrokes("shift-down shift-down");
+    let picked = pane(&view, &cx).read_with(&cx, |p, cx| p.selected_paths(cx));
+    assert!(picked.contains(&root.join("alpha")) && picked.contains(&a), "the folder and its children: {picked:?}");
+    cx.simulate_keystrokes("cmd-backspace");
+    settle(&view, &mut cx);
+    assert!(!root.join("alpha").exists(), "the folder went to the trash");
+    let state = bar_state(&view, &mut cx);
+    assert!(state.error.is_none(), "no error: {:?}", state.error.map(|error| error.text));
+    cx.simulate_keystrokes("cmd-z");
+    settle(&view, &mut cx);
+    assert!(a.exists() && b.exists() && root.join("alpha/inner").is_dir(), "undo brings back the whole tree");
+}
+
+#[gpui::test]
+fn pasting_a_folder_copied_with_its_expanded_contents_copies_it_once(cx: &mut TestAppContext) {
+    let root = fixture("copy-folder-and-children");
+    std::fs::write(root.join("alpha/a.txt"), "a").expect("create fixture");
+    std::fs::create_dir_all(root.join("beta")).expect("create fixture");
+    let (view, mut cx) = open(cx, &root);
+    cx.simulate_keystrokes("right");
+    settle(&view, &mut cx);
+    cx.simulate_keystrokes("shift-down shift-down cmd-c");
+    // Into beta: Down to the last folder row and open it.
+    let beta = root.join("beta");
+    pane(&view, &cx).update(&mut cx, |p, cx| p.navigate(beta.clone(), cx));
+    settle(&view, &mut cx);
+    cx.simulate_keystrokes("cmd-v");
+    settle(&view, &mut cx);
+    let state = bar_state(&view, &mut cx);
+    assert!(state.error.is_none(), "no error: {:?}", state.error.map(|error| error.text));
+    assert!(beta.join("alpha/a.txt").is_file(), "the folder arrived with its content");
+    assert!(!beta.join("a.txt").exists(), "the child did not arrive a second time on its own");
 }
 
 #[gpui::test]
