@@ -170,6 +170,7 @@ actions!(
         ViewAsGallery,
         ViewAsSpace,
         ShowSpaceUsed,
+        StopScan,
         IconSizeCompact,
         IconSizeStandard,
         IconSizeLarge,

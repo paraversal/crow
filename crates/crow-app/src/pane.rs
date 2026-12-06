@@ -607,6 +607,7 @@ impl Pane {
         info: Entity<InfoPane>,
         cx: &mut Context<Self>,
     ) -> Self {
+        space::free_on_release(cx);
         let columns = cx.global::<Ext>().0.default_columns();
         let size_service = cx.try_global::<SizeService>().map(|service| service.0.clone());
         let size_source = size_service.as_ref().map(|service| service.read(cx).source()).unwrap_or(0);

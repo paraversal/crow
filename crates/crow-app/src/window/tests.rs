@@ -22053,3 +22053,114 @@ fn a_changed_scan_says_out_of_date_and_rescans(cx: &mut TestAppContext) {
     assert!(cx.debug_bounds("space-rescan").is_none(), "the rescan is fresh");
     assert!(cx.debug_bounds("space-row-new.bin").is_some(), "and sees the new file");
 }
+
+#[gpui::test]
+fn closing_a_tab_frees_its_finished_scan_and_stops_its_walk(cx: &mut TestAppContext) {
+    let root = space_fixture("space-close");
+    let (view, mut cx) = open(cx, &root);
+    cx.simulate_keystrokes("cmd-5");
+    settle(&view, &mut cx);
+    cx.run_until_parked();
+    assert_eq!(cx.update(|_, cx| crate::pane::Pane::kept_space_scans(cx)), 1);
+    let cancel = pane(&view, &cx).read_with(&cx, |p, _| p.space_cancel_for_test()).expect("a session");
+    assert!(!cancel.is_cancelled());
+    cx.simulate_keystrokes("cmd-t");
+    settle(&view, &mut cx);
+    cx.simulate_keystrokes("ctrl-shift-tab");
+    settle(&view, &mut cx);
+    assert!(space_active(&view, &cx), "the first tab shows Space");
+    cx.simulate_keystrokes("cmd-w");
+    settle(&view, &mut cx);
+    cx.executor().advance_clock(Duration::from_secs(2));
+    cx.run_until_parked();
+    assert_eq!(view.read_with(&cx, |window, _| window.tab_count()), 1);
+    assert_eq!(cx.update(|_, cx| crate::pane::Pane::kept_space_scans(cx)), 0, "the tab's scan is freed at once");
+    assert!(cancel.is_cancelled(), "and its walk is told to stop");
+}
+
+#[gpui::test]
+fn the_bar_shows_a_scan_as_faint_words_and_a_ring_and_the_ring_stops_it(cx: &mut TestAppContext) {
+    let root = space_fixture("space-ring");
+    let (view, mut cx) = open(cx, &root);
+    cx.simulate_keystrokes("cmd-5");
+    settle(&view, &mut cx);
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("bar-scan").is_none(), "a finished scan shows nothing in the bar");
+    let hold = |view: &Entity<CrowWindow>, cx: &mut VisualTestContext, volume: Option<(u64, u64)>| {
+        pane(view, cx).update(cx, |p, cx| p.hold_space_scanning_for_test(630, volume, cx));
+        settle(view, cx);
+    };
+    // A folder has no total: items counted, an arc that turns.
+    hold(&view, &mut cx, None);
+    let state = bar_state(&view, &mut cx);
+    let activity = crate::bottom_bar::activity(&state).expect("a scan shows");
+    assert_eq!(activity.id, "bar-scan");
+    assert!(activity.label.contains("1,234 items") && activity.fraction.is_none(), "{activity:?}");
+    assert!(cx.debug_bounds("bar-scan").is_some() && cx.debug_bounds("bar-stop-scan").is_some());
+    // A volume root knows its total (used = capacity - free): a determinate ring.
+    hold(&view, &mut cx, Some((2000, 1000)));
+    let activity = crate::bottom_bar::activity(&bar_state(&view, &mut cx)).expect("a scan shows");
+    assert_eq!(activity.fraction, Some(0.63));
+    assert!(activity.label.ends_with("63%") && activity.spoken.ends_with("63 percent"), "{activity:?}");
+    // Clicking the ring stops it; the view stays, saying so.
+    let ring = cx.debug_bounds("bar-stop-scan").expect("the ring");
+    cx.simulate_click(ring.center(), gpui::Modifiers::default());
+    settle(&view, &mut cx);
+    assert!(space_active(&view, &cx));
+    assert!(cx.debug_bounds("bar-scan").is_none(), "the line goes");
+    assert!(cx.debug_bounds("space-rescan").is_some(), "and the view offers Rescan");
+}
+
+#[gpui::test]
+fn escape_stops_a_scan_then_leaves_space_and_the_palette_has_stop_scan(cx: &mut TestAppContext) {
+    let root = space_fixture("space-stop");
+    let (view, mut cx) = open(cx, &root);
+    cx.simulate_keystrokes("cmd-5");
+    settle(&view, &mut cx);
+    cx.run_until_parked();
+    pane(&view, &cx).update(&mut cx, |p, cx| p.hold_space_scanning_for_test(1, None, cx));
+    settle(&view, &mut cx);
+    assert!(cx.debug_bounds("bar-scan").is_some());
+    cx.simulate_keystrokes("escape");
+    settle(&view, &mut cx);
+    assert!(space_active(&view, &cx), "the first Esc only stops the scan");
+    assert!(cx.debug_bounds("bar-scan").is_none());
+    cx.simulate_keystrokes("escape");
+    settle(&view, &mut cx);
+    assert!(!space_active(&view, &cx), "the second leaves Space");
+    // The palette command does what the ring does.
+    cx.simulate_keystrokes("cmd-5");
+    settle(&view, &mut cx);
+    cx.run_until_parked();
+    pane(&view, &cx).update(&mut cx, |p, cx| p.hold_space_scanning_for_test(1, None, cx));
+    settle(&view, &mut cx);
+    cx.simulate_keystrokes("cmd-k");
+    cx.simulate_input(">stop scan");
+    cx.simulate_keystrokes("enter");
+    settle(&view, &mut cx);
+    assert!(space_active(&view, &cx));
+    assert!(cx.debug_bounds("bar-scan").is_none(), "Stop Scan stopped it");
+}
+
+#[gpui::test]
+fn the_bar_shares_one_slot_between_a_scan_a_download_and_sizing(cx: &mut TestAppContext) {
+    use crate::bottom_bar::{activity, grouped};
+    assert_eq!(grouped(0), "0");
+    assert_eq!(grouped(1234567), "1,234,567");
+    let root = space_fixture("bar-slot");
+    let (view, mut cx) = open(cx, &root);
+    let mut state = bar_state(&view, &mut cx);
+    state.sizing = None;
+    state.downloading = None;
+    state.scan = None;
+    assert!(activity(&state).is_none());
+    state.sizing = Some((12, 40));
+    let sizing = activity(&state).expect("sizing");
+    assert_eq!((sizing.id, sizing.fraction, sizing.stoppable), ("bar-sizing", Some(0.3), false));
+    assert_eq!(sizing.spoken.as_ref(), "Sizing 12 of 40 folders");
+    state.downloading = Some(3);
+    assert_eq!(activity(&state).expect("download").id, "bar-downloading");
+    state.scan = Some(("Scanning x · 5 items".to_owned(), None));
+    let scan = activity(&state).expect("scan");
+    assert_eq!((scan.id, scan.stoppable), ("bar-scan", true), "a scan the user asked for wins");
+}

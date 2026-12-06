@@ -10,15 +10,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    Action, Animation, AnimationExt, AnyElement, App, Bounds, Entity, FontWeight, IntoElement, KeyBinding, Pixels,
-    Role, SharedString, SpringAnimation, SpringConfig, TextRun, Window, div, prelude::*, px, relative,
-    transparent_black,
+    Action, Animation, AnimationExt, AnyElement, App, Bounds, Entity, FontWeight, IntoElement, KeyBinding, PathBuilder,
+    Pixels, Role, SharedString, SpringAnimation, SpringConfig, TextRun, Window, canvas, div, point, prelude::*, px,
+    relative, transparent_black,
 };
 
 use crate::actions::{
     CancelOperation, ClearFilter, EditPath, Eject, MoveFavoriteDown, MoveFavoriteUp, NextGroup, OpenSelection,
     PathHover, PathUnhover, PreviousGroup, QuickLook, RemoveFromSidebar, SearchReveal, ShowSearch, StartFilter,
-    SwitchFocus,
+    StopScan, SwitchFocus,
 };
 use crate::chrome::{Keycap, KeycapWeight, with_action_tooltip, with_tooltip};
 use crate::icons::{self, Glyph};
@@ -120,6 +120,8 @@ pub struct BarState {
     pub sizing: Option<(usize, usize)>,
     /// Files still arriving from a folder's Download Now, after the same short delay.
     pub downloading: Option<usize>,
+    /// A Space scan in this pane: the words, and the fraction done when the total is known.
+    pub scan: Option<(String, Option<f32>)>,
     /// The first nonempty plugin Status value and its descriptor title.
     pub status: Option<SharedString>,
     pub status_spoken: Option<SharedString>,
@@ -133,6 +135,105 @@ pub fn sizing_label(done: usize, total: usize) -> SharedString {
 /// The bottom bar's line while a folder's iCloud download is still arriving.
 pub fn downloading_label(items: usize) -> SharedString {
     if items == 1 { "Downloading 1 item".into() } else { format!("Downloading {items} items").into() }
+}
+
+/// 12,345,678 with commas.
+pub fn grouped(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// The ring's size, and the gap between the words and it.
+const RING: f32 = 14.;
+const RING_GAP: f32 = 7.;
+
+/// One background job's line in the bar: faint words and a small ring whose border fills (an
+/// arc turns when there is no total). One slot serves them all, in this order: a Space scan,
+/// a folder download, folder sizing.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Activity {
+    pub id: &'static str,
+    pub label: SharedString,
+    pub spoken: SharedString,
+    pub fraction: Option<f32>,
+    /// The ring is a Stop button (a Space scan).
+    pub stoppable: bool,
+}
+
+pub fn activity(state: &BarState) -> Option<Activity> {
+    if let Some((label, fraction)) = &state.scan {
+        let spoken = label.replace(" · ", ", ").replace('%', " percent");
+        return Some(Activity {
+            id: "bar-scan",
+            label: label.clone().into(),
+            spoken: spoken.into(),
+            fraction: *fraction,
+            stoppable: true,
+        });
+    }
+    if let Some(items) = state.downloading {
+        let label = downloading_label(items);
+        return Some(Activity {
+            id: "bar-downloading",
+            spoken: label.clone(),
+            label,
+            fraction: None,
+            stoppable: false,
+        });
+    }
+    state.sizing.map(|(done, total)| {
+        let label = sizing_label(done, total);
+        Activity {
+            id: "bar-sizing",
+            spoken: label.clone(),
+            label,
+            fraction: Some(if total == 0 { 0.0 } else { done as f32 / total as f32 }),
+            stoppable: false,
+        }
+    })
+}
+
+/// A ring drawn as a stroked polyline: the track, and `fraction` of it filled from the top (or,
+/// with no fraction, a quarter-turn arc `spin` of the way round).
+fn ring(fraction: Option<f32>, spin: f32, track: gpui::Rgba, fill: gpui::Rgba) -> impl IntoElement {
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let stroke = 1.6_f32;
+            let c = bounds.center();
+            let r = (RING - stroke) / 2.;
+            let at = |turn: f32| {
+                let angle = (turn - 0.25) * std::f32::consts::TAU;
+                point(c.x + px(r * angle.cos()), c.y + px(r * angle.sin()))
+            };
+            let mut arc = |from: f32, to: f32, color: gpui::Rgba| {
+                let steps = (((to - from).abs() * 64.) as usize).max(2);
+                let mut builder = PathBuilder::stroke(px(stroke));
+                builder.move_to(at(from));
+                for i in 1..=steps {
+                    builder.line_to(at(from + (to - from) * i as f32 / steps as f32));
+                }
+                if let Ok(path) = builder.build() {
+                    window.paint_path(path, color);
+                }
+            };
+            arc(0., 1., track);
+            match fraction {
+                Some(f) if f > 0.0 => arc(0., f.clamp(0.0, 1.0), fill),
+                Some(_) => {}
+                None => arc(spin, spin + 0.28, fill),
+            }
+        },
+    )
+    .w(px(RING))
+    .h(px(RING))
 }
 
 /// The transient slot's one primary item.
@@ -502,13 +603,11 @@ pub fn fit_to_window(state: &mut BarState, window: &Window, left: Pixels) {
     let ellipsis = px(8.) + measure("…") + px(12.) + measure("›");
 
     let bar = window.viewport_size().width - left - px(24.);
-    let sizing_text = state.sizing.map(|(done, total)| sizing_label(done, total));
-    let downloading_text = state.downloading.map(downloading_label);
+    let activity_text = activity(state).map(|a| a.label);
     let fixed = measure(&state.count.text)
         + px(12. + 1.)
         + px(2. * GAP)
-        + sizing_text.as_ref().map_or(px(0.), |text| measure(text) + px(GAP))
-        + downloading_text.as_ref().map_or(px(0.), |text| measure(text) + px(GAP));
+        + activity_text.as_ref().map_or(px(0.), |text| measure(text) + px(RING + RING_GAP + GAP));
     let mut other = match &state.primary {
         Primary::Pending(text) => measure(text),
         Primary::Message(text) => measure(text),
@@ -858,6 +957,7 @@ pub fn render(
     let fg = color(theme.role("fg"));
     let muted = color(theme.role("fg-muted"));
     let hover = color(theme.role("surface-raised"));
+    let activity_now = activity(&state);
     let last = state.path.parts.len().saturating_sub(1);
     let parts = state.path.parts;
     let virtual_path = state.virtual_path.clone();
@@ -1231,45 +1331,71 @@ pub fn render(
         )
     });
 
-    let sizing_spoken = state.sizing.map(|(done, total)| sizing_label(done, total));
-    let sizing_el = state.sizing.zip(sizing_spoken).map(|((done, total), label)| {
-        div()
-            .id("bar-sizing")
-            .debug_selector(|| "bar-sizing".into())
-            .role(Role::ProgressIndicator)
-            .aria_label(label.clone())
-            .aria_numeric_value(done as f64)
-            .aria_min_numeric_value(0.)
-            .aria_max_numeric_value(total as f64)
-            .flex_none()
-            .whitespace_nowrap()
-            .text_color(muted)
-            .child(label)
-    });
-    let downloading_el = state.downloading.map(|items| {
-        let label = downloading_label(items);
-        div()
-            .id("bar-downloading")
-            .debug_selector(|| "bar-downloading".into())
-            .role(Role::ProgressIndicator)
-            .aria_label(label.clone())
-            .flex_none()
-            .whitespace_nowrap()
-            .text_color(muted)
-            .child(label)
-    });
-    let sizing_bar = state.sizing.filter(|_| ui.feedback.mode != Effective::Off).map(|(done, total)| {
-        let fraction = if total == 0 { 0.0 } else { done as f32 / total as f32 };
-        div()
-            .id("bar-sizing-progress")
-            .debug_selector(|| "bar-sizing-progress".into())
-            .absolute()
-            .top_0()
-            .left_0()
-            .h(px(2.))
-            .w(relative(fraction))
-            .bg(color(theme.role("accent")))
+    let mode = ui.feedback.mode;
+    let working = matches!(state.primary, Primary::Running(_));
+    let activity_el = activity_now.map(|activity| {
+        let faint = color_alpha(theme.role("fg-muted"), 0xd8);
+        let track = color_alpha(theme.role("fg-muted"), 0x40);
+        let fill = color(theme.role("fg-muted"));
+        let fraction = activity.fraction;
+        let still = ring(fraction, 0., track, fill);
+        let ring_el: AnyElement = if fraction.is_none() && mode != Effective::Off {
+            ring(None, 0., track, fill)
+                .with_animation(
+                    "bar-ring-spin",
+                    Animation::new(Duration::from_millis(1100)).repeat_synced(),
+                    move |_, t| ring(None, t, track, fill),
+                )
+                .into_any_element()
+        } else {
+            still.into_any_element()
+        };
+        let slot = div().relative().w(px(RING)).h(px(RING)).flex_none().child(ring_el);
+        let slot: AnyElement = if activity.stoppable {
+            let stop = div()
+                .absolute()
+                .left(px(4.5))
+                .top(px(4.5))
+                .size(px(5.))
+                .rounded(px(1.))
+                .bg(fill)
+                .opacity(0.)
+                .group_hover("bar-stop-scan", |style| style.opacity(1.));
+            let keys = keys::text(&CancelOperation, KeyScope::Window, cx);
+            with_tooltip(
+                slot.child(stop)
+                    .id("bar-stop-scan")
+                    .debug_selector(|| "bar-stop-scan".into())
+                    .group("bar-stop-scan")
+                    .role(Role::Button)
+                    .aria_label("Stop scan")
+                    .on_click(|_, window, cx| window.dispatch_action(StopScan.boxed_clone(), cx)),
+                "Stop scan",
+                keys,
+            )
             .into_any_element()
+        } else {
+            slot.into_any_element()
+        };
+        let mut el = div()
+            .id(activity.id)
+            .debug_selector(move || activity.id.into())
+            .role(Role::ProgressIndicator)
+            .aria_label(activity.spoken.clone())
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(RING_GAP))
+            .whitespace_nowrap()
+            .text_color(faint);
+        if let Some(f) = fraction {
+            el = el
+                .aria_numeric_value((f * 100.0).round() as f64)
+                .aria_min_numeric_value(0.)
+                .aria_max_numeric_value(100.);
+        }
+        // A running file operation has the bar's room: the words step aside, the ring stays.
+        el.children((!working).then(|| activity.label.clone())).child(slot)
     });
     let progress: Option<AnyElement> = match &state.primary {
         Primary::Running(running) if running.indeterminate => {
@@ -1463,8 +1589,7 @@ pub fn render(
         }
         bar_children.push(transient);
     }
-    bar_children.extend(sizing_el.map(IntoElement::into_any_element));
-    bar_children.extend(downloading_el.map(IntoElement::into_any_element));
+    bar_children.extend(activity_el.map(IntoElement::into_any_element));
     bar_children.extend(counts.map(IntoElement::into_any_element));
 
     div()
@@ -1484,7 +1609,7 @@ pub fn render(
         .text_size(px(12.))
         .text_color(muted)
         .children(bar_children)
-        .children(progress.or(sizing_bar))
+        .children(progress)
 }
 
 #[cfg(test)]

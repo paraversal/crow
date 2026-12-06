@@ -23,9 +23,9 @@ use crate::actions::{
     IconCaptionOff, IconSizeCompact, IconSizeLarge, IconSizeStandard, KeyboardShortcuts, Minimize, MoveDown,
     MoveShelfHere, MoveUp, NewTab, NewWindow, NextTab, OpenParent, PaletteOpenInTab, PathHover, PathUnhover,
     PluginCommand, PluginCommandResult, PreviousTab, RemoveSavedSearch, ResetFolderView, SaveSearch, SearchEverything,
-    SearchHome, ShowCommandPalette, ShowFolderMenu, ShowInfo, ShowSearch, ShowSpaceUsed, ShowThemePicker, SwitchFocus,
-    ToggleHiddenFiles, TogglePreview, ToggleSidebar, UseViewAsDefaults, ViewAsColumns, ViewAsGallery, ViewAsIcons,
-    ViewAsList, ViewAsSpace, Zoom,
+    SearchHome, ShowCommandPalette, ShowFolderMenu, ShowInfo, ShowSearch, ShowSpaceUsed, ShowThemePicker, StopScan,
+    SwitchFocus, ToggleHiddenFiles, TogglePreview, ToggleSidebar, UseViewAsDefaults, ViewAsColumns, ViewAsGallery,
+    ViewAsIcons, ViewAsList, ViewAsSpace, Zoom,
 };
 use crate::bottom_bar::{
     self, BarError, BarFocus, BarState, Count, Path as BarPath, Primary, RunningView, search_count, sidebar_count,
@@ -1029,6 +1029,10 @@ impl CrowWindow {
 
     fn view_as_space(&mut self, _: &ViewAsSpace, _: &mut Window, cx: &mut Context<Self>) {
         self.pane().update(cx, |pane, cx| pane.show_space_here(cx));
+    }
+
+    fn stop_scan(&mut self, _: &StopScan, _: &mut Window, cx: &mut Context<Self>) {
+        self.pane().update(cx, |pane, cx| pane.cancel_space_scan(cx));
     }
 
     fn show_space_used(&mut self, _: &ShowSpaceUsed, _: &mut Window, cx: &mut Context<Self>) {
@@ -2035,6 +2039,7 @@ impl CrowWindow {
                 .and_then(|service| service.0.read(cx).sizing())
                 .filter(|_| ui.settings.folder_sizes == crow_core::FolderSizesMode::Visible),
             downloading: crate::cloud_commands::downloading(cx),
+            scan: self.pane().read(cx).space_scan_activity(),
             status: None,
             status_spoken: None,
         };
@@ -3654,6 +3659,7 @@ impl CrowWindow {
             CommandId::ViewAsGallery => self.view_as_gallery(&ViewAsGallery, window, cx),
             CommandId::ViewAsSpace => self.view_as_space(&ViewAsSpace, window, cx),
             CommandId::ShowSpaceUsed => self.show_space_used(&ShowSpaceUsed, window, cx),
+            CommandId::StopScan => self.stop_scan(&StopScan, window, cx),
             CommandId::IconSizeCompact => self.icon_size_compact(&IconSizeCompact, window, cx),
             CommandId::IconSizeStandard => self.icon_size_standard(&IconSizeStandard, window, cx),
             CommandId::IconSizeLarge => self.icon_size_large(&IconSizeLarge, window, cx),
@@ -4276,6 +4282,7 @@ impl Render for CrowWindow {
                     .on_action(cx.listener(Self::view_as_gallery))
                     .on_action(cx.listener(Self::view_as_space))
                     .on_action(cx.listener(Self::show_space_used))
+                    .on_action(cx.listener(Self::stop_scan))
             })
             .on_action(cx.listener(Self::icon_size_compact))
             .on_action(cx.listener(Self::icon_size_standard))
@@ -4310,6 +4317,11 @@ impl Render for CrowWindow {
                     // selection, as Finder does.
                     let consumed = pane.update(cx, |pane, cx| pane.cancel_type_select(cx));
                     if !consumed && !pane.update(cx, |pane, cx| pane.cancel_pending(cx)) {
+                        // A running Space scan stops first; the next Esc leaves Space.
+                        if pane.update(cx, |pane, cx| pane.cancel_space_scan(cx)) {
+                            this.notify_views(cx);
+                            return;
+                        }
                         // Space is a temporary look: Esc puts the folder's own view back first.
                         if pane.update(cx, |pane, cx| pane.exit_space(cx)) {
                             this.notify_views(cx);

@@ -27,7 +27,7 @@ use crow_macos::FsEvents;
 use futures::StreamExt;
 use futures::channel::mpsc::unbounded;
 use gpui::{
-    AnyElement, ClickEvent, Context, Global, IntoElement, MouseButton, MouseDownEvent, Role, SharedString,
+    AnyElement, App, ClickEvent, Context, Global, IntoElement, MouseButton, MouseDownEvent, Role, SharedString,
     UniformListScrollHandle, Window, div, prelude::*, px, uniform_list,
 };
 
@@ -75,6 +75,13 @@ enum Phase {
     Stopped,
 }
 
+impl Drop for SpaceSession {
+    /// However a session ends (Esc, a view change, a closed tab), the walk behind it stops.
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
 pub(super) struct SpaceSession {
     root: PathBuf,
     /// The view to go back to when the folder has no view of its own to apply.
@@ -86,11 +93,15 @@ pub(super) struct SpaceSession {
     /// Items the user trashed from the view: hidden (and left out of the totals) while the
     /// listing no longer has them, shown again by an Undo.
     trashed: HashSet<PathBuf>,
+    /// The root's (capacity, free) while the scan runs, for its progress ring.
+    volume: Option<(u64, u64)>,
     scroll: UniformListScrollHandle,
 }
 
 enum Msg {
     Progress(Progress),
+    /// (capacity, free) when the root is a volume, sent first so the scan can show a total.
+    Volume(Option<(u64, u64)>),
     Done(Option<Box<SpaceTree>>, Option<(u64, u64)>),
 }
 
@@ -186,6 +197,22 @@ fn scanning_rows(dir: &Path, progress: &Progress) -> Vec<SpaceRow> {
         .collect()
 }
 
+fn prune_store(cx: &mut App) {
+    if cx.try_global::<SpaceStore>().is_some() {
+        cx.global_mut::<SpaceStore>().0.retain(|_, stored| Arc::strong_count(&stored.ready.tree) > 1);
+    }
+}
+
+/// A closed tab or window: its scan stops walking and its kept result goes at once (unless
+/// another pane shows it).
+pub(super) fn free_on_release(cx: &mut Context<Pane>) {
+    cx.on_release(|pane, cx| {
+        drop(pane.space.take());
+        prune_store(cx);
+    })
+    .detach();
+}
+
 fn volume_of(root: &Path) -> Option<(u64, u64)> {
     crow_macos::volumes().into_iter().find(|volume| volume.path == root).map(|v| (v.total_bytes, v.free_bytes))
 }
@@ -229,6 +256,7 @@ impl Pane {
             run: 0,
             start_event: 0,
             trashed: HashSet::new(),
+            volume: None,
             scroll: UniformListScrollHandle::new(),
         });
         if stored.is_none() {
@@ -292,7 +320,8 @@ impl Pane {
     }
 
     /// Stop a running scan; the view stays, saying so, with Rescan.
-    pub fn cancel_space_scan(&mut self, cx: &mut Context<Self>) {
+    /// False when no scan was running.
+    pub fn cancel_space_scan(&mut self, cx: &mut Context<Self>) -> bool {
         if let Some(session) = self.space.as_mut()
             && matches!(session.phase, Phase::Scanning(_))
         {
@@ -300,6 +329,23 @@ impl Pane {
             session.run = 0;
             session.phase = Phase::Stopped;
             cx.notify();
+            return true;
+        }
+        false
+    }
+
+    /// What the bottom bar's indicator shows while a scan runs: the words, and how far along it
+    /// is when that is known (a volume root knows how many bytes it will find).
+    pub fn space_scan_activity(&self) -> Option<(String, Option<f32>)> {
+        let session = self.space.as_ref()?;
+        let Phase::Scanning(progress) = &session.phase else { return None };
+        let name = session.root.file_name().map_or_else(|| "/".to_owned(), |n| n.to_string_lossy().into_owned());
+        match session.volume {
+            Some((total, free)) if total > free => {
+                let fraction = (progress.alloc as f32 / (total - free) as f32).clamp(0.0, 0.99);
+                Some((format!("Scanning {name} · {:.0}%", fraction * 100.0), Some(fraction)))
+            }
+            _ => Some((format!("Scanning {name} · {} items", crate::bottom_bar::grouped(progress.items)), None)),
         }
     }
 
@@ -312,10 +358,25 @@ impl Pane {
     }
 
     /// Drop every kept scan that no pane shows any more (a closed tab or window, or Space left).
-    fn prune_space_store(cx: &mut Context<Self>) {
-        if cx.try_global::<SpaceStore>().is_some() {
-            cx.global_mut::<SpaceStore>().0.retain(|_, stored| Arc::strong_count(&stored.ready.tree) > 1);
+    fn prune_space_store(cx: &mut App) {
+        prune_store(cx);
+    }
+
+    /// The running scan's cancel flag, to see that a closed tab ends the walk.
+    #[cfg(test)]
+    pub fn space_cancel_for_test(&self) -> Option<Cancel> {
+        self.space.as_ref().map(|session| session.cancel.clone())
+    }
+
+    /// Show a scan in progress that no task feeds: `alloc` bytes found, `volume` (capacity, free).
+    #[cfg(test)]
+    pub fn hold_space_scanning_for_test(&mut self, alloc: u64, volume: Option<(u64, u64)>, cx: &mut Context<Self>) {
+        if let Some(session) = self.space.as_mut() {
+            session.run = 0;
+            session.volume = volume;
+            session.phase = Phase::Scanning(Progress { alloc, items: 1234, ..Progress::default() });
         }
+        cx.notify();
     }
 
     /// How many finished scans the app keeps.
@@ -361,6 +422,7 @@ impl Pane {
         let (tx, mut rx) = unbounded::<Msg>();
         cx.background_spawn(async move {
             let progress = tx.clone();
+            let _ = tx.unbounded_send(Msg::Volume(volume_of(&root)));
             let tree = crow_fs::space::scan(&root, &cancel, &mut |snapshot| {
                 let _ = progress.unbounded_send(Msg::Progress(snapshot.clone()));
             });
@@ -386,6 +448,7 @@ impl Pane {
                     session.phase = Phase::Scanning(progress);
                 }
             }
+            Msg::Volume(volume) => session.volume = volume,
             Msg::Done(None, _) => session.phase = Phase::Stopped,
             Msg::Done(Some(tree), volume) => {
                 let start_event = session.start_event;
@@ -689,21 +752,6 @@ impl Pane {
             .items_center()
             .gap(px(8.))
             .text_color(muted)
-            .when_some(scanning, |line, folders| {
-                line.child(
-                    div()
-                        .id("space-scanning")
-                        .role(Role::Status)
-                        .aria_label(format!("Scanning {title}, {folders} folders so far"))
-                        .flex_1()
-                        .truncate()
-                        .child(format!("Scanning… {folders} folders")),
-                )
-                .child(
-                    button("space-cancel", "Cancel", "Cancel scan".to_owned())
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.cancel_space_scan(cx))),
-                )
-            })
             .when_some(footer, |line, text| {
                 line.child(div().flex_1().truncate().child(text)).when(unreadable, |line| {
                     line.child(

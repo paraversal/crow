@@ -19,8 +19,8 @@ use crate::actions::{
     OpenSelection, OpenSettings, OpenTerminal, PasteFiles, PasteMoveFiles, QuickLook, Quit, Redo, RemoveDownload,
     RemoveFromSidebar, RemoveSavedSearch, Rename, ResetFolderView, SaveSearch, SearchEverything, SearchHome,
     SearchReveal, SelectAll, ShowCommandPalette, ShowFolderMenu, ShowInFinder, ShowInfo, ShowSearch, ShowSpaceUsed,
-    ShowThemePicker, StartFilter, SwitchFocus, ToggleActivity, ToggleHiddenFiles, TogglePreview, ToggleSidebar, Undo,
-    UseViewAsDefaults, ViewAsColumns, ViewAsGallery, ViewAsIcons, ViewAsList, ViewAsSpace,
+    ShowThemePicker, StartFilter, StopScan, SwitchFocus, ToggleActivity, ToggleHiddenFiles, TogglePreview,
+    ToggleSidebar, Undo, UseViewAsDefaults, ViewAsColumns, ViewAsGallery, ViewAsIcons, ViewAsList, ViewAsSpace,
 };
 use crate::keys::KeyScope;
 
@@ -96,6 +96,7 @@ pub enum CommandId {
     ViewAsGallery,
     ViewAsSpace,
     ShowSpaceUsed,
+    StopScan,
     IconSizeCompact,
     IconSizeStandard,
     IconSizeLarge,
@@ -220,6 +221,7 @@ impl CommandId {
             CommandId::ViewAsGallery => "view-as-gallery",
             CommandId::ViewAsSpace => "view-as-space",
             CommandId::ShowSpaceUsed => "show-space-used",
+            CommandId::StopScan => "stop-scan",
             CommandId::IconSizeCompact => "icon-size-compact",
             CommandId::IconSizeStandard => "icon-size-standard",
             CommandId::IconSizeLarge => "icon-size-large",
@@ -647,6 +649,14 @@ pub const COMMANDS: &[Command] = &[
         action: &ViewAsSpace,
         scope: KeyScope::Window,
         menu: Some(MenuSlot { menu: MenuName::View, section: 0, title: "as Space" }),
+        palette: true,
+    },
+    Command {
+        id: CommandId::StopScan,
+        label: "Stop Scan",
+        action: &StopScan,
+        scope: KeyScope::Window,
+        menu: None,
         palette: true,
     },
     Command {
