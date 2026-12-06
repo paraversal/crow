@@ -21,6 +21,11 @@ use crate::sizes::{Cache, Cancel, Measured};
 
 /// How many files a folder keeps by name; the rest are one total.
 pub const TOP_FILES: usize = 50;
+/// Below this folder depth (the root is 0) a folder keeps by name only files of at least
+/// [`DEEP_MIN_LEAF`] bytes; the rest are the "n smaller files" total. Folders themselves are
+/// always all kept, so drilling works everywhere. This is what bounds the tree's memory.
+pub const DEEP_DEPTH: usize = 3;
+pub const DEEP_MIN_LEAF: u64 = 1_000_000;
 /// How many unreadable folders are listed by path (the count itself is exact).
 pub const MAX_UNREADABLE_PATHS: usize = 500;
 /// How often `scan` reports progress.
@@ -175,6 +180,24 @@ impl SpaceTree {
     }
 }
 
+/// Whether a change at `path` should leave a finished scan alone: caches, logs and system
+/// scratch space change all the time without meaning that anything the user keeps has moved.
+/// `quiet` are further folders (Crow's own config, state and cache folders).
+pub fn is_quiet_change(path: &Path, home: &Path, quiet: &[PathBuf]) -> bool {
+    const SYSTEM: [&str; 6] = [
+        "/private/var",
+        "/var",
+        "/Library/Caches",
+        "/Library/Logs",
+        "/System/Volumes/Data/private/var",
+        "/private/tmp",
+    ];
+    const IN_HOME: [&str; 2] = ["Library/Caches", "Library/Logs"];
+    SYSTEM.iter().any(|dir| path.starts_with(dir))
+        || IN_HOME.iter().any(|dir| path.starts_with(home.join(dir)))
+        || quiet.iter().any(|dir| path.starts_with(dir))
+}
+
 /// A snapshot of a running scan, about every [`PROGRESS_EVERY`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Progress {
@@ -317,11 +340,13 @@ struct Frame {
     /// The listing order of this frame's subfolders (for the root's progress).
     order: Vec<OsString>,
     listed: bool,
+    depth: usize,
 }
 
 impl Frame {
-    fn new(path: PathBuf, name: OsString, inode: u64, kind: Kind) -> Self {
+    fn new(path: PathBuf, name: OsString, inode: u64, kind: Kind, depth: usize) -> Self {
         Self {
+            depth,
             path,
             name,
             inode,
@@ -336,7 +361,11 @@ impl Frame {
         }
     }
 
-    fn keep_leaf(&mut self, leaf: Leaf, top: usize) {
+    fn keep_leaf(&mut self, leaf: Leaf, top: usize, deep_min: u64) {
+        if self.depth > DEEP_DEPTH && leaf.logical.max(leaf.cloud) < deep_min {
+            self.rest.add(&leaf);
+            return;
+        }
         self.pool.push(leaf);
         if self.pool.len() > top.saturating_mul(4).max(64) {
             self.trim(top);
@@ -356,6 +385,7 @@ struct Scan<'a> {
     /// Scanning `/`: the Data volume's own mount point is skipped.
     skip_data: bool,
     top: usize,
+    deep_min: u64,
     cancel: &'a Cancel,
     skipped: Vec<Skipped>,
     unreadable: Vec<PathBuf>,
@@ -399,12 +429,13 @@ fn scan_impl(
         root_dev: root_dev.unwrap_or_else(|| meta.dev()),
         skip_data: root == Path::new("/"),
         top: top_files.max(1),
+        deep_min: DEEP_MIN_LEAF,
         cancel,
         skipped: Vec::new(),
         unreadable: Vec::new(),
     };
     let name = root.file_name().map(OsString::from).unwrap_or_else(|| OsString::from("/"));
-    let mut stack = vec![Frame::new(root.to_path_buf(), name, meta.ino(), Kind::Folder)];
+    let mut stack = vec![Frame::new(root.to_path_buf(), name, meta.ino(), Kind::Folder, 0)];
     let mut last_report = Instant::now();
     let mut seen = (0u64, 0u64, 0u64, 0u64); // folders, items, logical, alloc: finished and walked so far
     let mut done_root: Option<Node> = None;
@@ -429,7 +460,8 @@ fn scan_impl(
         }
         let top = stack.last_mut().expect("non-empty");
         if let Some((path, name, inode, kind)) = top.pending.pop() {
-            stack.push(Frame::new(path, name, inode, kind));
+            let depth = top.depth + 1;
+            stack.push(Frame::new(path, name, inode, kind, depth));
             continue;
         }
         let frame = stack.pop().expect("non-empty");
@@ -439,7 +471,7 @@ fn scan_impl(
                 parent.acc.merge(acc);
                 match leaf_or_node {
                     Finished::Node(node) => parent.children.push(node),
-                    Finished::Leaf(leaf) => parent.keep_leaf(leaf, scan.top),
+                    Finished::Leaf(leaf) => parent.keep_leaf(leaf, scan.top, scan.deep_min),
                     Finished::Merged => {}
                 }
             }
@@ -565,7 +597,7 @@ impl Scan<'_> {
                 frame.acc.symlink(&item, count);
                 if frame.kind == Kind::Folder {
                     let leaf = leaf_of(&item, LeafKind::Symlink);
-                    frame.keep_leaf(leaf, self.top);
+                    frame.keep_leaf(leaf, self.top, self.deep_min);
                 }
             }
             ItemKind::Dir => {
@@ -592,7 +624,7 @@ impl Scan<'_> {
                 frame.acc.file(&item, count);
                 if frame.kind == Kind::Folder {
                     let leaf = leaf_of(&item, LeafKind::File);
-                    frame.keep_leaf(leaf, self.top);
+                    frame.keep_leaf(leaf, self.top, self.deep_min);
                 }
             }
         }

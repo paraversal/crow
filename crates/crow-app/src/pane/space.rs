@@ -169,6 +169,23 @@ pub(crate) fn node_rows(dir: &Path, node: &Node) -> Vec<SpaceRow> {
     rows
 }
 
+/// The root's folders while the scan runs: name order, so nothing moves as numbers arrive.
+/// (One sort by size happens when it finishes.)
+fn scanning_rows(dir: &Path, progress: &Progress) -> Vec<SpaceRow> {
+    let mut children: Vec<_> = progress.children.iter().collect();
+    children.sort_by(|a, b| crow_fs::natural_cmp(&a.name.to_string_lossy(), &b.name.to_string_lossy()));
+    children
+        .into_iter()
+        .map(|child| SpaceRow {
+            path: dir.join(&child.name),
+            name: child.name.to_string_lossy().into_owned(),
+            kind: RowKind::Folder,
+            alloc: child.alloc,
+            cloud: child.cloud,
+        })
+        .collect()
+}
+
 fn volume_of(root: &Path) -> Option<(u64, u64)> {
     crow_macos::volumes().into_iter().find(|volume| volume.path == root).map(|v| (v.total_bytes, v.free_bytes))
 }
@@ -195,6 +212,8 @@ impl Pane {
         let prev_mode = self.space.as_ref().map_or(self.mode, |session| session.prev_mode);
         if let Some(old) = self.space.take() {
             old.cancel.cancel();
+            drop(old);
+            Self::prune_space_store(cx);
         }
         if self.dir() != dir {
             self.navigate(dir.clone(), cx);
@@ -237,7 +256,10 @@ impl Pane {
     pub fn exit_space(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(session) = self.space.take() else { return false };
         session.cancel.cancel();
-        self.restore_view_after_space(session.prev_mode, cx);
+        let prev_mode = session.prev_mode;
+        drop(session);
+        Self::prune_space_store(cx);
+        self.restore_view_after_space(prev_mode, cx);
         cx.notify();
         true
     }
@@ -257,11 +279,14 @@ impl Pane {
         let outside = self.space.as_ref().is_some_and(|session| !dir.starts_with(&session.root));
         if outside && let Some(session) = self.space.take() {
             session.cancel.cancel();
+            let prev_mode = session.prev_mode;
+            drop(session);
+            Self::prune_space_store(cx);
             // The folder being entered applies its own view; a window that keeps one view for
             // every folder gets the one it had.
             self.applied_view = None;
             if !cx.global::<Ui>().settings.view_per_folder {
-                self.apply_mode(session.prev_mode, cx);
+                self.apply_mode(prev_mode, cx);
             }
         }
     }
@@ -276,6 +301,27 @@ impl Pane {
             session.phase = Phase::Stopped;
             cx.notify();
         }
+    }
+
+    /// Forget the kept scan of `root` (its watcher goes with it). A pane that still shows it
+    /// keeps its own copy until it leaves Space.
+    fn drop_stored_space(&mut self, root: &Path, cx: &mut Context<Self>) {
+        if cx.try_global::<SpaceStore>().is_some() {
+            cx.global_mut::<SpaceStore>().0.remove(root);
+        }
+    }
+
+    /// Drop every kept scan that no pane shows any more (a closed tab or window, or Space left).
+    fn prune_space_store(cx: &mut Context<Self>) {
+        if cx.try_global::<SpaceStore>().is_some() {
+            cx.global_mut::<SpaceStore>().0.retain(|_, stored| Arc::strong_count(&stored.ready.tree) > 1);
+        }
+    }
+
+    /// How many finished scans the app keeps.
+    #[cfg(test)]
+    pub fn kept_space_scans(cx: &gpui::App) -> usize {
+        cx.try_global::<SpaceStore>().map_or(0, |store| store.0.len())
     }
 
     /// Mark the scan out of date, as the first change under its root does.
@@ -368,16 +414,18 @@ impl Pane {
         if cfg!(test) {
             return None;
         }
+        let stored_root = root.to_path_buf();
         let (tx, mut rx) = unbounded::<()>();
-        let quiet = [crow_core::cache_dir(), crow_core::state_dir(), crow_core::config_dir()];
+        let own = [crow_core::cache_dir(), crow_core::state_dir(), crow_core::config_dir()];
+        let home = cx.global::<Ui>().home.clone();
         let watch = crow_macos::watch_under(
             root.to_str()?,
             crow_macos::current_event_id(),
             Duration::from_secs(1),
             move |events| {
-                let changed = events
-                    .iter()
-                    .any(|event| !event.flags.history_done() && !quiet.iter().any(|dir| event.path.starts_with(dir)));
+                let changed = events.iter().any(|event| {
+                    !event.flags.history_done() && !crow_fs::space::is_quiet_change(&event.path, &home, &own)
+                });
                 if changed && !stale.swap(true, Ordering::Relaxed) {
                     let _ = tx.unbounded_send(());
                 }
@@ -385,7 +433,11 @@ impl Pane {
         )?;
         cx.spawn(async move |this, cx| {
             if rx.next().await.is_some() {
-                let _ = this.update(cx, |_, cx| cx.notify());
+                // An out-of-date result is not worth keeping for the next visit.
+                let _ = this.update(cx, |pane, cx| {
+                    pane.drop_stored_space(&stored_root, cx);
+                    cx.notify();
+                });
             }
         })
         .detach();
@@ -429,17 +481,7 @@ impl Pane {
         let Some(session) = &self.space else { return Vec::new() };
         let dir = self.current_dir(cx);
         match &session.phase {
-            Phase::Scanning(progress) if dir == session.root => progress
-                .children
-                .iter()
-                .map(|child| SpaceRow {
-                    path: dir.join(&child.name),
-                    name: child.name.to_string_lossy().into_owned(),
-                    kind: RowKind::Folder,
-                    alloc: child.alloc,
-                    cloud: child.cloud,
-                })
-                .collect(),
+            Phase::Scanning(progress) if dir == session.root => scanning_rows(&dir, progress),
             Phase::Ready(ready) => {
                 let Some(node) = ready.tree.node(&dir) else { return Vec::new() };
                 let mut rows = node_rows(&dir, node);
@@ -882,6 +924,24 @@ mod tests {
         ];
         let rows = node_rows(Path::new("/p"), &parent);
         assert_eq!(rows[0].name, "cloud", "an iCloud placeholder is as big as the file it stands for");
+    }
+
+    #[test]
+    fn rows_stay_in_name_order_while_the_scan_runs_whatever_their_sizes() {
+        use crow_fs::space::ChildProgress;
+        let child = |name: &str, alloc: u64| ChildProgress {
+            name: OsString::from(name),
+            logical: alloc,
+            alloc,
+            cloud: 0,
+            done: false,
+        };
+        let mut progress =
+            Progress { children: vec![child("b", 5), child("a10", 9_000), child("a2", 1)], ..Progress::default() };
+        let names = |p: &Progress| scanning_rows(Path::new("/r"), p).into_iter().map(|r| r.name).collect::<Vec<_>>();
+        assert_eq!(names(&progress), ["a2", "a10", "b"]);
+        progress.children[0].alloc = 1_000_000;
+        assert_eq!(names(&progress), ["a2", "a10", "b"], "growing numbers do not reorder rows");
     }
 
     #[test]

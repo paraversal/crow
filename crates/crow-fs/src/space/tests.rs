@@ -426,3 +426,47 @@ fn peak_rss() -> u64 {
         usage.ru_maxrss as u64 // bytes on macOS
     }
 }
+
+#[test]
+fn caches_logs_and_system_scratch_are_quiet_changes() {
+    let home = Path::new("/Users/me");
+    let own = [PathBuf::from("/Users/me/.config/crow")];
+    for quiet in [
+        "/Users/me/Library/Caches/com.x/db",
+        "/Users/me/Library/Logs",
+        "/private/var/folders/ab/T",
+        "/var/log/system.log",
+        "/Library/Caches/a",
+        "/Library/Logs/DiagnosticReports",
+        "/Users/me/.config/crow/folder-sizes.json",
+    ] {
+        assert!(is_quiet_change(Path::new(quiet), home, &own), "{quiet}");
+    }
+    for loud in [
+        "/Users/me/Documents/a.txt",
+        "/Users/me/Library/Application Support/x",
+        "/Users/me/Library",
+        "/Applications/A.app",
+        "/Users/other/Library/Caches",
+    ] {
+        assert!(!is_quiet_change(Path::new(loud), home, &own), "{loud}");
+    }
+}
+
+#[test]
+fn deep_small_files_are_counted_in_the_rest_but_deep_big_files_are_kept() {
+    let root = temp_dir("deep");
+    write(&root.join("a/b/c/d/small.txt"), 10);
+    write(&root.join("a/b/c/d/big.bin"), 1_200_000);
+    write(&root.join("a/b/c/shallow.txt"), 10);
+    write(&root.join("top.txt"), 10);
+    let tree = scanned(&root);
+    let d = tree.node(&root.join("a/b/c/d")).expect("d");
+    assert_eq!(d.files.len(), 1);
+    assert_eq!(d.files[0].name, "big.bin");
+    assert_eq!((d.rest.count, d.rest.logical), (1, 10));
+    let c = tree.node(&root.join("a/b/c")).expect("c");
+    assert_eq!(c.files.len(), 1, "depth 3 keeps small files");
+    assert_eq!(tree.root.files.len(), 1);
+    assert_matches_measure(&tree);
+}

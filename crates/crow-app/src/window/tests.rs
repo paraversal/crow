@@ -21980,9 +21980,11 @@ fn space_is_a_temporary_view_that_escape_ends(cx: &mut TestAppContext) {
     assert!(cx.debug_bounds("row-alpha").is_none(), "the listing's own rows are not drawn");
     let switcher = cx.debug_bounds("view-space").expect("the switcher has a Space segment");
     assert!(switcher.size.width > px(0.));
+    assert_eq!(cx.update(|_, cx| crate::pane::Pane::kept_space_scans(cx)), 1, "a shown scan is kept");
     cx.simulate_keystrokes("escape");
     settle(&view, &mut cx);
     assert!(!space_active(&view, &cx), "Esc returns to the folder's own view");
+    assert_eq!(cx.update(|_, cx| crate::pane::Pane::kept_space_scans(cx)), 0, "a scan no pane shows is dropped");
     assert!(cx.debug_bounds("row-alpha").is_some());
     assert_eq!(views_file(&mut cx), before, "Space is never written to views.toml");
 }
