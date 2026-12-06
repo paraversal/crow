@@ -18,9 +18,9 @@ use crate::actions::{
     MoveFavoriteDown, MoveFavoriteUp, MoveShelfHere, MoveToTrash, NewFile, NewFolder, NewTab, NewWindow, OpenParent,
     OpenSelection, OpenSettings, OpenTerminal, PasteFiles, PasteMoveFiles, QuickLook, Quit, Redo, RemoveDownload,
     RemoveFromSidebar, RemoveSavedSearch, Rename, ResetFolderView, SaveSearch, SearchEverything, SearchHome,
-    SearchReveal, SelectAll, ShowCommandPalette, ShowFolderMenu, ShowInFinder, ShowInfo, ShowSearch, ShowThemePicker,
-    StartFilter, SwitchFocus, ToggleActivity, ToggleHiddenFiles, TogglePreview, ToggleSidebar, Undo, UseViewAsDefaults,
-    ViewAsColumns, ViewAsGallery, ViewAsIcons, ViewAsList,
+    SearchReveal, SelectAll, ShowCommandPalette, ShowFolderMenu, ShowInFinder, ShowInfo, ShowSearch, ShowSpaceUsed,
+    ShowThemePicker, StartFilter, SwitchFocus, ToggleActivity, ToggleHiddenFiles, TogglePreview, ToggleSidebar, Undo,
+    UseViewAsDefaults, ViewAsColumns, ViewAsGallery, ViewAsIcons, ViewAsList, ViewAsSpace,
 };
 use crate::keys::KeyScope;
 
@@ -94,6 +94,8 @@ pub enum CommandId {
     ViewAsList,
     ViewAsColumns,
     ViewAsGallery,
+    ViewAsSpace,
+    ShowSpaceUsed,
     IconSizeCompact,
     IconSizeStandard,
     IconSizeLarge,
@@ -181,6 +183,8 @@ impl Command {
                         | CommandId::ViewAsList
                         | CommandId::ViewAsColumns
                         | CommandId::ViewAsGallery
+                        | CommandId::ViewAsSpace
+                        | CommandId::ShowSpaceUsed
                 ))
     }
 }
@@ -214,6 +218,8 @@ impl CommandId {
             CommandId::ViewAsList => "view-as-list",
             CommandId::ViewAsColumns => "view-as-columns",
             CommandId::ViewAsGallery => "view-as-gallery",
+            CommandId::ViewAsSpace => "view-as-space",
+            CommandId::ShowSpaceUsed => "show-space-used",
             CommandId::IconSizeCompact => "icon-size-compact",
             CommandId::IconSizeStandard => "icon-size-standard",
             CommandId::IconSizeLarge => "icon-size-large",
@@ -555,6 +561,14 @@ pub const COMMANDS: &[Command] = &[
         palette: true,
     },
     Command {
+        id: CommandId::ShowSpaceUsed,
+        label: "Show Space Used",
+        action: &ShowSpaceUsed,
+        scope: KeyScope::List,
+        menu: Some(MenuSlot { menu: MenuName::File, section: 2, title: "Show Space Used" }),
+        palette: true,
+    },
+    Command {
         id: CommandId::DownloadNow,
         label: "Download Now",
         action: &DownloadNow,
@@ -625,6 +639,14 @@ pub const COMMANDS: &[Command] = &[
         action: &ViewAsGallery,
         scope: KeyScope::Window,
         menu: Some(MenuSlot { menu: MenuName::View, section: 0, title: "as Gallery" }),
+        palette: true,
+    },
+    Command {
+        id: CommandId::ViewAsSpace,
+        label: "View as Space",
+        action: &ViewAsSpace,
+        scope: KeyScope::Window,
+        menu: Some(MenuSlot { menu: MenuName::View, section: 0, title: "as Space" }),
         palette: true,
     },
     Command {

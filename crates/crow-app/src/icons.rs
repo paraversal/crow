@@ -23,6 +23,8 @@ pub enum Glyph {
     List,
     Columns,
     Gallery,
+    /// The Space view: bars of decreasing length.
+    Space,
     Search,
     GoTo,
     ChevronDown,
@@ -78,6 +80,7 @@ impl Glyph {
         Glyph::List,
         Glyph::Columns,
         Glyph::Gallery,
+        Glyph::Space,
         Glyph::Search,
         Glyph::GoTo,
         Glyph::ChevronDown,
@@ -129,6 +132,7 @@ impl Glyph {
             Glyph::List => "icons/list.svg",
             Glyph::Columns => "icons/columns-3.svg",
             Glyph::Gallery => "icons/gallery-vertical.svg",
+            Glyph::Space => "icons/space-bars.svg",
             Glyph::Search => "icons/search.svg",
             Glyph::GoTo => "icons/arrow-right-to-line.svg",
             Glyph::ChevronDown => "icons/chevron-down.svg",
@@ -299,6 +303,7 @@ const FILES: &[(&str, &[u8])] = &[
     ("icons/keyboard.svg", include_bytes!("../assets/icons/keyboard.svg")),
     ("icons/puzzle.svg", include_bytes!("../assets/icons/puzzle.svg")),
     ("icons/file-code.svg", include_bytes!("../assets/icons/file-code.svg")),
+    ("icons/space-bars.svg", include_bytes!("../assets/icons/space-bars.svg")),
     ("icons/LICENSE", include_bytes!("../assets/icons/LICENSE")),
 ];
 

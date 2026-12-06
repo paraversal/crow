@@ -4952,7 +4952,17 @@ fn path_segments_open_the_menu_of_their_folder(cx: &mut TestAppContext) {
     let titles = last_menu_titles(&mut cx);
     assert_eq!(
         titles,
-        ["Open", "Open in New Tab", "—", "Copy Path", "Show in Finder", "Open Terminal Here", "—", "Add to Sidebar"],
+        [
+            "Open",
+            "Open in New Tab",
+            "—",
+            "Copy Path",
+            "Show in Finder",
+            "Open Terminal Here",
+            "Show Space Used",
+            "—",
+            "Add to Sidebar"
+        ],
         "{titles:?}"
     );
     assert_eq!(pane(&view, &cx).read_with(&cx, |p, cx| p.current_dir(cx)), root, "opening a menu goes nowhere");
@@ -21936,4 +21946,108 @@ fn a_folder_opens_with_nothing_selected_and_views_keep_it_so(cx: &mut TestAppCon
         settle(&view, &mut cx);
         assert_eq!(selected(&view, &cx), None, "after {keys}");
     }
+}
+
+/// A folder with one big file, one small one and a subfolder holding a file, for the Space view.
+fn space_fixture(name: &str) -> TestRoot {
+    let root = TestRoot::new(&format!("crow-app-{name}-"));
+    std::fs::create_dir_all(root.join("alpha")).expect("create fixture");
+    std::fs::write(root.join("alpha/inside.bin"), vec![1u8; 300_000]).expect("create fixture");
+    std::fs::write(root.join("big.bin"), vec![1u8; 600_000]).expect("create fixture");
+    std::fs::write(root.join("small.txt"), "hello\n").expect("create fixture");
+    root
+}
+
+fn space_active(view: &Entity<CrowWindow>, cx: &VisualTestContext) -> bool {
+    pane(view, cx).read_with(cx, |p, _| p.space_active())
+}
+
+#[gpui::test]
+fn space_is_a_temporary_view_that_escape_ends(cx: &mut TestAppContext) {
+    let root = space_fixture("space-esc");
+    let (view, mut cx) = open(cx, &root);
+    assert!(!space_active(&view, &cx));
+    let views_file = |cx: &mut VisualTestContext| {
+        cx.update(|_, cx| std::fs::read_to_string(cx.global::<Ui>().config_dir.join("views.toml")).ok())
+    };
+    let before = views_file(&mut cx);
+    cx.simulate_keystrokes("cmd-5");
+    settle(&view, &mut cx);
+    cx.run_until_parked();
+    assert!(space_active(&view, &cx), "cmd-5 shows Space");
+    assert!(cx.debug_bounds("space").is_some(), "the Space view is drawn");
+    assert!(cx.debug_bounds("space-row-big.bin").is_some(), "rows come from the scan");
+    assert!(cx.debug_bounds("row-alpha").is_none(), "the listing's own rows are not drawn");
+    let switcher = cx.debug_bounds("view-space").expect("the switcher has a Space segment");
+    assert!(switcher.size.width > px(0.));
+    cx.simulate_keystrokes("escape");
+    settle(&view, &mut cx);
+    assert!(!space_active(&view, &cx), "Esc returns to the folder's own view");
+    assert!(cx.debug_bounds("row-alpha").is_some());
+    assert_eq!(views_file(&mut cx), before, "Space is never written to views.toml");
+}
+
+#[gpui::test]
+fn space_follows_size_order_and_stays_through_drilling(cx: &mut TestAppContext) {
+    let root = space_fixture("space-drill");
+    let (view, mut cx) = open(cx, &root);
+    cx.simulate_keystrokes("cmd-5");
+    settle(&view, &mut cx);
+    cx.run_until_parked();
+    // Name order would put alpha first; size order puts the big file first.
+    let cursor = |cx: &VisualTestContext| {
+        pane(&view, cx).read_with(cx, |p, cx| p.selected_entries(cx).first().map(|(path, _)| path.clone()))
+    };
+    pane(&view, &cx).update(&mut cx, |p, cx| p.clear_selection(cx));
+    cx.simulate_keystrokes("down");
+    assert_eq!(cursor(&cx), Some(root.join("big.bin")), "Down starts at the biggest row");
+    cx.simulate_keystrokes("down");
+    assert_eq!(cursor(&cx), Some(root.join("alpha")), "then the next biggest");
+    // Opening the folder stays in Space; the rows are the folder's.
+    cx.simulate_keystrokes("cmd-down");
+    settle(&view, &mut cx);
+    cx.run_until_parked();
+    assert!(space_active(&view, &cx), "drilling inside the scanned root stays in Space");
+    assert!(cx.debug_bounds("space-row-inside.bin").is_some());
+    // Going above the scanned root ends it.
+    let parent = root.parent().expect("parent").to_path_buf();
+    pane(&view, &cx).update(&mut cx, |p, cx| p.navigate(parent, cx));
+    settle(&view, &mut cx);
+    assert!(!space_active(&view, &cx), "leaving the scanned root leaves Space");
+}
+
+#[gpui::test]
+fn show_space_used_is_in_the_palette(cx: &mut TestAppContext) {
+    let root = space_fixture("space-palette");
+    let (view, mut cx) = open(cx, &root);
+    cx.simulate_keystrokes("cmd-k");
+    cx.simulate_input(">show space used");
+    cx.simulate_keystrokes("enter");
+    settle(&view, &mut cx);
+    cx.run_until_parked();
+    assert!(space_active(&view, &cx));
+    // Choosing another view ends it.
+    cx.simulate_keystrokes("cmd-1");
+    settle(&view, &mut cx);
+    assert!(!space_active(&view, &cx));
+    assert_eq!(pane(&view, &cx).read_with(&cx, |p, _| p.mode()), crow_core::ViewMode::Icons);
+}
+
+#[gpui::test]
+fn a_changed_scan_says_out_of_date_and_rescans(cx: &mut TestAppContext) {
+    let root = space_fixture("space-stale");
+    let (view, mut cx) = open(cx, &root);
+    cx.simulate_keystrokes("cmd-5");
+    settle(&view, &mut cx);
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("space-rescan").is_none(), "a fresh scan offers no Rescan");
+    pane(&view, &cx).update(&mut cx, |p, cx| p.mark_space_stale_for_test(cx));
+    settle(&view, &mut cx);
+    let rescan = cx.debug_bounds("space-rescan").expect("an out-of-date scan offers Rescan");
+    std::fs::write(root.join("new.bin"), vec![1u8; 100_000]).expect("write");
+    cx.simulate_click(rescan.center(), gpui::Modifiers::default());
+    settle(&view, &mut cx);
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("space-rescan").is_none(), "the rescan is fresh");
+    assert!(cx.debug_bounds("space-row-new.bin").is_some(), "and sees the new file");
 }

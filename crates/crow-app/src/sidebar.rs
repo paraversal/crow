@@ -42,6 +42,8 @@ pub enum SidebarEvent {
     Open(Location),
     /// The context menu's Open in New Tab.
     OpenInNewTab(Location),
+    /// The context menu's Show Space Used on a volume's row.
+    ShowSpace(PathBuf),
     /// Files dropped on a row.
     Message(SharedString, bool),
     /// The sidebar's saved-query context menu.
@@ -1946,6 +1948,7 @@ impl Sidebar {
                 self.navigate_row(i, SidebarNav::Open, cx);
             }
             CommandId::NewTab => self.navigate_row(i, SidebarNav::NewTab, cx),
+            CommandId::ShowSpaceUsed => cx.emit(SidebarEvent::ShowSpace(path)),
             CommandId::CopyPath => {
                 crate::effects::write_text(path.to_string_lossy().into_owned(), cx);
                 crate::operations::message("Copied path", false, cx);

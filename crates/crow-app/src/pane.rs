@@ -65,6 +65,7 @@ use crow_fs::ops::Request;
 mod gallery;
 mod pane_filter;
 mod row_marquee;
+mod space;
 mod view_motion;
 
 /// More visible rows than this and a reorder snaps instead of gliding.
@@ -481,6 +482,8 @@ pub struct Pane {
     icon_viewport: Rc<RefCell<Option<IconViewport>>>,
     /// Gallery: rail scroll, preview pair and folder samples.
     gallery: gallery::Gallery,
+    /// The temporary Space view, while it is on (never written to views.toml).
+    space: Option<space::SpaceSession>,
     /// The geometry the last icon frame drew, shared by keys, hit tests and anchors.
     grid: Option<GridGeometry>,
     /// The effective icon size for this pane (from views.toml when folders decide).
@@ -686,6 +689,7 @@ impl Pane {
             icon_bounds: Rc::new(Cell::new(None)),
             icon_viewport: Rc::new(RefCell::new(None)),
             gallery: gallery::Gallery::new(),
+            space: None,
             grid: None,
             icon_size: IconSize::Standard,
             icon_caption: None,
@@ -1855,6 +1859,7 @@ impl Pane {
             CommandId::CopyPath => self.copy_path(&CopyPath, window, cx),
             CommandId::ShowInFinder => self.show_in_finder(&ShowInFinder, window, cx),
             CommandId::OpenTerminal => self.open_terminal(&OpenTerminal, window, cx),
+            CommandId::ShowSpaceUsed => self.show_space_used(cx),
             CommandId::DownloadNow => self.download_now(&DownloadNow, window, cx),
             CommandId::RemoveDownload => self.remove_download(&RemoveDownload, window, cx),
             CommandId::KeepDownloaded => self.keep_downloaded(&KeepDownloaded, window, cx),
@@ -2006,6 +2011,8 @@ impl Pane {
     /// Switch view as the user asked (Cmd-2, Cmd-3), and remember it for the folder
     /// shown, unless views don't follow folders: then it is this window's alone.
     pub fn set_mode(&mut self, mode: ViewMode, cx: &mut Context<Self>) {
+        // Choosing any view, List included, ends Space first.
+        self.exit_space(cx);
         if self.folder().is_none() || self.mode == mode {
             return;
         }
@@ -2095,7 +2102,7 @@ impl Pane {
         // setting, say) must not yank the mode out from under the chain.
         // With `view_per_folder = false` the window keeps its view.
         let per_folder = cx.global::<Ui>().settings.view_per_folder;
-        if per_folder && (self.mode != ViewMode::Columns || self.folders.len() == 1) {
+        if per_folder && self.space.is_none() && (self.mode != ViewMode::Columns || self.folders.len() == 1) {
             self.apply_mode(self.bench_view.unwrap_or(resolved.view.0), cx);
         }
         cx.notify();
@@ -2212,6 +2219,7 @@ impl Pane {
     /// Show `dir`, optionally applying its folder view. Spring uses the current
     /// presentation and emits no navigation event of its own.
     fn enter_listing(&mut self, dir: PathBuf, apply_folder_view: bool, cx: &mut Context<Self>) {
+        self.space_entering(&dir, cx);
         self.cancel_marquee(cx);
         self.view_motion = None;
         self.child_reveal = None;
@@ -2735,6 +2743,9 @@ impl Pane {
     // ----- actions -----
 
     fn move_up(&mut self, _: &MoveUp, _: &mut Window, cx: &mut Context<Self>) {
+        if self.space_step(-1, cx) {
+            return;
+        }
         if self.mode == ViewMode::Icons {
             let target = self.icon_neighbor(IconMove::Up, cx);
             self.with_focused(cx, |f, cx| f.select_only(target, cx));
@@ -2744,6 +2755,9 @@ impl Pane {
     }
 
     fn move_down(&mut self, _: &MoveDown, _: &mut Window, cx: &mut Context<Self>) {
+        if self.space_step(1, cx) {
+            return;
+        }
         if self.mode == ViewMode::Icons {
             let target = self.icon_neighbor(IconMove::Down, cx);
             self.with_focused(cx, |f, cx| f.select_only(target, cx));
@@ -3079,6 +3093,7 @@ impl Pane {
     fn move_to_trash(&mut self, _: &MoveToTrash, _: &mut Window, cx: &mut Context<Self>) {
         let paths = self.selected_paths(cx);
         if !paths.is_empty() {
+            self.space_note_removed(&paths);
             cx.emit(PaneEvent::Run(Request::Trash { paths: paths.into() }));
         }
     }
@@ -3086,6 +3101,7 @@ impl Pane {
     fn delete_permanently(&mut self, _: &DeletePermanently, _: &mut Window, cx: &mut Context<Self>) {
         let paths = self.selected_paths(cx);
         if !paths.is_empty() {
+            self.space_note_removed(&paths);
             cx.emit(PaneEvent::Run(Request::DeletePermanently { paths: paths.into() }));
         }
     }
@@ -6524,6 +6540,7 @@ impl Render for Pane {
             context.push_str(" Filtered");
         }
         let body = match self.mode {
+            ViewMode::List if self.space.is_some() => self.render_space(window, cx),
             ViewMode::List => {
                 let (rows, scroll) = {
                     let root = self.folders[0].read(cx);
@@ -6658,7 +6675,9 @@ impl Render for Pane {
             // In column view the columns are the lists; the focusable wrapper
             // must not repeat the active column's folder name and count.
             .role(if matches!(self.mode, ViewMode::Columns | ViewMode::Gallery) { Role::Group } else { Role::ListBox })
-            .aria_label(if self.mode == ViewMode::Columns {
+            .aria_label(if self.space.is_some() {
+                format!("Space used, {title}")
+            } else if self.mode == ViewMode::Columns {
                 "Columns".to_owned()
             } else if self.mode == ViewMode::Gallery {
                 if filtered {
