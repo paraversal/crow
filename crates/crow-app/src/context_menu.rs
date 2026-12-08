@@ -35,6 +35,7 @@ const ITEMS: &[Slot] = &[
     Some(CommandId::CopyPath),
     Some(CommandId::ShowInFinder),
     Some(CommandId::OpenTerminal),
+    Some(CommandId::ShowSpaceUsed),
     None,
     Some(CommandId::DownloadNow),
     Some(CommandId::RemoveDownload),
@@ -59,6 +60,7 @@ const FOLDER: &[Slot] = &[
     Some(CommandId::CopyPath),
     Some(CommandId::ShowInFinder),
     Some(CommandId::OpenTerminal),
+    Some(CommandId::ShowSpaceUsed),
 ];
 
 pub fn slots(kind: MenuKind) -> &'static [Slot] {
@@ -124,6 +126,8 @@ pub fn enabled(id: CommandId, state: MenuState) -> bool {
         CommandId::AddToSidebar => state.selected_folders > 0,
         // One row has a folder (a file's parent); a multi-selection has no "here".
         CommandId::OpenTerminal => state.selected <= 1,
+        // One folder selected, or nothing (the shown folder).
+        CommandId::ShowSpaceUsed => state.selected == 0 || (state.selected == 1 && state.selected_folders == 1),
         CommandId::DownloadNow => state.can_download,
         CommandId::RemoveDownload => state.can_remove_download,
         CommandId::KeepDownloaded => state.can_keep,
@@ -217,6 +221,7 @@ const SIDEBAR_VOLUME: &[TitledSlot] = &[
     None,
     Some((CommandId::CopyPath, None)),
     Some((CommandId::ShowInFinder, None)),
+    Some((CommandId::ShowSpaceUsed, None)),
     None,
     Some((CommandId::Eject, None)),
 ];
@@ -351,6 +356,7 @@ const PATH_FOLDER: &[TitledSlot] = &[
     Some((CommandId::CopyPath, None)),
     Some((CommandId::ShowInFinder, None)),
     Some((CommandId::OpenTerminal, None)),
+    Some((CommandId::ShowSpaceUsed, None)),
     None,
     Some((CommandId::AddToSidebar, None)),
 ];
@@ -366,6 +372,7 @@ const PATH_SHOWN_FOLDER: &[TitledSlot] = &[
     Some((CommandId::CopyPath, None)),
     Some((CommandId::ShowInFinder, None)),
     Some((CommandId::OpenTerminal, None)),
+    Some((CommandId::ShowSpaceUsed, None)),
     None,
     Some((CommandId::AddToSidebar, None)),
 ];

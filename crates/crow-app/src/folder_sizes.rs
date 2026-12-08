@@ -389,6 +389,9 @@ pub struct FolderSizes {
     pending: Vec<Request>,
 }
 
+/// How many folders of a finished Space scan go into the size cache.
+const SPACE_FEED_LIMIT: usize = 5_000;
+
 #[derive(Clone)]
 pub struct SizeService(pub Entity<FolderSizes>);
 
@@ -458,6 +461,32 @@ pub fn init_for_tests(cx: &mut App, sizer: Arc<dyn Sizer>) {
 }
 
 impl FolderSizes {
+    /// A finished Space scan measured every folder it walked: put the biggest into the cache
+    /// and show them in the Size column (as fresh measurements; an FSEvents change after
+    /// `start_event` marks them stale as usual).
+    pub fn feed_space(&mut self, tree: &crow_fs::space::SpaceTree, start_event: u64, cx: &mut Context<Self>) {
+        let mut all = tree.folder_measures();
+        all.sort_by(|a, b| b.2.bytes.cmp(&a.2.bytes).then_with(|| a.0.cmp(&b.0)));
+        all.truncate(SPACE_FEED_LIMIT);
+        {
+            let mut cache = self.cache.write().unwrap_or_else(|poisoned| poisoned.into_inner());
+            for (path, inode, measured) in &all {
+                cache.insert(path, *inode, measured, start_event, now());
+            }
+            cache.prune(MAX_ENTRIES);
+        }
+        for (path, _, measured) in all {
+            self.scheduler.version += 1;
+            let version = self.scheduler.version;
+            self.scheduler.sizes.insert(path, SizeView { bytes: measured.bytes, stale: false, version });
+        }
+        if let Some(save) = &self.save {
+            save.send(()).ok();
+        }
+        self.generation += 1;
+        cx.notify();
+    }
+
     pub fn source(&self) -> u64 {
         let id = self.next_source.get();
         self.next_source.set(id + 1);

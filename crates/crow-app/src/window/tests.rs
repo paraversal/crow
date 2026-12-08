@@ -4952,7 +4952,17 @@ fn path_segments_open_the_menu_of_their_folder(cx: &mut TestAppContext) {
     let titles = last_menu_titles(&mut cx);
     assert_eq!(
         titles,
-        ["Open", "Open in New Tab", "—", "Copy Path", "Show in Finder", "Open Terminal Here", "—", "Add to Sidebar"],
+        [
+            "Open",
+            "Open in New Tab",
+            "—",
+            "Copy Path",
+            "Show in Finder",
+            "Open Terminal Here",
+            "Show Space Used",
+            "—",
+            "Add to Sidebar"
+        ],
         "{titles:?}"
     );
     assert_eq!(pane(&view, &cx).read_with(&cx, |p, cx| p.current_dir(cx)), root, "opening a menu goes nowhere");
@@ -21936,4 +21946,253 @@ fn a_folder_opens_with_nothing_selected_and_views_keep_it_so(cx: &mut TestAppCon
         settle(&view, &mut cx);
         assert_eq!(selected(&view, &cx), None, "after {keys}");
     }
+}
+
+/// A folder with one big file, one small one and a subfolder holding a file, for the Space view.
+fn space_fixture(name: &str) -> TestRoot {
+    let root = TestRoot::new(&format!("crow-app-{name}-"));
+    std::fs::create_dir_all(root.join("alpha")).expect("create fixture");
+    std::fs::write(root.join("alpha/inside.bin"), vec![1u8; 300_000]).expect("create fixture");
+    std::fs::write(root.join("big.bin"), vec![1u8; 600_000]).expect("create fixture");
+    std::fs::write(root.join("small.txt"), "hello\n").expect("create fixture");
+    root
+}
+
+fn space_active(view: &Entity<CrowWindow>, cx: &VisualTestContext) -> bool {
+    pane(view, cx).read_with(cx, |p, _| p.space_active())
+}
+
+#[gpui::test]
+fn space_is_a_temporary_view_that_escape_ends(cx: &mut TestAppContext) {
+    let root = space_fixture("space-esc");
+    let (view, mut cx) = open(cx, &root);
+    assert!(!space_active(&view, &cx));
+    let views_file = |cx: &mut VisualTestContext| {
+        cx.update(|_, cx| std::fs::read_to_string(cx.global::<Ui>().config_dir.join("views.toml")).ok())
+    };
+    let before = views_file(&mut cx);
+    cx.simulate_keystrokes("cmd-5");
+    settle(&view, &mut cx);
+    cx.run_until_parked();
+    assert!(space_active(&view, &cx), "cmd-5 shows Space");
+    assert!(cx.debug_bounds("space").is_some(), "the Space view is drawn");
+    assert!(cx.debug_bounds("space-row-big.bin").is_some(), "rows come from the scan");
+    assert!(cx.debug_bounds("row-alpha").is_none(), "the listing's own rows are not drawn");
+    let switcher = cx.debug_bounds("view-space").expect("the switcher has a Space segment");
+    assert!(switcher.size.width > px(0.));
+    assert_eq!(cx.update(|_, cx| crate::pane::Pane::kept_space_scans(cx)), 1, "a shown scan is kept");
+    cx.simulate_keystrokes("escape");
+    settle(&view, &mut cx);
+    assert!(!space_active(&view, &cx), "Esc returns to the folder's own view");
+    assert_eq!(cx.update(|_, cx| crate::pane::Pane::kept_space_scans(cx)), 0, "a scan no pane shows is dropped");
+    assert!(cx.debug_bounds("row-alpha").is_some());
+    assert_eq!(views_file(&mut cx), before, "Space is never written to views.toml");
+}
+
+#[gpui::test]
+fn space_follows_size_order_and_stays_through_drilling(cx: &mut TestAppContext) {
+    let root = space_fixture("space-drill");
+    let (view, mut cx) = open(cx, &root);
+    cx.simulate_keystrokes("cmd-5");
+    settle(&view, &mut cx);
+    cx.run_until_parked();
+    // Name order would put alpha first; size order puts the big file first.
+    let cursor = |cx: &VisualTestContext| {
+        pane(&view, cx).read_with(cx, |p, cx| p.selected_entries(cx).first().map(|(path, _)| path.clone()))
+    };
+    pane(&view, &cx).update(&mut cx, |p, cx| p.clear_selection(cx));
+    cx.simulate_keystrokes("down");
+    assert_eq!(cursor(&cx), Some(root.join("big.bin")), "Down starts at the biggest row");
+    cx.simulate_keystrokes("down");
+    assert_eq!(cursor(&cx), Some(root.join("alpha")), "then the next biggest");
+    // Opening the folder stays in Space; the rows are the folder's.
+    cx.simulate_keystrokes("cmd-down");
+    settle(&view, &mut cx);
+    cx.run_until_parked();
+    assert!(space_active(&view, &cx), "drilling inside the scanned root stays in Space");
+    assert!(cx.debug_bounds("space-row-inside.bin").is_some());
+    // Going above the scanned root ends it.
+    let parent = root.parent().expect("parent").to_path_buf();
+    pane(&view, &cx).update(&mut cx, |p, cx| p.navigate(parent, cx));
+    settle(&view, &mut cx);
+    assert!(!space_active(&view, &cx), "leaving the scanned root leaves Space");
+}
+
+#[gpui::test]
+fn space_hidden_folders_are_rows_you_can_select_and_open(cx: &mut TestAppContext) {
+    let root = space_fixture("space-hidden");
+    std::fs::create_dir_all(root.join(".cache")).expect("create fixture");
+    std::fs::write(root.join(".cache/blob.bin"), vec![1u8; 900_000]).expect("create fixture");
+    let (view, mut cx) = open(cx, &root);
+    cx.simulate_keystrokes("cmd-shift-.");
+    settle(&view, &mut cx);
+    assert!(!cx.update(|_, cx| cx.global::<Ui>().settings.show_hidden_files), "hidden files are off");
+    cx.simulate_keystrokes("cmd-5");
+    settle(&view, &mut cx);
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("space-row-.cache").is_some(), "the scan counts the hidden folder, so it is a row");
+    let selected_path = |cx: &VisualTestContext| {
+        pane(&view, cx).read_with(cx, |p, cx| p.selected_entries(cx).first().map(|(path, _)| path.clone()))
+    };
+    pane(&view, &cx).update(&mut cx, |p, cx| p.clear_selection(cx));
+    cx.simulate_keystrokes("down");
+    assert_eq!(selected_path(&cx), Some(root.join(".cache")), "Down reaches the biggest row, hidden or not");
+    cx.simulate_keystrokes("cmd-down");
+    settle(&view, &mut cx);
+    cx.run_until_parked();
+    assert!(space_active(&view, &cx));
+    assert!(cx.debug_bounds("space-row-blob.bin").is_some(), "the hidden folder opens");
+    cx.simulate_keystrokes("escape");
+    settle(&view, &mut cx);
+    cx.simulate_keystrokes("cmd-[");
+    settle(&view, &mut cx);
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("row-.cache").is_none(), "leaving Space hides hidden files again");
+}
+
+#[gpui::test]
+fn show_space_used_is_in_the_palette(cx: &mut TestAppContext) {
+    let root = space_fixture("space-palette");
+    let (view, mut cx) = open(cx, &root);
+    cx.simulate_keystrokes("cmd-k");
+    cx.simulate_input(">show space used");
+    cx.simulate_keystrokes("enter");
+    settle(&view, &mut cx);
+    cx.run_until_parked();
+    assert!(space_active(&view, &cx));
+    // Choosing another view ends it.
+    cx.simulate_keystrokes("cmd-1");
+    settle(&view, &mut cx);
+    assert!(!space_active(&view, &cx));
+    assert_eq!(pane(&view, &cx).read_with(&cx, |p, _| p.mode()), crow_core::ViewMode::Icons);
+}
+
+#[gpui::test]
+fn a_changed_scan_says_out_of_date_and_rescans(cx: &mut TestAppContext) {
+    let root = space_fixture("space-stale");
+    let (view, mut cx) = open(cx, &root);
+    cx.simulate_keystrokes("cmd-5");
+    settle(&view, &mut cx);
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("space-rescan").is_none(), "a fresh scan offers no Rescan");
+    pane(&view, &cx).update(&mut cx, |p, cx| p.mark_space_stale_for_test(cx));
+    settle(&view, &mut cx);
+    let rescan = cx.debug_bounds("space-rescan").expect("an out-of-date scan offers Rescan");
+    std::fs::write(root.join("new.bin"), vec![1u8; 100_000]).expect("write");
+    cx.simulate_click(rescan.center(), gpui::Modifiers::default());
+    settle(&view, &mut cx);
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("space-rescan").is_none(), "the rescan is fresh");
+    assert!(cx.debug_bounds("space-row-new.bin").is_some(), "and sees the new file");
+}
+
+#[gpui::test]
+fn closing_a_tab_frees_its_finished_scan_and_stops_its_walk(cx: &mut TestAppContext) {
+    let root = space_fixture("space-close");
+    let (view, mut cx) = open(cx, &root);
+    cx.simulate_keystrokes("cmd-5");
+    settle(&view, &mut cx);
+    cx.run_until_parked();
+    assert_eq!(cx.update(|_, cx| crate::pane::Pane::kept_space_scans(cx)), 1);
+    let cancel = pane(&view, &cx).read_with(&cx, |p, _| p.space_cancel_for_test()).expect("a session");
+    assert!(!cancel.is_cancelled());
+    cx.simulate_keystrokes("cmd-t");
+    settle(&view, &mut cx);
+    cx.simulate_keystrokes("ctrl-shift-tab");
+    settle(&view, &mut cx);
+    assert!(space_active(&view, &cx), "the first tab shows Space");
+    cx.simulate_keystrokes("cmd-w");
+    settle(&view, &mut cx);
+    cx.executor().advance_clock(Duration::from_secs(2));
+    cx.run_until_parked();
+    assert_eq!(view.read_with(&cx, |window, _| window.tab_count()), 1);
+    assert_eq!(cx.update(|_, cx| crate::pane::Pane::kept_space_scans(cx)), 0, "the tab's scan is freed at once");
+    assert!(cancel.is_cancelled(), "and its walk is told to stop");
+}
+
+#[gpui::test]
+fn the_bar_shows_a_scan_as_faint_words_and_a_ring_and_the_ring_stops_it(cx: &mut TestAppContext) {
+    let root = space_fixture("space-ring");
+    let (view, mut cx) = open(cx, &root);
+    cx.simulate_keystrokes("cmd-5");
+    settle(&view, &mut cx);
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("bar-scan").is_none(), "a finished scan shows nothing in the bar");
+    let hold = |view: &Entity<CrowWindow>, cx: &mut VisualTestContext, volume: Option<(u64, u64)>| {
+        pane(view, cx).update(cx, |p, cx| p.hold_space_scanning_for_test(630, volume, cx));
+        settle(view, cx);
+    };
+    // A folder has no total: items counted, an arc that turns.
+    hold(&view, &mut cx, None);
+    let state = bar_state(&view, &mut cx);
+    let activity = crate::bottom_bar::activity(&state).expect("a scan shows");
+    assert_eq!(activity.id, "bar-scan");
+    assert!(activity.label.contains("1,234 items") && activity.fraction.is_none(), "{activity:?}");
+    assert!(cx.debug_bounds("bar-scan").is_some() && cx.debug_bounds("bar-stop-scan").is_some());
+    // A volume root knows its total (used = capacity - free): a determinate ring.
+    hold(&view, &mut cx, Some((2000, 1000)));
+    let activity = crate::bottom_bar::activity(&bar_state(&view, &mut cx)).expect("a scan shows");
+    assert_eq!(activity.fraction, Some(0.63));
+    assert!(activity.label.ends_with("63%") && activity.spoken.ends_with("63 percent"), "{activity:?}");
+    // Clicking the ring stops it; the view stays, saying so.
+    let ring = cx.debug_bounds("bar-stop-scan").expect("the ring");
+    cx.simulate_click(ring.center(), gpui::Modifiers::default());
+    settle(&view, &mut cx);
+    assert!(space_active(&view, &cx));
+    assert!(cx.debug_bounds("bar-scan").is_none(), "the line goes");
+    assert!(cx.debug_bounds("space-rescan").is_some(), "and the view offers Rescan");
+}
+
+#[gpui::test]
+fn escape_stops_a_scan_then_leaves_space_and_the_palette_has_stop_scan(cx: &mut TestAppContext) {
+    let root = space_fixture("space-stop");
+    let (view, mut cx) = open(cx, &root);
+    cx.simulate_keystrokes("cmd-5");
+    settle(&view, &mut cx);
+    cx.run_until_parked();
+    pane(&view, &cx).update(&mut cx, |p, cx| p.hold_space_scanning_for_test(1, None, cx));
+    settle(&view, &mut cx);
+    assert!(cx.debug_bounds("bar-scan").is_some());
+    cx.simulate_keystrokes("escape");
+    settle(&view, &mut cx);
+    assert!(space_active(&view, &cx), "the first Esc only stops the scan");
+    assert!(cx.debug_bounds("bar-scan").is_none());
+    cx.simulate_keystrokes("escape");
+    settle(&view, &mut cx);
+    assert!(!space_active(&view, &cx), "the second leaves Space");
+    // The palette command does what the ring does.
+    cx.simulate_keystrokes("cmd-5");
+    settle(&view, &mut cx);
+    cx.run_until_parked();
+    pane(&view, &cx).update(&mut cx, |p, cx| p.hold_space_scanning_for_test(1, None, cx));
+    settle(&view, &mut cx);
+    cx.simulate_keystrokes("cmd-k");
+    cx.simulate_input(">stop scan");
+    cx.simulate_keystrokes("enter");
+    settle(&view, &mut cx);
+    assert!(space_active(&view, &cx));
+    assert!(cx.debug_bounds("bar-scan").is_none(), "Stop Scan stopped it");
+}
+
+#[gpui::test]
+fn the_bar_shares_one_slot_between_a_scan_a_download_and_sizing(cx: &mut TestAppContext) {
+    use crate::bottom_bar::{activity, grouped};
+    assert_eq!(grouped(0), "0");
+    assert_eq!(grouped(1234567), "1,234,567");
+    let root = space_fixture("bar-slot");
+    let (view, mut cx) = open(cx, &root);
+    let mut state = bar_state(&view, &mut cx);
+    state.sizing = None;
+    state.downloading = None;
+    state.scan = None;
+    assert!(activity(&state).is_none());
+    state.sizing = Some((12, 40));
+    let sizing = activity(&state).expect("sizing");
+    assert_eq!((sizing.id, sizing.fraction, sizing.stoppable), ("bar-sizing", Some(0.3), false));
+    assert_eq!(sizing.spoken.as_ref(), "Sizing 12 of 40 folders");
+    state.downloading = Some(3);
+    assert_eq!(activity(&state).expect("download").id, "bar-downloading");
+    state.scan = Some(("Scanning x · 5 items".to_owned(), None));
+    let scan = activity(&state).expect("scan");
+    assert_eq!((scan.id, scan.stoppable), ("bar-scan", true), "a scan the user asked for wins");
 }

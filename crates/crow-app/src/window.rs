@@ -23,9 +23,9 @@ use crate::actions::{
     IconCaptionOff, IconSizeCompact, IconSizeLarge, IconSizeStandard, KeyboardShortcuts, Minimize, MoveDown,
     MoveShelfHere, MoveUp, NewTab, NewWindow, NextTab, OpenParent, PaletteOpenInTab, PathHover, PathUnhover,
     PluginCommand, PluginCommandResult, PreviousTab, RemoveSavedSearch, ResetFolderView, SaveSearch, SearchEverything,
-    SearchHome, ShowCommandPalette, ShowFolderMenu, ShowInfo, ShowSearch, ShowThemePicker, SwitchFocus,
-    ToggleHiddenFiles, TogglePreview, ToggleSidebar, UseViewAsDefaults, ViewAsColumns, ViewAsGallery, ViewAsIcons,
-    ViewAsList, Zoom,
+    SearchHome, ShowCommandPalette, ShowFolderMenu, ShowInfo, ShowSearch, ShowSpaceUsed, ShowThemePicker, StopScan,
+    SwitchFocus, ToggleHiddenFiles, TogglePreview, ToggleSidebar, UseViewAsDefaults, ViewAsColumns, ViewAsGallery,
+    ViewAsIcons, ViewAsList, ViewAsSpace, Zoom,
 };
 use crate::bottom_bar::{
     self, BarError, BarFocus, BarState, Count, Path as BarPath, Primary, RunningView, search_count, sidebar_count,
@@ -1027,6 +1027,18 @@ impl CrowWindow {
         self.pane().update(cx, |pane, cx| pane.set_mode(ViewMode::Gallery, cx));
     }
 
+    fn view_as_space(&mut self, _: &ViewAsSpace, _: &mut Window, cx: &mut Context<Self>) {
+        self.pane().update(cx, |pane, cx| pane.show_space_here(cx));
+    }
+
+    fn stop_scan(&mut self, _: &StopScan, _: &mut Window, cx: &mut Context<Self>) {
+        self.pane().update(cx, |pane, cx| pane.cancel_space_scan(cx));
+    }
+
+    fn show_space_used(&mut self, _: &ShowSpaceUsed, _: &mut Window, cx: &mut Context<Self>) {
+        self.pane().update(cx, |pane, cx| pane.show_space_used(cx));
+    }
+
     fn icon_size_compact(&mut self, _: &IconSizeCompact, _: &mut Window, cx: &mut Context<Self>) {
         self.pane().update(cx, |pane, cx| pane.set_icon_size(crow_core::IconSize::Compact, cx));
     }
@@ -1099,7 +1111,9 @@ impl CrowWindow {
         let left_share = self.left_share(cx);
         let width = viewport - self.side_panes.left_width() * left_share;
         let narrow = viewport < px(760.) || width < px(530.);
-        let search_icon_only = width < px(450.);
+        // The fifth view segment costs 34 px: Search shrinks to its icon and then the segment goes later.
+        let search_icon_only = width < px(520.);
+        let no_space_segment = width < px(364.);
         let tight = width < px(330.);
         let (back, forward, mode, back_label, forward_label) = {
             let pane = self.pane().read(cx);
@@ -1291,7 +1305,9 @@ impl CrowWindow {
         // Full: the selected segment's fill glides to the new mode (a spring) while the
         // buttons themselves stay unfilled; the slots are 32 px wide with a 2 px gap.
         let glide_views = cx.global::<Ui>().feedback.mode == crow_core::motion::Effective::Full;
+        let space = self.pane().read(cx).space_active();
         let slot = match mode {
+            _ if space => 4.0,
             ViewMode::Icons => 0.0,
             ViewMode::List => 1.0,
             ViewMode::Columns => 2.0,
@@ -1334,7 +1350,14 @@ impl CrowWindow {
             )
             .child(
                 with_action_tooltip(
-                    view_button("view-list", "as List", Glyph::List, mode == ViewMode::List, !glide_views, &theme),
+                    view_button(
+                        "view-list",
+                        "as List",
+                        Glyph::List,
+                        mode == ViewMode::List && !space,
+                        !glide_views,
+                        &theme,
+                    ),
                     "View as List",
                     &ViewAsList,
                     KeyScope::Window,
@@ -1381,7 +1404,22 @@ impl CrowWindow {
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.pane().update(cx, |p, cx| p.set_mode(ViewMode::Gallery, cx));
                 })),
-            );
+            )
+            // A toolbar this narrow has no room for a fifth segment; ⌘5 and the palette still reach Space.
+            .when(!no_space_segment, |views| {
+                views.child(
+                    with_action_tooltip(
+                        view_button("view-space", "as Space", Glyph::Space, space, !glide_views, &theme),
+                        "View as Space",
+                        &ViewAsSpace,
+                        KeyScope::Window,
+                        cx,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.pane().update(cx, |p, cx| p.show_space_here(cx));
+                    })),
+                )
+            });
 
         // The folder menu's button, then what is pinned from it. A narrow window keeps the
         // button alone: its menu still reaches every pin.
@@ -2001,6 +2039,7 @@ impl CrowWindow {
                 .and_then(|service| service.0.read(cx).sizing())
                 .filter(|_| ui.settings.folder_sizes == crow_core::FolderSizesMode::Visible),
             downloading: crate::cloud_commands::downloading(cx),
+            scan: self.pane().read(cx).space_scan_activity(),
             status: None,
             status_spoken: None,
         };
@@ -2116,6 +2155,10 @@ impl CrowWindow {
             palette::CommandId::NewTab => self.open_tab_at(target, window, cx),
             palette::CommandId::CopyPath | palette::CommandId::ShowInFinder | palette::CommandId::OpenTerminal => {
                 self.run_on_path(id, target, is_dir, cx);
+            }
+            palette::CommandId::ShowSpaceUsed => {
+                self.focus_center(window, cx);
+                self.pane().update(cx, |pane, cx| pane.show_space(target, cx));
             }
             palette::CommandId::AddToSidebar => {
                 self.sidebar.update(cx, |sidebar, cx| sidebar.add_to_first_group(target, cx))
@@ -3034,6 +3077,14 @@ impl CrowWindow {
                     }
                 }
             }
+            SidebarEvent::ShowSpace(dir) => {
+                if self.search.is_some() {
+                    self.close_search(window, cx);
+                }
+                let dir = dir.clone();
+                self.pane().update(cx, |pane, cx| pane.show_space(dir, cx));
+                self.focus_center(window, cx);
+            }
             SidebarEvent::OpenInNewTab(location) => {
                 if self.search.is_some() {
                     self.close_search(window, cx);
@@ -3606,6 +3657,9 @@ impl CrowWindow {
             CommandId::ViewAsList => self.view_as_list(&ViewAsList, window, cx),
             CommandId::ViewAsColumns => self.view_as_columns(&ViewAsColumns, window, cx),
             CommandId::ViewAsGallery => self.view_as_gallery(&ViewAsGallery, window, cx),
+            CommandId::ViewAsSpace => self.view_as_space(&ViewAsSpace, window, cx),
+            CommandId::ShowSpaceUsed => self.show_space_used(&ShowSpaceUsed, window, cx),
+            CommandId::StopScan => self.stop_scan(&StopScan, window, cx),
             CommandId::IconSizeCompact => self.icon_size_compact(&IconSizeCompact, window, cx),
             CommandId::IconSizeStandard => self.icon_size_standard(&IconSizeStandard, window, cx),
             CommandId::IconSizeLarge => self.icon_size_large(&IconSizeLarge, window, cx),
@@ -4226,6 +4280,9 @@ impl Render for CrowWindow {
                     .on_action(cx.listener(Self::view_as_list))
                     .on_action(cx.listener(Self::view_as_columns))
                     .on_action(cx.listener(Self::view_as_gallery))
+                    .on_action(cx.listener(Self::view_as_space))
+                    .on_action(cx.listener(Self::show_space_used))
+                    .on_action(cx.listener(Self::stop_scan))
             })
             .on_action(cx.listener(Self::icon_size_compact))
             .on_action(cx.listener(Self::icon_size_standard))
@@ -4260,6 +4317,16 @@ impl Render for CrowWindow {
                     // selection, as Finder does.
                     let consumed = pane.update(cx, |pane, cx| pane.cancel_type_select(cx));
                     if !consumed && !pane.update(cx, |pane, cx| pane.cancel_pending(cx)) {
+                        // A running Space scan stops first; the next Esc leaves Space.
+                        if pane.update(cx, |pane, cx| pane.cancel_space_scan(cx)) {
+                            this.notify_views(cx);
+                            return;
+                        }
+                        // Space is a temporary look: Esc puts the folder's own view back first.
+                        if pane.update(cx, |pane, cx| pane.exit_space(cx)) {
+                            this.notify_views(cx);
+                            return;
+                        }
                         pane.update(cx, |pane, cx| {
                             pane.clear_selection(cx);
                         });

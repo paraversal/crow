@@ -254,7 +254,7 @@ mod portable {
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) use bulk::list_raw;
+pub(crate) use bulk::{list_raw, list_raw_alloc};
 
 #[cfg(target_os = "macos")]
 mod bulk {
@@ -362,6 +362,8 @@ mod bulk {
         pub fileid: u64,
         pub nlink: u32,
         pub size: u64,
+        /// Allocated bytes (`ATTR_FILE_ALLOCSIZE`); 0 unless the listing asked for them.
+        pub alloc: u64,
         pub flags: u32,
         finder_flags: u16,
         mode: Option<u32>,
@@ -387,6 +389,11 @@ mod bulk {
 
         pub fn is_symlink(&self) -> bool {
             self.objtype == VLNK
+        }
+
+        /// A real folder (not a link to one), without a second look at the disk.
+        pub fn is_real_dir(&self) -> bool {
+            self.objtype == VDIR
         }
 
         fn into_entry(self, show_hidden: bool) -> Option<Entry> {
@@ -432,6 +439,7 @@ mod bulk {
         let added = if common & libc::ATTR_CMN_ADDEDTIME != 0 { c.time() } else { None };
         let nlink = if file & libc::ATTR_FILE_LINKCOUNT != 0 { c.u32()? } else { 1 };
         let size = if file & libc::ATTR_FILE_TOTALSIZE != 0 { c.i64().map_or(0, |s| s.max(0) as u64) } else { 0 };
+        let alloc = if file & libc::ATTR_FILE_ALLOCSIZE != 0 { c.i64().map_or(0, |s| s.max(0) as u64) } else { 0 };
         Some(RawEntry {
             name,
             dir,
@@ -440,6 +448,7 @@ mod bulk {
             fileid,
             nlink,
             size,
+            alloc,
             flags,
             finder_flags,
             mode,
@@ -502,13 +511,30 @@ mod bulk {
         times: bool,
         on_batch: &mut dyn FnMut(Vec<RawEntry<'a>>) -> bool,
     ) -> std::io::Result<()> {
+        list_raw_with(dir, times, false, on_batch)
+    }
+
+    /// `list_raw` that also asks for each file's allocated size (the Space scan).
+    pub(crate) fn list_raw_alloc<'a>(
+        dir: &'a Path,
+        on_batch: &mut dyn FnMut(Vec<RawEntry<'a>>) -> bool,
+    ) -> std::io::Result<()> {
+        list_raw_with(dir, false, true, on_batch)
+    }
+
+    fn list_raw_with<'a>(
+        dir: &'a Path,
+        times: bool,
+        alloc: bool,
+        on_batch: &mut dyn FnMut(Vec<RawEntry<'a>>) -> bool,
+    ) -> std::io::Result<()> {
         let c_dir = CString::new(dir.as_os_str().as_bytes())?;
         // SAFETY: c_dir is a valid NUL-terminated path; the fd is closed below on every path.
         let fd = unsafe { libc::open(c_dir.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) };
         if fd < 0 {
             return Err(std::io::Error::last_os_error());
         }
-        let result = read_all(fd, dir, times, on_batch);
+        let result = read_all(fd, dir, times, alloc, on_batch);
         // SAFETY: fd is ours and still open.
         unsafe { libc::close(fd) };
         result
@@ -518,9 +544,10 @@ mod bulk {
         fd: i32,
         dir: &'a Path,
         times: bool,
+        alloc: bool,
         on_batch: &mut dyn FnMut(Vec<RawEntry<'a>>) -> bool,
     ) -> std::io::Result<()> {
-        let mut attrs = attr_list(common(times), FILE);
+        let mut attrs = attr_list(common(times), if alloc { FILE | libc::ATTR_FILE_ALLOCSIZE } else { FILE });
         let mut buffer = vec![0u8; BUFFER];
         loop {
             // SAFETY: attrs and buffer are valid for the call and buffer.len() is its size.
