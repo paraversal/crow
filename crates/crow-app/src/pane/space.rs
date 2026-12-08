@@ -8,8 +8,8 @@
 //! any other view. Drilling into a folder is the pane's own `navigate`; leaving the scanned
 //! root (sidebar, Go to, the path bar above it) ends Space.
 //!
-//! Until the scan finishes the rows are the root's folders in the order the disk listed them,
-//! with the size each has so far; when it finishes they are sorted by size once.
+//! Until the scan finishes the rows are the root's folders in name order, with the size each
+//! has so far; when it finishes they are sorted by size once.
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -223,6 +223,14 @@ fn percent_text(part: u64, whole: u64) -> String {
     }
     let percent = part as f64 * 100.0 / whole as f64;
     if percent < 1.0 { "<1%".to_owned() } else { format!("{:.0}%", percent) }
+}
+
+/// "18%" reads as "18 percent"; "<1%" as "less than 1 percent".
+fn spoken_percent(text: &str) -> String {
+    match text.strip_prefix('<') {
+        Some(rest) => format!("less than {} percent", rest.trim_end_matches('%')),
+        None => format!("{} percent", text.trim_end_matches('%')),
+    }
 }
 
 impl Pane {
@@ -836,10 +844,7 @@ impl Pane {
                 spoken.push_str(&format!(", {} in iCloud", human_size(row.cloud)));
             }
             if !percent.is_empty() {
-                spoken.push_str(&format!(
-                    ", {} percent of {dir_name}",
-                    percent.trim_start_matches('<').trim_end_matches('%')
-                ));
+                spoken.push_str(&format!(", {} of {dir_name}", spoken_percent(&percent)));
             }
             let icon = match (&entry, row.kind) {
                 (Some((entry, _)), _) => row_icon(entry, Look::default(), &theme, 1.0, None, &icons),
@@ -998,5 +1003,11 @@ mod tests {
         assert_eq!(percent_text(1, 1000), "<1%");
         assert_eq!(percent_text(0, 100), "");
         assert_eq!(percent_text(5, 0), "");
+    }
+
+    #[test]
+    fn a_small_share_is_spoken_as_less_than_one_percent() {
+        assert_eq!(spoken_percent("18%"), "18 percent");
+        assert_eq!(spoken_percent("<1%"), "less than 1 percent");
     }
 }
