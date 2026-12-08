@@ -320,36 +320,53 @@ impl Record {
         &self,
         later: impl IntoIterator<Item = &'a Record> + Clone,
     ) -> Result<Record, (OpError, Option<usize>)> {
-        let forward = |path: &Path, ancestors_only: bool| -> Result<PathBuf, (OpError, Option<usize>)> {
-            let mut current = path.to_path_buf();
-            for (position, record) in later.clone().into_iter().enumerate() {
-                match record.carries(&current, ancestors_only) {
-                    Some(Some(next)) => current = next,
-                    Some(None) if !ancestors_only => return Err((OpError::NotFound(current), Some(position))),
-                    _ => {}
+        // The path an item reaches, and the identity of the newest later move of the item itself
+        // (a cross-volume move is a copy, so the object at the new path is a new one).
+        let walk =
+            |path: &Path, ancestors_only: bool| -> Result<(PathBuf, Option<FileIdentity>), (OpError, Option<usize>)> {
+                let mut current = path.to_path_buf();
+                let mut moved = None;
+                for (position, record) in later.clone().into_iter().enumerate() {
+                    if !ancestors_only {
+                        for step in &record.steps {
+                            if let Step::Moved { from, identity: Some(identity), .. } = step
+                                && *from == current
+                            {
+                                moved = Some(identity.clone());
+                            }
+                        }
+                    }
+                    match record.carries(&current, ancestors_only) {
+                        Some(Some(next)) => current = next,
+                        Some(None) if !ancestors_only => return Err((OpError::NotFound(current), Some(position))),
+                        _ => {}
+                    }
                 }
-            }
-            Ok(current)
-        };
+                Ok((current, moved))
+            };
+        let forward = |path: &Path, ancestors_only: bool| walk(path, ancestors_only).map(|(path, _)| path);
         let steps = self
             .steps
             .iter()
             .map(|step| {
                 Ok(match step {
-                    Step::Created(path, identity) => Step::Created(forward(path, false)?, identity.clone()),
+                    Step::Created(path, identity) => {
+                        let (path, moved) = walk(path, false)?;
+                        Step::Created(path, newest(identity, moved))
+                    }
                     Step::Moved { from, to, identity } => {
-                        Step::Moved { from: forward(from, true)?, to: forward(to, false)?, identity: identity.clone() }
+                        let (to, moved) = walk(to, false)?;
+                        Step::Moved { from: forward(from, true)?, to, identity: newest(identity, moved) }
                     }
                     Step::Trashed { original, trashed, identity } => Step::Trashed {
                         original: forward(original, true)?,
                         trashed: trashed.clone(),
                         identity: identity.clone(),
                     },
-                    Step::Restored { original, trashed, identity } => Step::Restored {
-                        original: forward(original, false)?,
-                        trashed: trashed.clone(),
-                        identity: identity.clone(),
-                    },
+                    Step::Restored { original, trashed, identity } => {
+                        let (original, moved) = walk(original, false)?;
+                        Step::Restored { original, trashed: trashed.clone(), identity: newest(identity, moved) }
+                    }
                     Step::BatchRenamed { moves } => Step::BatchRenamed {
                         moves: moves
                             .iter()
@@ -440,7 +457,7 @@ impl fmt::Display for OpError {
             OpError::IntoItself(p) => write!(f, "“{}” can't be moved into itself", name(p)),
             OpError::NotFound(p) => write!(f, "“{}” no longer exists", name(p)),
             OpError::WouldOverwrite(p) => write!(f, "Undo stopped: “{}” is in the way", name(p)),
-            OpError::Changed(p) => write!(f, "“{}” isn't the file Crow moved; it changed outside Crow", name(p)),
+            OpError::Changed(p) => write!(f, "“{}” isn't the file Crow acted on; it changed outside Crow", name(p)),
             OpError::NotUndoable => write!(f, "This can't be undone"),
             OpError::NotAFolder(p) => write!(f, "“{}” is not a folder", name(p)),
             OpError::Cancelled => write!(f, "Cancelled"),
@@ -973,6 +990,15 @@ pub(crate) fn warn(message: &str) {
 
 // ----- undo -----
 
+/// The identity a forwarded step should carry: the recorded one, unless a later move
+/// gave the item a new object (a cross-volume copy).
+fn newest(recorded: &Option<FileIdentity>, moved: Option<FileIdentity>) -> Option<FileIdentity> {
+    match (recorded, moved) {
+        (Some(recorded), Some(moved)) if !recorded.same_object(&moved) => Some(moved),
+        _ => recorded.clone(),
+    }
+}
+
 /// How strictly undo compares a path with the identity recorded for it.
 #[derive(Clone, Copy)]
 enum Match {
@@ -1064,7 +1090,7 @@ pub fn undo(record: &Record, trash: &dyn Trash) -> Result<Record, OpError> {
                 if !exists(original) {
                     return Err(OpError::NotFound(original.clone()));
                 }
-                verify(original, expected, Match::AfterRename)?;
+                verify(original, expected, Match::Object)?;
                 let trashed = trash.trash(original).map_err(io_err(original))?;
                 let identity = identity(&trashed).ok();
                 reversed.steps.push(Step::Trashed { original: original.clone(), trashed, identity });

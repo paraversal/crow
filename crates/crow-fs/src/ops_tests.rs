@@ -2283,5 +2283,46 @@ fn a_step_without_an_identity_cannot_be_undone() {
 #[test]
 fn the_changed_message_names_the_file() {
     let message = OpError::Changed(PathBuf::from("/x/example.txt")).to_string();
-    assert_eq!(message, "“example.txt” isn't the file Crow moved; it changed outside Crow");
+    assert_eq!(message, "“example.txt” isn't the file Crow acted on; it changed outside Crow");
+}
+
+#[test]
+fn an_edited_restored_item_still_redoes() {
+    let f = Fixture::new("redo-edited");
+    f.file("a.txt", "mine");
+    let trashed = f.run(Request::Trash { paths: paths(vec![f.path("a.txt")]) });
+    ok(&trashed);
+    let restored = undo(&trashed.record, &f.trash).unwrap();
+    std::fs::write(f.path("a.txt"), "edited after the undo, a different size").unwrap();
+    undo(&restored, &f.trash).expect("the same file, edited in place, goes back to the Trash");
+    assert!(!f.path("a.txt").exists());
+}
+
+#[test]
+fn undoing_an_older_creation_follows_a_later_cross_volume_move() {
+    let f = Fixture::new("forward-cross-volume");
+    let _serial = CROSS_DEVICE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let created = f.run(Request::NewFile { parent: f.root.clone() });
+    ok(&created);
+    let dest = f.dir("dest");
+    FORCE_CROSS_DEVICE.store(true, Ordering::Relaxed);
+    let moved = f.run(Request::Move { paths: paths(vec![f.path("untitled")]), into: dest.clone() });
+    FORCE_CROSS_DEVICE.store(false, Ordering::Relaxed);
+    ok(&moved);
+    let forwarded = created.record.forwarded([&moved.record]).unwrap();
+    undo(&forwarded, &f.trash).expect("the copy is the item the move left, so the older entry undoes");
+    assert!(!dest.join("untitled").exists());
+
+    // A replaced copy is still refused.
+    let f = Fixture::new("forward-cross-volume-replaced");
+    let created = f.run(Request::NewFile { parent: f.root.clone() });
+    ok(&created);
+    let dest = f.dir("dest");
+    FORCE_CROSS_DEVICE.store(true, Ordering::Relaxed);
+    let moved = f.run(Request::Move { paths: paths(vec![f.path("untitled")]), into: dest.clone() });
+    FORCE_CROSS_DEVICE.store(false, Ordering::Relaxed);
+    ok(&moved);
+    swap_in(&f, &dest.join("untitled"), "replacement");
+    let forwarded = created.record.forwarded([&moved.record]).unwrap();
+    assert!(matches!(undo(&forwarded, &f.trash), Err(OpError::Changed(_))));
 }
