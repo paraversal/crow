@@ -14085,7 +14085,10 @@ fn a_cancelled_terminal_keeps_its_committed_prefix_undoable(cx: &mut TestAppCont
     let copied = root.join("beta/notes.txt");
     std::fs::write(&copied, "hello\n").expect("create the committed prefix");
     let outcome = Arc::new(Outcome {
-        record: Record { label: "Copy 2 items to beta".to_owned(), steps: vec![Step::Created(copied.clone())] },
+        record: Record {
+            label: "Copy 2 items to beta".to_owned(),
+            steps: vec![Step::Created(copied.clone(), FileIdentity::of(&copied).ok())],
+        },
         error: None,
         cancelled: true,
     });

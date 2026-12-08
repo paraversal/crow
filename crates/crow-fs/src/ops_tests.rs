@@ -461,10 +461,20 @@ fn renames_check_names_and_handle_case_changes() {
     assert!(f.snapshot().contains_key("Notes.txt"));
 }
 
+/// The identity a New File record carries.
+fn created_identity(record: &Record) -> Option<FileIdentity> {
+    match record.steps.as_slice() {
+        [Step::Created(_, identity)] => identity.clone(),
+        other => panic!("expected one Created step, got {other:?}"),
+    }
+}
+
 /// Activity bug: New File, Rename, then Undo on the older New File entry left the
 /// file in place and still reported the undo as done.
 #[test]
 fn undoing_an_older_creation_follows_later_renames_and_never_succeeds_empty() {
+    // A Move here must stay a rename: a copy (another test's FORCE_CROSS_DEVICE) is a new inode.
+    let _serial = CROSS_DEVICE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let f = Fixture::new("forward");
     let created = f.run(Request::NewFile { parent: f.root.clone() });
     ok(&created);
@@ -485,7 +495,7 @@ fn undoing_an_older_creation_follows_later_renames_and_never_succeeds_empty() {
 
     let later = [&renamed.record, &moved.record, &folder_renamed.record];
     let forwarded = created.record.forwarded(later).unwrap();
-    assert_eq!(forwarded.steps, vec![Step::Created(f.path("Docs/Notes"))]);
+    assert_eq!(forwarded.steps, vec![Step::Created(f.path("Docs/Notes"), created_identity(&created.record))]);
     let reversed = undo(&forwarded, &f.trash).expect("the forwarded undo trashes the file where it is now");
     assert_eq!(reversed.steps.len(), 1);
     assert!(!f.path("Docs/Notes").exists());
@@ -1059,7 +1069,9 @@ fn a_cross_volume_move_keeps_the_destination_when_the_source_cannot_be_removed()
     assert!(matches!(outcome.error, Some(OpError::SourceKept { .. })), "{:?}", outcome.error);
     assert_eq!(f.snapshot()["dest/tree/a.txt"], "a", "the complete destination stays");
     assert!(f.path("src/tree").exists(), "the source was not fully retired");
-    assert!(matches!(outcome.record.steps.as_slice(), [Step::Created(target)] if *target == dest.join("tree")));
+    assert!(
+        matches!(outcome.record.steps.as_slice(), [Step::Created(target, Some(_))] if *target == dest.join("tree"))
+    );
     undo(&outcome.record, &f.trash).unwrap();
     assert!(!f.path("dest/tree").exists(), "the partial record is undoable");
 }
@@ -1115,7 +1127,7 @@ fn a_blocked_restore_keeps_the_recoverable_trash_step() {
     assert_eq!(f.snapshot()["dest/a.txt"], "new occupant", "the new occupant is preserved");
     assert_eq!(std::fs::read_to_string(&trashed).unwrap(), "old", "the old target is recoverable");
     assert!(
-        matches!(outcome.record.steps.as_slice(), [Step::Trashed { original: o, trashed: t }] if *o == original && *t == trashed)
+        matches!(outcome.record.steps.as_slice(), [Step::Trashed { original: o, trashed: t, identity: Some(_) }] if *o == original && *t == trashed)
     );
 }
 
@@ -1136,7 +1148,7 @@ fn a_same_volume_move_replaces_and_undoes() {
     assert!(
         matches!(
             outcome.record.steps.as_slice(),
-            [Step::Trashed { .. }, Step::Moved { from, to }] if *from == f.path("src/a.txt") && *to == dest.join("a.txt")
+            [Step::Trashed { .. }, Step::Moved { from, to, identity: Some(_) }] if *from == f.path("src/a.txt") && *to == dest.join("a.txt")
         ),
         "{:?}",
         outcome.record.steps
@@ -2015,7 +2027,11 @@ fn undoing_a_move_across_volumes_reports_a_source_that_cannot_be_removed() {
     f.dir("src");
     let record = Record {
         label: "Move".into(),
-        steps: vec![Step::Moved { from: f.path("src/x.txt"), to: f.path("dest/x.txt") }],
+        steps: vec![Step::Moved {
+            from: f.path("src/x.txt"),
+            to: f.path("dest/x.txt"),
+            identity: FileIdentity::of(&f.path("dest/x.txt")).ok(),
+        }],
     };
     std::fs::set_permissions(f.path("dest"), std::fs::Permissions::from_mode(0o555)).unwrap();
     let _serial = CROSS_DEVICE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -2053,7 +2069,11 @@ fn forwarding_through_a_batch_applies_one_entry_per_item() {
     let shift = run_batch(&f, &[(f.path("1.txt"), "2.txt"), (f.path("2.txt"), "3.txt")]);
     ok(&shift);
     let forwarded = created.record.forwarded([&renamed.record, &shift.record]).unwrap();
-    assert_eq!(forwarded.steps, vec![Step::Created(f.path("2.txt"))], "a shift moves the file once, not twice");
+    assert_eq!(
+        forwarded.steps,
+        vec![Step::Created(f.path("2.txt"), created_identity(&created.record))],
+        "a shift moves the file once, not twice"
+    );
     ok(&f.run(Request::Rename { path: f.path("2.txt"), new_name: "a.txt".into() }));
 
     let f = Fixture::new("forward-swap");
@@ -2065,7 +2085,11 @@ fn forwarding_through_a_batch_applies_one_entry_per_item() {
     let swap = run_batch(&f, &[(f.path("a.txt"), "b.txt"), (f.path("b.txt"), "a.txt")]);
     ok(&swap);
     let forwarded = created.record.forwarded([&renamed.record, &swap.record]).unwrap();
-    assert_eq!(forwarded.steps, vec![Step::Created(f.path("b.txt"))], "a swap sends a to b");
+    assert_eq!(
+        forwarded.steps,
+        vec![Step::Created(f.path("b.txt"), created_identity(&created.record))],
+        "a swap sends a to b"
+    );
 }
 
 #[test]
@@ -2094,7 +2118,14 @@ fn a_vacated_path_follows_its_parent_but_not_a_new_item_in_its_place() {
     let parent = f.run(Request::Rename { path: f.path("A"), new_name: "A2".into() });
     ok(&parent);
     let forwarded = moved.record.forwarded([&parent.record]).unwrap();
-    assert_eq!(forwarded.steps, vec![Step::Moved { from: f.path("A2/x.txt"), to: f.path("B/x.txt") }]);
+    assert_eq!(
+        forwarded.steps,
+        vec![Step::Moved {
+            from: f.path("A2/x.txt"),
+            to: f.path("B/x.txt"),
+            identity: FileIdentity::of(&f.path("B/x.txt")).ok()
+        }]
+    );
     undo(&forwarded, &f.trash).expect("the move goes back into the renamed folder");
     assert_eq!(f.snapshot()["A2/x.txt"], "x");
 
@@ -2108,4 +2139,149 @@ fn a_vacated_path_follows_its_parent_but_not_a_new_item_in_its_place() {
     ok(&renamed);
     let forwarded = moved.record.forwarded([&renamed.record]).unwrap();
     assert_eq!(forwarded.steps, moved.record.steps, "the new item's rename does not move the vacated path");
+}
+
+// ----- undo checks the file, not only the path -----
+
+/// Put a different file at `path` the way another app would: the new file exists
+/// before the old one goes, so the two can never share an inode.
+fn swap_in(f: &Fixture, path: &Path, content: &str) {
+    let temp = f.path(".swap");
+    std::fs::write(&temp, content).unwrap();
+    std::fs::remove_file(path).unwrap();
+    std::fs::rename(&temp, path).unwrap();
+}
+
+#[test]
+fn undoing_a_trash_refuses_when_another_file_took_the_trash_slot() {
+    // Finder's Put Back moved the file out of the Trash, and a later trash reused the name.
+    let f = Fixture::new("undo-changed-trashed");
+    f.file("a.txt", "mine");
+    let out = f.run(Request::Trash { paths: paths(vec![f.path("a.txt")]) });
+    ok(&out);
+    let Step::Trashed { trashed, identity: Some(_), .. } = &out.record.steps[0] else { panic!("{:?}", out.record) };
+    std::fs::rename(trashed, f.path("put-back.txt")).unwrap();
+    std::fs::write(trashed, "someone else's").unwrap();
+    let before = f.snapshot();
+    let trash_before = std::fs::read_to_string(trashed).unwrap();
+    assert!(matches!(undo(&out.record, &f.trash), Err(OpError::Changed(p)) if p == *trashed));
+    assert_eq!(f.snapshot(), before, "the refused undo changed nothing");
+    assert_eq!(std::fs::read_to_string(trashed).unwrap(), trash_before);
+    assert!(!f.path("a.txt").exists(), "the other file was not restored over the name");
+}
+
+#[test]
+fn undoing_a_new_file_refuses_when_a_different_file_has_its_name() {
+    let f = Fixture::new("undo-changed-created");
+    let out = f.run(Request::NewFile { parent: f.root.clone() });
+    ok(&out);
+    swap_in(&f, &f.path("untitled"), "not the new file");
+    let before = f.snapshot();
+    assert!(matches!(undo(&out.record, &f.trash), Err(OpError::Changed(p)) if p == f.path("untitled")));
+    assert_eq!(f.snapshot(), before, "the other file stays where it is");
+}
+
+#[test]
+fn undoing_a_move_refuses_when_the_moved_file_was_replaced() {
+    let f = Fixture::new("undo-changed-moved");
+    let _serial = CROSS_DEVICE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    f.file("src/a.txt", "mine");
+    let dest = f.dir("dest");
+    let out = f.run(Request::Move { paths: paths(vec![f.path("src/a.txt")]), into: dest.clone() });
+    ok(&out);
+    swap_in(&f, &dest.join("a.txt"), "replacement");
+    let before = f.snapshot();
+    assert!(matches!(undo(&out.record, &f.trash), Err(OpError::Changed(p)) if p == dest.join("a.txt")));
+    assert_eq!(f.snapshot(), before);
+
+    // A rename is the same step, so the same check.
+    let f = Fixture::new("undo-changed-renamed");
+    f.file("a.txt", "mine");
+    let out = f.run(Request::Rename { path: f.path("a.txt"), new_name: "b.txt".into() });
+    ok(&out);
+    swap_in(&f, &f.path("b.txt"), "replacement");
+    assert!(matches!(undo(&out.record, &f.trash), Err(OpError::Changed(_))));
+    assert_eq!(f.snapshot()["b.txt"], "replacement");
+}
+
+#[test]
+fn a_redo_checks_the_restored_file_too() {
+    let f = Fixture::new("redo-changed");
+    f.file("a.txt", "mine");
+    let trashed = f.run(Request::Trash { paths: paths(vec![f.path("a.txt")]) });
+    ok(&trashed);
+    let restored = undo(&trashed.record, &f.trash).unwrap();
+    assert!(matches!(&restored.steps[0], Step::Restored { identity: Some(_), .. }));
+    // Untouched, the redo goes through and records the new Trash copy's identity.
+    let again = undo(&restored, &f.trash).unwrap();
+    assert!(matches!(&again.steps[0], Step::Trashed { identity: Some(_), .. }));
+    assert!(!f.path("a.txt").exists());
+    // Put back by hand, replaced outside Crow: the redo refuses.
+    let restored = undo(&again, &f.trash).unwrap();
+    swap_in(&f, &f.path("a.txt"), "replacement");
+    assert!(matches!(undo(&restored, &f.trash), Err(OpError::Changed(p)) if p == f.path("a.txt")));
+    assert_eq!(f.snapshot()["a.txt"], "replacement");
+}
+
+#[test]
+fn a_user_edit_does_not_make_undo_refuse_a_created_or_moved_file() {
+    let f = Fixture::new("undo-edited");
+    let out = f.run(Request::NewFile { parent: f.root.clone() });
+    ok(&out);
+    std::fs::write(f.path("untitled"), "typed by the user").unwrap();
+    undo(&out.record, &f.trash).expect("the same file, edited in place");
+    assert!(!f.path("untitled").exists());
+}
+
+#[test]
+fn a_new_file_that_was_renamed_still_undoes() {
+    // A rename keeps the inode, so the identity follows the file to its new name.
+    let f = Fixture::new("undo-renamed-created");
+    let created = f.run(Request::NewFile { parent: f.root.clone() });
+    ok(&created);
+    let renamed = f.run(Request::Rename { path: f.path("untitled"), new_name: "Notes".into() });
+    ok(&renamed);
+    let forwarded = created.record.forwarded([&renamed.record]).unwrap();
+    undo(&forwarded, &f.trash).expect("the file is the one Crow made");
+    assert!(!f.path("Notes").exists());
+}
+
+#[test]
+fn a_cross_volume_move_records_the_copy_and_undoes() {
+    let f = Fixture::new("undo-cross-volume");
+    let _serial = CROSS_DEVICE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    f.file("src/a.txt", "mine");
+    let dest = f.dir("dest");
+    let source_inode = FileIdentity::of(&f.path("src/a.txt")).unwrap().ino;
+    FORCE_CROSS_DEVICE.store(true, Ordering::Relaxed);
+    let out = f.run(Request::Move { paths: paths(vec![f.path("src/a.txt")]), into: dest.clone() });
+    FORCE_CROSS_DEVICE.store(false, Ordering::Relaxed);
+    ok(&out);
+    let Step::Moved { identity: Some(recorded), .. } = &out.record.steps[0] else { panic!("{:?}", out.record) };
+    assert_ne!(recorded.ino, source_inode, "the identity is the copy's, not the deleted source's");
+    assert!(recorded.same_object(&FileIdentity::of(&dest.join("a.txt")).unwrap()));
+    let redo = undo(&out.record, &f.trash).unwrap();
+    assert_eq!(f.snapshot()["src/a.txt"], "mine");
+    assert!(matches!(&redo.steps[0], Step::Moved { identity: Some(_), .. }));
+
+    // A replaced copy is refused like a replaced rename.
+    let out = f.run(Request::Move { paths: paths(vec![f.path("src/a.txt")]), into: dest.clone() });
+    ok(&out);
+    swap_in(&f, &dest.join("a.txt"), "replacement");
+    assert!(matches!(undo(&out.record, &f.trash), Err(OpError::Changed(_))));
+}
+
+#[test]
+fn a_step_without_an_identity_cannot_be_undone() {
+    let f = Fixture::new("undo-no-identity");
+    f.file("a.txt", "mine");
+    let record = Record { label: "New File".into(), steps: vec![Step::Created(f.path("a.txt"), None)] };
+    assert!(matches!(undo(&record, &f.trash), Err(OpError::Changed(_))));
+    assert_eq!(f.snapshot()["a.txt"], "mine");
+}
+
+#[test]
+fn the_changed_message_names_the_file() {
+    let message = OpError::Changed(PathBuf::from("/x/example.txt")).to_string();
+    assert_eq!(message, "“example.txt” isn't the file Crow moved; it changed outside Crow");
 }
