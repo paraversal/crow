@@ -916,29 +916,7 @@ impl CrowWindow {
                 ops.maintenance == Some(Maintenance::EmptyTrash),
             )
         };
-        let entries: Vec<(usize, String, String, bool)> = cx
-            .global::<Operations>()
-            .log
-            .iter()
-            .enumerate()
-            .rev()
-            .take(50)
-            .map(|(i, e)| {
-                let when: chrono::DateTime<chrono::Local> = e.at.into();
-                let state = match (&e.error, e.cancelled, e.undone) {
-                    (_, _, true) => "undone".to_owned(),
-                    (Some(err), _, _) => format!("stopped: {err}"),
-                    (None, true, _) => "cancelled".to_owned(),
-                    _ => String::new(),
-                };
-                // Rename labels carry both names; errors carry the path at fault.
-                let label = crate::style::display_text(&e.record.label).into_owned();
-                let state = crate::style::display_text(&state).into_owned();
-                let when = when.format("%H:%M").to_string();
-                let when = if state.is_empty() { when } else { format!("{when} {state}") };
-                (i, label, when, e.record.is_undoable() && !e.undone)
-            })
-            .collect();
+        let entries = history_rows(&cx.global::<Operations>().log);
         let mut previous = std::mem::take(&mut self.activity_controls);
         let mut controls = Vec::new();
         let mut pill = |id: (&'static str, u64), label: &'static str, primary: bool, cx: &Context<Self>| {
@@ -1120,6 +1098,7 @@ impl CrowWindow {
         let history: Vec<_> = entries
             .into_iter()
             .map(|(i, label, when, undoable)| {
+                let line = || div().overflow_hidden().whitespace_nowrap().text_ellipsis();
                 div()
                     .id(("activity-entry", i))
                     .role(Role::ListItem)
@@ -1133,8 +1112,8 @@ impl CrowWindow {
                             .min_w_0()
                             .flex()
                             .flex_col()
-                            .child(label)
-                            .child(div().text_size(px(11.)).text_color(muted).child(when)),
+                            .child(line().child(label))
+                            .child(line().text_size(px(11.)).text_color(muted).child(when)),
                     )
                     .when(undoable, |row| {
                         // Shown disabled while a job runs, so the rows do not shift (Principle 3).
@@ -1214,4 +1193,63 @@ fn finish_reversal(
         }
     })
     .ok();
+}
+
+/// The newest 50 log entries as (log index, label, second line, undoable).
+pub(super) fn history_rows(log: &[operations::LogEntry]) -> Vec<(usize, String, String, bool)> {
+    use crow_core::activity::{HistoryRow, Tell};
+    let folder = |path: &std::path::Path| {
+        path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned())
+    };
+    let shown: Vec<_> = log.iter().enumerate().rev().take(50).collect();
+    let rows: Vec<HistoryRow> = shown
+        .iter()
+        .map(|(_, e)| {
+            let from = match e.places.from.as_slice() {
+                [] => String::new(),
+                [one] => folder(one),
+                many => format!("{} folders", many.len()),
+            };
+            let folders = match &e.places.into {
+                Some(into) => format!("{from} to {}", folder(into)),
+                None => from,
+            };
+            let (size, modified) = e.record.facts();
+            let modified = modified.and_then(|s| u64::try_from(s).ok()).map(|s| {
+                let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(s);
+                format!("modified {}", crate::style::format_time_short(Some(at)))
+            });
+            HistoryRow {
+                // Names may hold newlines, which must not reach text shaping.
+                label: crate::style::display_text(&e.record.label).into_owned(),
+                folders: crate::style::display_text(&folders).into_owned(),
+                size: size.map(crow_fs::human_size),
+                modified,
+            }
+        })
+        .collect();
+    let tells = crow_core::activity::tell_apart(&rows);
+    shown
+        .into_iter()
+        .zip(rows)
+        .zip(tells)
+        .map(|(((i, e), row), tell)| {
+            let at: chrono::DateTime<chrono::Local> = e.at.into();
+            let time = at.format(if tell == Tell::Seconds { "%H:%M:%S" } else { "%H:%M" }).to_string();
+            let fact = match tell {
+                Tell::Size => row.size,
+                Tell::Modified => row.modified,
+                Tell::Nothing | Tell::Seconds => None,
+            };
+            let state = match (&e.error, e.cancelled, e.undone) {
+                (_, _, true) => Some("undone".to_owned()),
+                (Some(error), _, _) => Some(format!("stopped: {}", crate::style::display_text(error))),
+                (None, true, _) => Some("cancelled".to_owned()),
+                _ => None,
+            };
+            let folders = (!row.folders.is_empty()).then_some(row.folders);
+            let second: Vec<String> = [folders, Some(time), fact, state].into_iter().flatten().collect();
+            (i, row.label, second.join(" · "), e.record.is_undoable() && !e.undone)
+        })
+        .collect()
 }

@@ -22199,3 +22199,64 @@ fn the_bar_shares_one_slot_between_a_scan_a_download_and_sizing(cx: &mut TestApp
     let scan = activity(&state).expect("scan");
     assert_eq!((scan.id, scan.stoppable), ("bar-scan", true), "a scan the user asked for wins");
 }
+
+fn history(cx: &VisualTestContext) -> Vec<(String, String)> {
+    cx.read(|cx| {
+        super::operation_ui::history_rows(&cx.global::<Operations>().log)
+            .into_iter()
+            .map(|(_, label, second, _)| (label, second))
+            .collect()
+    })
+}
+
+#[gpui::test]
+fn two_trashes_of_one_name_read_differently(cx: &mut TestAppContext) {
+    let root = fixture("history-look-alikes");
+    let (view, mut cx) = open(cx, &root);
+    for text in ["hello\n", "a longer second file\n"] {
+        std::fs::write(root.join("notes.txt"), text).unwrap();
+        settle(&view, &mut cx);
+        pane(&view, &cx).update(&mut cx, |_, cx| {
+            let request = crow_fs::ops::Request::Trash { paths: vec![root.join("notes.txt")].into() };
+            crate::operations::enqueue(request, None, cx);
+        });
+        settle(&view, &mut cx);
+        cx.run_until_parked();
+    }
+    cx.simulate_keystrokes("cmd-alt-l");
+    cx.run_until_parked();
+    let rows = history(&cx);
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert!(rows.iter().all(|(label, _)| label == "Trash “notes.txt”"), "{rows:?}");
+    let folder = root.file_name().unwrap().to_string_lossy().into_owned();
+    assert!(rows.iter().all(|(_, second)| second.starts_with(&folder)), "{rows:?}");
+    assert!(rows[0].1.contains(&crow_fs::human_size(21)), "{rows:?}");
+    assert!(rows[1].1.contains(&crow_fs::human_size(6)), "{rows:?}");
+}
+
+#[gpui::test]
+fn history_names_a_new_file_and_survives_a_long_odd_name(cx: &mut TestAppContext) {
+    let root = fixture("history-long-name");
+    let (view, mut cx) = open(cx, &root);
+    cx.simulate_keystrokes("cmd-alt-n");
+    settle(&view, &mut cx);
+    cx.run_until_parked();
+    cx.simulate_keystrokes("escape");
+    // A newline and combining characters in a name near the 255-byte limit.
+    let name = format!("e\u{301}\n{}.txt", "long ".repeat(45));
+    std::fs::write(root.join(&name), "x").unwrap();
+    pane(&view, &cx).update(&mut cx, |_, cx| {
+        let request = crow_fs::ops::Request::Trash { paths: vec![root.join(&name)].into() };
+        crate::operations::enqueue(request, None, cx);
+    });
+    settle(&view, &mut cx);
+    cx.simulate_keystrokes("cmd-alt-l");
+    cx.run_until_parked();
+    let rows = history(&cx);
+    assert!(rows[0].0.starts_with("Trash “e\u{301} long"), "{rows:?}");
+    assert!(!rows[0].0.contains('\n'), "{rows:?}");
+    assert_eq!(rows[1].0, "New File “untitled”");
+    let undo = cx.debug_bounds("activity-undo-1").expect("the long row keeps its Undo");
+    let panel = cx.debug_bounds("activity").expect("Activity is open");
+    assert!(undo.right() <= panel.right(), "the long name ellipsizes: {undo:?} {panel:?}");
+}
