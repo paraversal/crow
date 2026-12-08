@@ -571,7 +571,7 @@ impl<'a> Runner<'a> {
                     }
                     Err(e) => return failed(op_io(&item.target, e)),
                 }
-                self.record.steps.push(Step::Created(item.target.clone()));
+                self.record.steps.push(Step::Created(item.target.clone(), identity(&item.target).ok()));
                 Ok(ItemResult::Done)
             }
             Request::NewFile { .. } => {
@@ -583,7 +583,7 @@ impl<'a> Runner<'a> {
                     }
                     Err(e) => return failed(op_io(&item.target, e)),
                 }
-                self.record.steps.push(Step::Created(item.target.clone()));
+                self.record.steps.push(Step::Created(item.target.clone(), identity(&item.target).ok()));
                 Ok(ItemResult::Done)
             }
             Request::Rename { path, .. } => {
@@ -600,7 +600,8 @@ impl<'a> Runner<'a> {
                     }
                     Err(e) => return failed(op_io(&path, e)),
                 }
-                self.record.steps.push(Step::Moved { from: path, to: item.target.clone() });
+                let identity = identity(&item.target).ok();
+                self.record.steps.push(Step::Moved { from: path, to: item.target.clone(), identity });
                 Ok(ItemResult::Done)
             }
             Request::Trash { .. } => {
@@ -609,7 +610,8 @@ impl<'a> Runner<'a> {
                     return failed(OpError::NotFound(item.target.clone()));
                 }
                 let trashed = self.trash.trash(&item.target).map_err(|e| op_io(&item.target, e))?;
-                self.record.steps.push(Step::Trashed { original: item.target.clone(), trashed });
+                let identity = identity(&trashed).ok();
+                self.record.steps.push(Step::Trashed { original: item.target.clone(), trashed, identity });
                 Ok(ItemResult::Done)
             }
             Request::DeletePermanently { .. } => {
@@ -865,7 +867,8 @@ impl<'a> Runner<'a> {
                                     Err(e) => return failed(op_io(&target, e)),
                                 }
                             };
-                            let verified = identity(&trashed).ok().is_some_and(|id| id.same_after_rename(&approved));
+                            let trashed_identity = identity(&trashed).ok();
+                            let verified = trashed_identity.as_ref().is_some_and(|id| id.same_after_rename(&approved));
                             if !verified {
                                 match rename_no_clobber(&trashed, &target) {
                                     Ok(()) => {
@@ -885,9 +888,11 @@ impl<'a> Runner<'a> {
                                         continue;
                                     }
                                     Err(restore_error) => {
-                                        self.record
-                                            .steps
-                                            .push(Step::Trashed { original: target.clone(), trashed: trashed.clone() });
+                                        self.record.steps.push(Step::Trashed {
+                                            original: target.clone(),
+                                            trashed: trashed.clone(),
+                                            identity: trashed_identity.clone(),
+                                        });
                                         return failed(OpError::RestoreBlocked {
                                             target,
                                             trashed,
@@ -896,9 +901,11 @@ impl<'a> Runner<'a> {
                                     }
                                 }
                             }
-                            self.record
-                                .steps
-                                .push(Step::Trashed { original: target.clone(), trashed: trashed.clone() });
+                            self.record.steps.push(Step::Trashed {
+                                original: target.clone(),
+                                trashed: trashed.clone(),
+                                identity: trashed_identity,
+                            });
                             let trash_index = self.record.steps.len() - 1;
                             #[cfg(test)]
                             self.fire_hook(|h| h.after_replace_trash.clone());
@@ -960,9 +967,10 @@ impl<'a> Runner<'a> {
     }
 
     fn placed(&mut self, target: &Path, move_source: Option<&Path>) -> Commit {
+        let identity = identity(target).ok();
         let step = match move_source {
-            Some(source) => Step::Moved { from: source.to_path_buf(), to: target.to_path_buf() },
-            None => Step::Created(target.to_path_buf()),
+            Some(source) => Step::Moved { from: source.to_path_buf(), to: target.to_path_buf(), identity },
+            None => Step::Created(target.to_path_buf(), identity),
         };
         self.record.steps.push(step);
         #[cfg(test)]
@@ -996,10 +1004,10 @@ impl<'a> Runner<'a> {
         match remove_tree(source) {
             Ok(()) => {
                 if let Some(step) = self.record.steps.get_mut(step_index)
-                    && let Step::Created(to) = step
+                    && let Step::Created(to, identity) = step
                 {
-                    let to = to.clone();
-                    *step = Step::Moved { from: source.to_path_buf(), to };
+                    let (to, identity) = (to.clone(), identity.clone());
+                    *step = Step::Moved { from: source.to_path_buf(), to, identity };
                 }
                 Ok(())
             }
