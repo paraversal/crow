@@ -22204,7 +22204,7 @@ fn history(cx: &VisualTestContext) -> Vec<(String, String)> {
     cx.read(|cx| {
         super::operation_ui::history_rows(&cx.global::<Operations>().log)
             .into_iter()
-            .map(|(_, label, second, _)| (label, second))
+            .map(|row| (row.label.clone(), row.detail()))
             .collect()
     })
 }
@@ -22259,4 +22259,31 @@ fn history_names_a_new_file_and_survives_a_long_odd_name(cx: &mut TestAppContext
     let undo = cx.debug_bounds("activity-undo-1").expect("the long row keeps its Undo");
     let panel = cx.debug_bounds("activity").expect("Activity is open");
     assert!(undo.right() <= panel.right(), "the long name ellipsizes: {undo:?} {panel:?}");
+}
+
+#[gpui::test]
+fn a_long_folder_name_does_not_hide_the_time_or_the_error(cx: &mut TestAppContext) {
+    let root = fixture("history-long-folder");
+    let folder = root.join("Screenshots from the quarterly design review of the whole team");
+    std::fs::create_dir(&folder).unwrap();
+    let (view, mut cx) = open(cx, &root);
+    // The second request has nothing to trash, so its row carries an error.
+    std::fs::write(folder.join("a.txt"), "x").unwrap();
+    for _ in 0..2 {
+        pane(&view, &cx).update(&mut cx, |_, cx| {
+            let request = crow_fs::ops::Request::Trash { paths: vec![folder.join("a.txt")].into() };
+            crate::operations::enqueue(request, None, cx);
+        });
+        settle(&view, &mut cx);
+        cx.run_until_parked();
+    }
+    cx.simulate_keystrokes("cmd-alt-l");
+    cx.run_until_parked();
+    let panel = cx.debug_bounds("activity").expect("Activity is open");
+    let facts = cx.debug_bounds("activity-facts-0").expect("the time");
+    assert!(facts.right() <= panel.right() && facts.size.width > px(0.), "{facts:?} {panel:?}");
+    let error = cx.debug_bounds("activity-error-1").expect("the error has its own line");
+    assert!(error.right() <= panel.right(), "{error:?} {panel:?}");
+    let above = cx.debug_bounds("activity-facts-1").expect("the failed row's time");
+    assert!(error.top() >= above.bottom(), "{error:?} {above:?}");
 }
