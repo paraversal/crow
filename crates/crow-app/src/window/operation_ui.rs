@@ -971,7 +971,7 @@ impl CrowWindow {
                         .min_w_0()
                         .flex()
                         .flex_col()
-                        .child(div().overflow_hidden().whitespace_nowrap().text_ellipsis().child(label))
+                        .child(label_line(&label, None))
                         .child(div().text_size(px(11.)).text_color(muted).child(state)),
                 )
                 .when(phase == JobPhase::Running && pause_supported, |row| {
@@ -1034,7 +1034,7 @@ impl CrowWindow {
                             .min_w_0()
                             .flex()
                             .flex_col()
-                            .child(div().overflow_hidden().whitespace_nowrap().text_ellipsis().child(label))
+                            .child(label_line(&label, None))
                             .child(div().text_size(px(11.)).text_color(muted).child("Waiting")),
                     )
                     .child(
@@ -1056,36 +1056,37 @@ impl CrowWindow {
             self.activity_ghost = Some((label, now));
         }
         self.activity_last = running_label;
-        let ghost_row =
-            self.activity_ghost.clone().and_then(|(label, started)| {
-                let progress = crow_core::motion::progress(
-                    mode,
-                    started,
-                    now,
-                    crow_core::motion::ms::SECTION,
-                    crow_core::motion::ms::SECTION,
-                );
-                let Some(t) = progress.filter(|_| !still_running) else {
-                    self.activity_ghost = None;
-                    return None;
-                };
-                window.request_animation_frame();
-                let left = 1.0 - t;
-                let label = crate::style::display_text(&label).into_owned();
-                Some(
-                    div()
-                        .h(px(36. * left))
-                        .overflow_hidden()
-                        .opacity(left)
-                        .debug_selector(|| "activity-ghost".into())
-                        .child(
-                            div().h(px(36.)).flex().items_center().child(
-                                div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(label),
-                            ),
-                        )
-                        .into_any_element(),
-                )
-            });
+        let ghost_row = self.activity_ghost.clone().and_then(|(label, started)| {
+            let progress = crow_core::motion::progress(
+                mode,
+                started,
+                now,
+                crow_core::motion::ms::SECTION,
+                crow_core::motion::ms::SECTION,
+            );
+            let Some(t) = progress.filter(|_| !still_running) else {
+                self.activity_ghost = None;
+                return None;
+            };
+            window.request_animation_frame();
+            let left = 1.0 - t;
+            let label = crate::style::display_text(&label).into_owned();
+            Some(
+                div()
+                    .h(px(36. * left))
+                    .overflow_hidden()
+                    .opacity(left)
+                    .debug_selector(|| "activity-ghost".into())
+                    .child(
+                        div()
+                            .h(px(36.))
+                            .flex()
+                            .items_center()
+                            .child(div().flex_1().min_w_0().child(label_line(&label, None))),
+                    )
+                    .into_any_element(),
+            )
+        });
         let active_row = active_row.map(IntoElement::into_any_element).or(ghost_row);
         let trash_row = emptying_trash.then(|| {
             div()
@@ -1135,7 +1136,7 @@ impl CrowWindow {
                             .min_w_0()
                             .flex()
                             .flex_col()
-                            .child(line().child(label))
+                            .child(label_line(&label, Some(i)))
                             .child(second)
                             // Wraps: an error cut short says nothing.
                             .children(error.map(|error| {
@@ -1257,13 +1258,32 @@ impl HistoryLine {
     }
 }
 
+/// A job's label on one line. Its names shorten and the words around them stay.
+fn label_line(label: &str, history: Option<usize>) -> gpui::Div {
+    let parts = crow_core::activity::label_parts(label);
+    let last = parts.len().saturating_sub(1);
+    div().flex().overflow_hidden().whitespace_nowrap().children(parts.into_iter().enumerate().map(
+        |(n, (text, name))| {
+            let part = div().child(text.to_owned());
+            let part = match history {
+                Some(i) if n == last => part.debug_selector(move || format!("activity-label-end-{i}")),
+                _ => part,
+            };
+            if name { part.min_w_0().overflow_hidden().text_ellipsis() } else { part.flex_none() }
+        },
+    ))
+}
+
 /// The newest 50 log entries.
 pub(super) fn history_rows(log: &[operations::LogEntry]) -> Vec<HistoryLine> {
     use crow_core::activity::{HistoryRow, Tell};
-    let folder = |path: &std::path::Path| {
-        path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned())
-    };
     let shown: Vec<_> = log.iter().enumerate().rev().take(50).collect();
+    let names = crow_core::activity::folder_names(shown.iter().flat_map(|(_, e)| {
+        // "3 folders" names none of them.
+        let from = (e.places.from.len() == 1).then(|| e.places.from[0].as_path());
+        from.into_iter().chain(e.places.into.as_deref())
+    }));
+    let folder = |path: &std::path::Path| crate::style::display_text(&names[path]).into_owned();
     let rows: Vec<HistoryRow> = shown
         .iter()
         .map(|(_, e)| {
@@ -1284,9 +1304,10 @@ pub(super) fn history_rows(log: &[operations::LogEntry]) -> Vec<HistoryLine> {
             HistoryRow {
                 // Names may hold newlines, which must not reach text shaping.
                 label: crate::style::display_text(&e.record.label).into_owned(),
-                folders: crate::style::display_text(&folders).into_owned(),
+                folders,
                 size: size.map(crow_fs::human_size),
                 modified,
+                stopped: !e.undone && (e.error.is_some() || e.cancelled),
             }
         })
         .collect();
@@ -1309,13 +1330,12 @@ pub(super) fn history_rows(log: &[operations::LogEntry]) -> Vec<HistoryLine> {
                 (None, true, _) => (Some("cancelled".to_owned()), None),
                 _ => (None, None),
             };
-            let name = |path: &std::path::PathBuf| crate::style::display_text(&folder(path)).into_owned();
             let from = match e.places.from.as_slice() {
                 [] => None,
-                [one] => Some(name(one)),
+                [one] => Some(folder(one)),
                 many => Some(format!("{} folders", many.len())),
             };
-            let into = e.places.into.as_ref().map(name);
+            let into = e.places.into.as_deref().map(folder);
             let facts = [Some(time), fact, state].into_iter().flatten().collect::<Vec<_>>().join(" · ");
             let undoable = e.record.is_undoable() && !e.undone;
             HistoryLine { index, label: row.label, from, into, facts, error, undoable }

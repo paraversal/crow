@@ -22287,3 +22287,32 @@ fn a_long_folder_name_does_not_hide_the_time_or_the_error(cx: &mut TestAppContex
     let above = cx.debug_bounds("activity-facts-1").expect("the failed row's time");
     assert!(error.top() >= above.bottom(), "{error:?} {above:?}");
 }
+
+#[gpui::test]
+fn a_long_label_keeps_its_end_and_same_named_folders_differ(cx: &mut TestAppContext) {
+    let root = fixture("history-label-tail");
+    let long = "a very long file name that cannot possibly fit in the panel ".repeat(3);
+    let paths: Vec<_> = ["app", "core"].map(|p| root.join(p).join("src")).into();
+    for folder in &paths {
+        std::fs::create_dir_all(folder).unwrap();
+    }
+    let (view, mut cx) = open(cx, &root);
+    for folder in &paths {
+        let files: Vec<_> = (0..4).map(|n| folder.join(format!("{n} {long}"))).collect();
+        for file in &files {
+            std::fs::write(file, "x").unwrap();
+        }
+        pane(&view, &cx).update(&mut cx, |_, cx| {
+            crate::operations::enqueue(crow_fs::ops::Request::Trash { paths: files.into() }, None, cx);
+        });
+        settle(&view, &mut cx);
+        cx.run_until_parked();
+    }
+    cx.simulate_keystrokes("cmd-alt-l");
+    cx.run_until_parked();
+    let rows = history(&cx);
+    assert!(rows[0].1.starts_with("core/src") && rows[1].1.starts_with("app/src"), "{rows:?}");
+    let panel = cx.debug_bounds("activity").expect("Activity is open");
+    let end = cx.debug_bounds("activity-label-end-0").expect("and 2 more");
+    assert!(end.right() <= panel.right() && end.size.width > px(0.), "{end:?} {panel:?}");
+}
