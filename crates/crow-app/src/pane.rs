@@ -1886,6 +1886,17 @@ impl Pane {
 
     pub fn set_show_hidden(&mut self, show: bool, cx: &mut Context<Self>) {
         self.show_hidden = show;
+        self.sync_hidden(cx);
+    }
+
+    /// Hidden files are listed when the window shows them, and always while Space is on: the
+    /// scan counts them, so their rows must be selectable too.
+    fn listing_shows_hidden(&self) -> bool {
+        self.show_hidden || self.space.is_some()
+    }
+
+    fn sync_hidden(&mut self, cx: &mut Context<Self>) {
+        let show = self.listing_shows_hidden();
         for folder in &self.folders {
             folder.update(cx, |f, cx| f.set_show_hidden(show, cx));
         }
@@ -2252,7 +2263,7 @@ impl Pane {
     }
 
     fn push_folder(&mut self, dir: PathBuf, auto_select: bool, cx: &mut Context<Self>) {
-        let (hidden, sort) = (self.show_hidden, self.sort);
+        let (hidden, sort) = (self.listing_shows_hidden(), self.sort);
         let icon_source = cx.global::<Ui>().views.resolve(&dir).icon_source.map(|(source, _)| source);
         let show_tree = self.mode == ViewMode::List || self.mode == ViewMode::Columns;
         let folder = cx.new(|cx| Folder::new(dir, hidden, sort, auto_select, cx));

@@ -22019,6 +22019,38 @@ fn space_follows_size_order_and_stays_through_drilling(cx: &mut TestAppContext) 
 }
 
 #[gpui::test]
+fn space_hidden_folders_are_rows_you_can_select_and_open(cx: &mut TestAppContext) {
+    let root = space_fixture("space-hidden");
+    std::fs::create_dir_all(root.join(".cache")).expect("create fixture");
+    std::fs::write(root.join(".cache/blob.bin"), vec![1u8; 900_000]).expect("create fixture");
+    let (view, mut cx) = open(cx, &root);
+    cx.simulate_keystrokes("cmd-shift-.");
+    settle(&view, &mut cx);
+    assert!(!cx.update(|_, cx| cx.global::<Ui>().settings.show_hidden_files), "hidden files are off");
+    cx.simulate_keystrokes("cmd-5");
+    settle(&view, &mut cx);
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("space-row-.cache").is_some(), "the scan counts the hidden folder, so it is a row");
+    let selected_path = |cx: &VisualTestContext| {
+        pane(&view, cx).read_with(cx, |p, cx| p.selected_entries(cx).first().map(|(path, _)| path.clone()))
+    };
+    pane(&view, &cx).update(&mut cx, |p, cx| p.clear_selection(cx));
+    cx.simulate_keystrokes("down");
+    assert_eq!(selected_path(&cx), Some(root.join(".cache")), "Down reaches the biggest row, hidden or not");
+    cx.simulate_keystrokes("cmd-down");
+    settle(&view, &mut cx);
+    cx.run_until_parked();
+    assert!(space_active(&view, &cx));
+    assert!(cx.debug_bounds("space-row-blob.bin").is_some(), "the hidden folder opens");
+    cx.simulate_keystrokes("escape");
+    settle(&view, &mut cx);
+    cx.simulate_keystrokes("cmd-[");
+    settle(&view, &mut cx);
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("row-.cache").is_none(), "leaving Space hides hidden files again");
+}
+
+#[gpui::test]
 fn show_space_used_is_in_the_palette(cx: &mut TestAppContext) {
     let root = space_fixture("space-palette");
     let (view, mut cx) = open(cx, &root);

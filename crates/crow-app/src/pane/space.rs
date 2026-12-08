@@ -267,6 +267,7 @@ impl Pane {
             volume: None,
             scroll: UniformListScrollHandle::new(),
         });
+        self.sync_hidden(cx);
         if stored.is_none() {
             self.start_space_scan(cx);
         }
@@ -295,6 +296,7 @@ impl Pane {
         let prev_mode = session.prev_mode;
         drop(session);
         Self::prune_space_store(cx);
+        self.sync_hidden(cx);
         self.restore_view_after_space(prev_mode, cx);
         cx.notify();
         true
@@ -318,6 +320,7 @@ impl Pane {
             let prev_mode = session.prev_mode;
             drop(session);
             Self::prune_space_store(cx);
+            self.sync_hidden(cx);
             // The folder being entered applies its own view; a window that keeps one view for
             // every folder gets the one it had.
             self.applied_view = None;
