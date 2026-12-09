@@ -2360,6 +2360,9 @@ fn a_record_lists_its_items_for_every_step_kind() {
             (Some(p("/a/old")), Some(p("/t/old")), true, true),
         ]
     );
+    // Only the restored item came from the Trash.
+    let from_trash: Vec<bool> = items.iter().map(|i| i.was_in_trash).collect();
+    assert_eq!(from_trash, [false, false, true, false, false]);
 
     // A plain Trash is the row's own item.
     let trash = Record {

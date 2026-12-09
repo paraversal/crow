@@ -328,7 +328,7 @@ impl Record {
                 Step::Created(path, identity) => items.push(RecordItem {
                     was: None,
                     now: Some(path.clone()),
-                    was_in_trash: true,
+                    was_in_trash: false,
                     in_trash: false,
                     replaced: false,
                     identity: identity.clone(),
@@ -355,7 +355,7 @@ impl Record {
                 Step::Restored { original, trashed, identity } => items.push(RecordItem {
                     was: Some(trashed.clone()),
                     now: Some(original.clone()),
-                    was_in_trash: false,
+                    was_in_trash: true,
                     in_trash: false,
                     replaced: false,
                     identity: identity.clone(),
