@@ -290,6 +290,41 @@ pub struct LogEntry {
     pub error: Option<String>,
     pub cancelled: bool,
     pub undone: bool,
+    pub places: Places,
+}
+
+/// Where a request's items came from and went, for the History row's second
+/// line. Read from the request alone (no disk access).
+#[derive(Clone, Debug, Default)]
+pub struct Places {
+    /// The distinct source folders, in item order.
+    pub from: Vec<PathBuf>,
+    /// The target of a Move or Copy.
+    pub into: Option<PathBuf>,
+}
+
+impl Places {
+    fn of(request: &ops::Request) -> Self {
+        use ops::Request as R;
+        let parents = |paths: &mut dyn Iterator<Item = &PathBuf>| {
+            let mut seen = std::collections::HashSet::new();
+            paths
+                .filter_map(|p| p.parent())
+                .filter(|p| seen.insert(p.to_path_buf()))
+                .map(Path::to_path_buf)
+                .collect::<Vec<_>>()
+        };
+        let (from, into) = match request {
+            R::NewFolder { parent } | R::NewFile { parent } => (vec![parent.clone()], None),
+            R::Rename { path, .. } => (parents(&mut std::iter::once(path)), None),
+            R::BatchRename { moves } => (parents(&mut moves.iter().map(|m| &m.source)), None),
+            R::Duplicate { paths } | R::Trash { paths } | R::DeletePermanently { paths } => {
+                (parents(&mut paths.iter()), None)
+            }
+            R::Copy { paths, into } | R::Move { paths, into } => (parents(&mut paths.iter()), Some(into.clone())),
+        };
+        Self { from, into }
+    }
 }
 
 /// What a confirmed stop should do after the terminal cleanup.
@@ -592,6 +627,7 @@ pub fn running_label(label: &str) -> String {
         "Move" => "Moving",
         "Duplicate" => "Duplicating",
         "Delete" => "Deleting",
+        "Trash" => "Trashing",
         _ => verb,
     };
     let label = if rest.is_empty() { ing.to_owned() } else { format!("{ing} {rest}") };
@@ -599,37 +635,7 @@ pub fn running_label(label: &str) -> String {
     crate::style::display_text(&label).into_owned()
 }
 
-/// A label for a request that has not reached the planning head yet.
-pub fn request_label(request: &ops::Request) -> String {
-    fn count(n: usize) -> String {
-        if n == 1 { "1 item".to_owned() } else { format!("{n} items") }
-    }
-    fn dir_name(path: &Path) -> String {
-        path.file_name().map_or_else(|| path.display().to_string(), |name| name.to_string_lossy().into())
-    }
-    match request {
-        ops::Request::NewFolder { .. } => "New Folder".to_owned(),
-        ops::Request::NewFile { .. } => "New File".to_owned(),
-        ops::Request::Rename { path, new_name } => {
-            let name = path.file_name().map_or_else(String::new, |name| name.to_string_lossy().into_owned());
-            format!("Rename “{name}” to “{new_name}”")
-        }
-        ops::Request::BatchRename { moves } => {
-            format!("Rename {} item{}", moves.len(), if moves.len() == 1 { "" } else { "s" })
-        }
-        ops::Request::Duplicate { paths } => format!("Duplicate {}", count(ops::outermost_count(paths))),
-        ops::Request::Copy { paths, into } => {
-            format!("Copy {} to {}", count(ops::outermost_count(paths)), dir_name(into))
-        }
-        ops::Request::Move { paths, into } => {
-            format!("Move {} to {}", count(ops::outermost_count(paths)), dir_name(into))
-        }
-        ops::Request::Trash { paths } => format!("Move {} to Trash", count(ops::outermost_count(paths))),
-        ops::Request::DeletePermanently { paths } => {
-            format!("Delete {} permanently", count(ops::outermost_count(paths)))
-        }
-    }
-}
+pub use ops::request_label;
 
 fn is_transfer(request: &ops::Request) -> bool {
     matches!(request, ops::Request::Copy { .. } | ops::Request::Move { .. } | ops::Request::Duplicate { .. })
@@ -928,6 +934,7 @@ fn finish_job(id: RequestId, outcome: Arc<Outcome>, cx: &mut App) {
             error: error.as_ref().map(ToString::to_string),
             cancelled,
             undone: false,
+            places: Places::of(&active.request),
         });
         if record.is_undoable() {
             ops.undo_stack.push(ops.log.len() - 1);
@@ -984,7 +991,7 @@ fn finish_job(id: RequestId, outcome: Arc<Outcome>, cx: &mut App) {
 /// Finish a request that never had an engine job: a plan error, a jail
 /// refusal, a spawn failure or a cancellation before the first item.
 fn finish_without_job(id: RequestId, label: String, error: Option<String>, cancelled: bool, cx: &mut App) {
-    let Some(_active) = cx.global_mut::<Operations>().active.take_if(|active| active.id == id) else { return };
+    let Some(active) = cx.global_mut::<Operations>().active.take_if(|active| active.id == id) else { return };
     let prompt_cleared = cx.global::<Operations>().prompt.as_ref().is_some_and(|prompt| prompt.job == id);
     if prompt_cleared {
         cx.global_mut::<Operations>().prompt = None;
@@ -993,7 +1000,15 @@ fn finish_without_job(id: RequestId, label: String, error: Option<String>, cance
     if error.is_some() || cancelled {
         let record = Arc::new(Record { label: label.clone(), steps: Vec::new() });
         let ops = cx.global_mut::<Operations>();
-        ops.log.push(LogEntry { record, at: SystemTime::now(), error: error.clone(), cancelled, undone: false });
+        let places = Places::of(&active.request);
+        ops.log.push(LogEntry {
+            record,
+            at: SystemTime::now(),
+            error: error.clone(),
+            cancelled,
+            undone: false,
+            places,
+        });
     }
     match error {
         Some(error) => {
@@ -1095,6 +1110,7 @@ pub fn cancel_queued(id: RequestId, cx: &mut App) {
             error: None,
             cancelled: true,
             undone: false,
+            places: Places::of(&queued.request),
         });
     }
     message(format!("{}: cancelled", queued.label), false, cx);
@@ -1228,10 +1244,10 @@ pub fn cancel_all(cx: &mut App) {
         let ops = cx.global_mut::<Operations>();
         ops.stopping = true;
         while let Some(queued) = ops.queue.pop_front() {
-            cancelled.push((queued.id, queued.label));
+            cancelled.push((queued.id, queued.label, Places::of(&queued.request)));
         }
     }
-    for (id, label) in cancelled {
+    for (id, label, places) in cancelled {
         tracing::info!(request = %id.0, "queued request cancelled for stop");
         let ops = cx.global_mut::<Operations>();
         ops.log.push(LogEntry {
@@ -1240,6 +1256,7 @@ pub fn cancel_all(cx: &mut App) {
             error: None,
             cancelled: true,
             undone: false,
+            places,
         });
         message(format!("{label}: cancelled"), false, cx);
     }
@@ -1281,13 +1298,16 @@ pub fn undo(index: Option<usize>, cx: &mut App, on_done: impl FnOnce(Vec<PathBuf
             Err((e, blame)) => {
                 // An item a later entry trashed: name that entry, so the user knows what to undo first.
                 let blocking = blame.and_then(|position| {
-                    ops.log[index + 1..].iter().filter(|e| !e.undone).nth(position).map(|e| e.record.label.clone())
+                    ops.log[index + 1..].iter().filter(|e| !e.undone).nth(position).map(|e| {
+                        let when: chrono::DateTime<chrono::Local> = e.at.into();
+                        format!("{} ({})", crate::style::display_text(&e.record.label), when.format("%H:%M"))
+                    })
                 });
                 let text = match (&e, blocking) {
                     (ops::OpError::NotFound(path), Some(label)) => {
                         let name =
                             path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into());
-                        format!("“{name}” is gone: “{label}” removed it. Undo that first.")
+                        format!("“{name}” is gone: {label} removed it. Undo that first.")
                     }
                     _ => e.to_string(),
                 };
@@ -1396,6 +1416,7 @@ pub fn log_maintenance(label: &str, error: Option<&str>, cx: &mut App) {
         error: error.map(str::to_owned),
         cancelled: false,
         undone: false,
+        places: Places::default(),
     });
 }
 
@@ -1479,7 +1500,7 @@ mod tests {
         // The labels `crow_fs::ops::plan` makes.
         let cases = [
             ("Copy 3 items to Backup", "Copying 3 items to Backup"),
-            ("Move 1 item to Trash", "Moving 1 item to Trash"),
+            ("Trash “a”", "Trashing “a”"),
             ("Duplicate 2 items", "Duplicating 2 items"),
             ("Delete 2 items permanently", "Deleting 2 items permanently"),
             ("New Folder", "New Folder"),
@@ -1496,16 +1517,26 @@ mod tests {
         let paths: Arc<[PathBuf]> = vec![PathBuf::from("/a/x")].into();
         assert_eq!(
             request_label(&ops::Request::Copy { paths: paths.clone(), into: PathBuf::from("/b") }),
-            "Copy 1 item to b"
+            "Copy “x” to b"
         );
-        assert_eq!(request_label(&ops::Request::Trash { paths }), "Move 1 item to Trash");
+        assert_eq!(request_label(&ops::Request::Trash { paths }), "Trash “x”");
     }
 
     #[test]
-    fn a_queued_label_counts_the_outermost_paths() {
+    fn a_queued_label_names_the_outermost_paths() {
         let paths: Arc<[PathBuf]> =
             vec![PathBuf::from("/a/dir"), PathBuf::from("/a/dir/x"), PathBuf::from("/a/other")].into();
-        assert_eq!(request_label(&ops::Request::Trash { paths }), "Move 2 items to Trash");
+        assert_eq!(request_label(&ops::Request::Trash { paths }), "Trash “dir” and “other”");
+        let paths: Arc<[PathBuf]> = (0..6).map(|i| PathBuf::from(format!("/a/{i}.png"))).collect();
+        assert_eq!(request_label(&ops::Request::Trash { paths }), "Trash “0.png”, “1.png” and 4 more");
+    }
+
+    #[test]
+    fn a_label_takes_a_name_that_is_not_utf8() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let path = Path::new("/a").join(std::ffi::OsStr::from_bytes(b"bad\xff.txt"));
+        let request = ops::Request::Trash { paths: vec![path].into() };
+        assert_eq!(request_label(&request), "Trash “bad\u{fffd}.txt”");
     }
 
     #[test]

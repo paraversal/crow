@@ -1137,7 +1137,7 @@ fn run_job(
     external_cancel: Option<&AtomicBool>,
     emit: &mut dyn FnMut(JobEvent),
 ) -> Arc<Outcome> {
-    let (result, record) = {
+    let (result, mut record) = {
         let mut runner = Runner::new(job_id, plan, options, trash, control, external_cancel, emit);
         let result = runner.run();
         (result, runner.record)
@@ -1147,6 +1147,7 @@ fn run_job(
         Err(Stop::Cancelled) => (None, true),
         Err(Stop::Failed(error)) => (Some(error), control.is_cancelled()),
     };
+    record.name_creation(&plan.request);
     let outcome = Arc::new(Outcome { record, error, cancelled });
     control.finish();
     emit(JobEvent::Terminal { job_id, outcome: outcome.clone() });

@@ -243,6 +243,40 @@ impl Record {
         !self.steps.is_empty() && !self.steps.iter().any(|s| matches!(s, Step::Deleted(_)))
     }
 
+    /// "New File" becomes "New File “untitled”" once the item exists.
+    pub fn name_creation(&mut self, request: &Request) {
+        if !matches!(request, Request::NewFile { .. } | Request::NewFolder { .. }) {
+            return;
+        }
+        if let Some(path) = self.results().first() {
+            self.label = format!("{} “{}”", self.label, short_name(path));
+        }
+    }
+
+    /// Total size and newest modification time (seconds) of the items, as they were
+    /// just after the operation, to tell look-alike History rows apart. A folder's
+    /// own size says nothing, so any folder leaves the size unknown.
+    pub fn facts(&self) -> (Option<u64>, Option<i64>) {
+        let (trashed, others): (Vec<_>, Vec<_>) = self
+            .steps
+            .iter()
+            .filter_map(|step| match step {
+                Step::Created(_, identity) => Some((false, identity.clone())),
+                Step::Moved { identity, .. } | Step::Restored { identity, .. } => Some((false, identity.clone())),
+                Step::Trashed { identity, .. } => Some((true, identity.clone())),
+                Step::Deleted(_) | Step::BatchRenamed { .. } => None,
+            })
+            .partition(|(trashed, _)| *trashed);
+        // A replaced item in the Trash is not what the row is about.
+        let items = if others.is_empty() { trashed } else { others };
+        let Some(items) = items.into_iter().map(|(_, identity)| identity).collect::<Option<Vec<_>>>() else {
+            return (None, None);
+        };
+        let size = (!items.is_empty() && items.iter().all(|i| i.kind == EntryKind::File))
+            .then(|| items.iter().map(|i| i.size).sum());
+        (size, items.iter().map(|i| i.mtime).max())
+    }
+
     /// The items the operation produced (to select them afterwards).
     pub fn results(&self) -> Vec<PathBuf> {
         let mut results = Vec::new();
@@ -751,16 +785,50 @@ pub fn outermost(paths: &[PathBuf]) -> Vec<PathBuf> {
     out
 }
 
-/// How many paths [`outermost`] keeps, judged by names alone (no disk access), for
+/// The paths [`outermost`] keeps, judged by names alone (no disk access), for
 /// labels shown before planning. A symlink to a folder with its children selected
 /// is the one case where this and `outermost` differ.
-pub fn outermost_count(paths: &[PathBuf]) -> usize {
+fn outermost_by_name(paths: &[PathBuf]) -> Vec<&Path> {
     let selected: HashSet<&Path> = paths.iter().map(PathBuf::as_path).collect();
     let mut seen: HashSet<&Path> = HashSet::new();
     paths
         .iter()
-        .filter(|path| seen.insert(path.as_path()) && !path.ancestors().skip(1).any(|a| selected.contains(a)))
-        .count()
+        .map(PathBuf::as_path)
+        .filter(|path| seen.insert(path) && !path.ancestors().skip(1).any(|a| selected.contains(a)))
+        .collect()
+}
+
+fn short_name(path: &Path) -> String {
+    path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into())
+}
+
+/// “a”, “a” and “b”, or “a”, “b” and 4 more.
+fn named(paths: &[PathBuf]) -> String {
+    let quoted = |path: &Path| format!("“{}”", short_name(path));
+    match outermost_by_name(paths).as_slice() {
+        [] => "nothing".to_owned(),
+        [a] => quoted(a),
+        [a, b] => format!("{} and {}", quoted(a), quoted(b)),
+        [a, b, rest @ ..] => format!("{}, {} and {} more", quoted(a), quoted(b), rest.len()),
+    }
+}
+
+/// The label of a request, for the queue, the running row and History. It names
+/// the items; New File and New Folder get theirs once made ([`Record::name_creation`]).
+pub fn request_label(request: &Request) -> String {
+    match request {
+        Request::NewFolder { .. } => "New Folder".to_owned(),
+        Request::NewFile { .. } => "New File".to_owned(),
+        Request::Rename { path, new_name } => format!("Rename “{}” to “{new_name}”", short_name(path)),
+        Request::BatchRename { moves } => {
+            format!("Rename {} item{}", moves.len(), if moves.len() == 1 { "" } else { "s" })
+        }
+        Request::Duplicate { paths } => format!("Duplicate {}", named(paths)),
+        Request::Copy { paths, into } => format!("Copy {} to {}", named(paths), short_name(into)),
+        Request::Move { paths, into } => format!("Move {} to {}", named(paths), short_name(into)),
+        Request::Trash { paths } => format!("Trash {}", named(paths)),
+        Request::DeletePermanently { paths } => format!("Delete {} permanently", named(paths)),
+    }
 }
 
 /// The request with every path list reduced to its outermost paths.
@@ -782,32 +850,24 @@ fn without_nested_paths(request: Request) -> Request {
 /// [`plan`], with a cancellation check between entries and inside tree measurement.
 pub fn plan_cancellable(request: Request, cancel: &AtomicBool) -> Result<Plan, OpError> {
     let request = without_nested_paths(request);
-    let count = |n: usize| if n == 1 { "1 item".to_owned() } else { format!("{n} items") };
-    let dir_name = |p: &Path| p.file_name().map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into());
     let mut reserved: HashMap<PathBuf, ()> = HashMap::new();
-    let (items, label) = match &request {
-        Request::NewFolder { parent } => (
-            vec![PlannedItem {
-                source: None,
-                target: untitled_folder(parent),
-                conflict: false,
-                bytes: 0,
-                source_identity: None,
-                target_identity: None,
-            }],
-            "New Folder".into(),
-        ),
-        Request::NewFile { parent } => (
-            vec![PlannedItem {
-                source: None,
-                target: untitled_file(parent),
-                conflict: false,
-                bytes: 0,
-                source_identity: None,
-                target_identity: None,
-            }],
-            "New File".into(),
-        ),
+    let items = match &request {
+        Request::NewFolder { parent } => vec![PlannedItem {
+            source: None,
+            target: untitled_folder(parent),
+            conflict: false,
+            bytes: 0,
+            source_identity: None,
+            target_identity: None,
+        }],
+        Request::NewFile { parent } => vec![PlannedItem {
+            source: None,
+            target: untitled_file(parent),
+            conflict: false,
+            bytes: 0,
+            source_identity: None,
+            target_identity: None,
+        }],
         Request::Rename { path, new_name } => {
             check_name(new_name)?;
             if !exists(path) {
@@ -818,24 +878,17 @@ pub fn plan_cancellable(request: Request, cancel: &AtomicBool) -> Result<Plan, O
             if exists(&target) && !same_file(path, &target) {
                 return Err(OpError::NameTaken(target));
             }
-            let label = format!("Rename “{}” to “{new_name}”", file_name(path)?);
-            (
-                vec![PlannedItem {
-                    source: Some(path.clone()),
-                    target,
-                    conflict: false,
-                    bytes: 0,
-                    source_identity: None,
-                    target_identity: None,
-                }],
-                label,
-            )
+            file_name(path)?;
+            vec![PlannedItem {
+                source: Some(path.clone()),
+                target,
+                conflict: false,
+                bytes: 0,
+                source_identity: None,
+                target_identity: None,
+            }]
         }
-        Request::BatchRename { moves } => {
-            let items = plan_approved_moves(moves)?;
-            let count_text = count(items.len());
-            (items, format!("Rename {count_text}"))
-        }
+        Request::BatchRename { moves } => plan_approved_moves(moves)?,
         Request::Duplicate { paths } => {
             let mut items = Vec::new();
             for path in paths.iter() {
@@ -856,7 +909,7 @@ pub fn plan_cancellable(request: Request, cancel: &AtomicBool) -> Result<Plan, O
                     target_identity: None,
                 });
             }
-            (items, format!("Duplicate {}", count(paths.len())))
+            items
         }
         Request::Copy { paths, into } | Request::Move { paths, into } => {
             let moving = matches!(request, Request::Move { .. });
@@ -899,39 +952,39 @@ pub fn plan_cancellable(request: Request, cancel: &AtomicBool) -> Result<Plan, O
                     target_identity,
                 });
             }
-            let verb = if moving { "Move" } else { "Copy" };
-            (items, format!("{verb} {} to {}", count(paths.len()), dir_name(into)))
+            items
         }
-        Request::Trash { paths } => (
-            paths
-                .iter()
-                .map(|p| PlannedItem {
-                    source: Some(p.clone()),
-                    target: p.clone(),
-                    conflict: false,
-                    bytes: 0,
-                    source_identity: None,
-                    target_identity: None,
-                })
-                .collect(),
-            format!("Move {} to Trash", count(paths.len())),
-        ),
-        Request::DeletePermanently { paths } => (
-            paths
-                .iter()
-                .map(|p| PlannedItem {
-                    source: Some(p.clone()),
-                    target: p.clone(),
-                    conflict: false,
-                    bytes: 0,
-                    source_identity: None,
-                    target_identity: None,
-                })
-                .collect(),
-            format!("Delete {} permanently", count(paths.len())),
-        ),
+        Request::Trash { paths } => paths
+            .iter()
+            .map(|p| PlannedItem {
+                source: Some(p.clone()),
+                target: p.clone(),
+                conflict: false,
+                bytes: 0,
+                source_identity: None,
+                target_identity: None,
+            })
+            .collect(),
+        Request::DeletePermanently { paths } => paths
+            .iter()
+            .map(|p| PlannedItem {
+                source: Some(p.clone()),
+                target: p.clone(),
+                conflict: false,
+                bytes: 0,
+                source_identity: None,
+                target_identity: None,
+            })
+            .collect(),
     };
     let total_bytes = items.iter().map(|i| i.bytes).sum();
+    let label = match &request {
+        // Counts what will really be renamed.
+        Request::BatchRename { .. } => {
+            format!("Rename {} item{}", items.len(), if items.len() == 1 { "" } else { "s" })
+        }
+        _ => request_label(&request),
+    };
     Ok(Plan { request, items, label, total_bytes })
 }
 

@@ -22199,3 +22199,120 @@ fn the_bar_shares_one_slot_between_a_scan_a_download_and_sizing(cx: &mut TestApp
     let scan = activity(&state).expect("scan");
     assert_eq!((scan.id, scan.stoppable), ("bar-scan", true), "a scan the user asked for wins");
 }
+
+fn history(cx: &VisualTestContext) -> Vec<(String, String)> {
+    cx.read(|cx| {
+        super::operation_ui::history_rows(&cx.global::<Operations>().log)
+            .into_iter()
+            .map(|row| (row.label.clone(), row.detail()))
+            .collect()
+    })
+}
+
+#[gpui::test]
+fn two_trashes_of_one_name_read_differently(cx: &mut TestAppContext) {
+    let root = fixture("history-look-alikes");
+    let (view, mut cx) = open(cx, &root);
+    for text in ["hello\n", "a longer second file\n"] {
+        std::fs::write(root.join("notes.txt"), text).unwrap();
+        settle(&view, &mut cx);
+        pane(&view, &cx).update(&mut cx, |_, cx| {
+            let request = crow_fs::ops::Request::Trash { paths: vec![root.join("notes.txt")].into() };
+            crate::operations::enqueue(request, None, cx);
+        });
+        settle(&view, &mut cx);
+        cx.run_until_parked();
+    }
+    cx.simulate_keystrokes("cmd-alt-l");
+    cx.run_until_parked();
+    let rows = history(&cx);
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert!(rows.iter().all(|(label, _)| label == "Trash “notes.txt”"), "{rows:?}");
+    let folder = root.file_name().unwrap().to_string_lossy().into_owned();
+    assert!(rows.iter().all(|(_, second)| second.starts_with(&folder)), "{rows:?}");
+    assert!(rows[0].1.contains(&crow_fs::human_size(21)), "{rows:?}");
+    assert!(rows[1].1.contains(&crow_fs::human_size(6)), "{rows:?}");
+}
+
+#[gpui::test]
+fn history_names_a_new_file_and_survives_a_long_odd_name(cx: &mut TestAppContext) {
+    let root = fixture("history-long-name");
+    let (view, mut cx) = open(cx, &root);
+    cx.simulate_keystrokes("cmd-alt-n");
+    settle(&view, &mut cx);
+    cx.run_until_parked();
+    cx.simulate_keystrokes("escape");
+    // A newline and combining characters in a name near the 255-byte limit.
+    let name = format!("e\u{301}\n{}.txt", "long ".repeat(45));
+    std::fs::write(root.join(&name), "x").unwrap();
+    pane(&view, &cx).update(&mut cx, |_, cx| {
+        let request = crow_fs::ops::Request::Trash { paths: vec![root.join(&name)].into() };
+        crate::operations::enqueue(request, None, cx);
+    });
+    settle(&view, &mut cx);
+    cx.simulate_keystrokes("cmd-alt-l");
+    cx.run_until_parked();
+    let rows = history(&cx);
+    assert!(rows[0].0.starts_with("Trash “e\u{301} long"), "{rows:?}");
+    assert!(!rows[0].0.contains('\n'), "{rows:?}");
+    assert_eq!(rows[1].0, "New File “untitled”");
+    let undo = cx.debug_bounds("activity-undo-1").expect("the long row keeps its Undo");
+    let panel = cx.debug_bounds("activity").expect("Activity is open");
+    assert!(undo.right() <= panel.right(), "the long name ellipsizes: {undo:?} {panel:?}");
+}
+
+#[gpui::test]
+fn a_long_folder_name_does_not_hide_the_time_or_the_error(cx: &mut TestAppContext) {
+    let root = fixture("history-long-folder");
+    let folder = root.join("Screenshots from the quarterly design review of the whole team");
+    std::fs::create_dir(&folder).unwrap();
+    let (view, mut cx) = open(cx, &root);
+    // The second request has nothing to trash, so its row carries an error.
+    std::fs::write(folder.join("a.txt"), "x").unwrap();
+    for _ in 0..2 {
+        pane(&view, &cx).update(&mut cx, |_, cx| {
+            let request = crow_fs::ops::Request::Trash { paths: vec![folder.join("a.txt")].into() };
+            crate::operations::enqueue(request, None, cx);
+        });
+        settle(&view, &mut cx);
+        cx.run_until_parked();
+    }
+    cx.simulate_keystrokes("cmd-alt-l");
+    cx.run_until_parked();
+    let panel = cx.debug_bounds("activity").expect("Activity is open");
+    let facts = cx.debug_bounds("activity-facts-0").expect("the time");
+    assert!(facts.right() <= panel.right() && facts.size.width > px(0.), "{facts:?} {panel:?}");
+    let error = cx.debug_bounds("activity-error-1").expect("the error has its own line");
+    assert!(error.right() <= panel.right(), "{error:?} {panel:?}");
+    let above = cx.debug_bounds("activity-facts-1").expect("the failed row's time");
+    assert!(error.top() >= above.bottom(), "{error:?} {above:?}");
+}
+
+#[gpui::test]
+fn a_long_label_keeps_its_end_and_same_named_folders_differ(cx: &mut TestAppContext) {
+    let root = fixture("history-label-tail");
+    let long = "a very long file name that cannot possibly fit in the panel ".repeat(3);
+    let paths: Vec<_> = ["app", "core"].map(|p| root.join(p).join("src")).into();
+    for folder in &paths {
+        std::fs::create_dir_all(folder).unwrap();
+    }
+    let (view, mut cx) = open(cx, &root);
+    for folder in &paths {
+        let files: Vec<_> = (0..4).map(|n| folder.join(format!("{n} {long}"))).collect();
+        for file in &files {
+            std::fs::write(file, "x").unwrap();
+        }
+        pane(&view, &cx).update(&mut cx, |_, cx| {
+            crate::operations::enqueue(crow_fs::ops::Request::Trash { paths: files.into() }, None, cx);
+        });
+        settle(&view, &mut cx);
+        cx.run_until_parked();
+    }
+    cx.simulate_keystrokes("cmd-alt-l");
+    cx.run_until_parked();
+    let rows = history(&cx);
+    assert!(rows[0].1.starts_with("core/src") && rows[1].1.starts_with("app/src"), "{rows:?}");
+    let panel = cx.debug_bounds("activity").expect("Activity is open");
+    let end = cx.debug_bounds("activity-label-end-0").expect("and 2 more");
+    assert!(end.right() <= panel.right() && end.size.width > px(0.), "{end:?} {panel:?}");
+}
