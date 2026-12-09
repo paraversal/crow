@@ -261,6 +261,8 @@ pub struct CrowWindow {
     activity_ghost: Option<(String, std::time::Instant)>,
     activity_focus: FocusHandle,
     activity_controls: HashMap<(&'static str, u64), FocusHandle>,
+    /// Open History rows, the keyboard cursor over them and their checked items.
+    activity_rows: activity_rows::ActivityRows,
     picker: Option<ThemePicker>,
     /// Cmd-K, while open.
     palette: Option<palette_view::Palette>,
@@ -452,6 +454,7 @@ impl CrowWindow {
             activity_ghost: None,
             activity_focus: cx.focus_handle(),
             activity_controls: HashMap::new(),
+            activity_rows: Default::default(),
             picker: None,
             palette: None,
             search: None,
@@ -3694,6 +3697,10 @@ impl CrowWindow {
             CommandId::ToggleActivity => {
                 self.toggle_activity(window, cx);
             }
+            CommandId::ShowActivityItems if self.activity_open(cx) => self.activity_open_row(cx),
+            CommandId::HideActivityItems if self.activity_open(cx) => self.activity_close_row(cx),
+            CommandId::RevealActivityItem if self.activity_open(cx) => self.activity_reveal(window, cx),
+            CommandId::ShowActivityItems | CommandId::HideActivityItems | CommandId::RevealActivityItem => {}
             CommandId::RemoveFromSidebar
             | CommandId::MoveFavoriteUp
             | CommandId::MoveFavoriteDown
@@ -4362,6 +4369,22 @@ impl Render for CrowWindow {
             .on_action(cx.listener(|this, _: &crate::actions::ToggleActivity, window, cx| {
                 this.toggle_activity(window, cx);
             }))
+            // The menu and palette reach Activity's rows from wherever focus is.
+            .on_action(cx.listener(|this, _: &crate::actions::ShowActivityItems, _, cx| {
+                if this.activity_open(cx) {
+                    this.activity_open_row(cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &crate::actions::HideActivityItems, _, cx| {
+                if this.activity_open(cx) {
+                    this.activity_close_row(cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &crate::actions::RevealActivityItem, window, cx| {
+                if this.activity_open(cx) {
+                    this.activity_reveal(window, cx);
+                }
+            }))
             .size_full()
             .flex()
             .flex_col()
@@ -4700,6 +4723,7 @@ fn missing_focus_violation(focus_required: bool) -> Option<crate::fuzz::Violatio
     focus_required.then(|| crate::fuzz::Violation::new("focus", "nothing is focused"))
 }
 
+mod activity_rows;
 pub(crate) mod batch_rename;
 pub(crate) mod column_picker;
 pub(crate) mod git_review;

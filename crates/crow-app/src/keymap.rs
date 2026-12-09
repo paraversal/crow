@@ -190,7 +190,7 @@ pub struct Conflict {
 /// Whether two predicates can both hold in one of the real focus stacks.
 fn overlap(a: Option<&Rc<KeyBindingContextPredicate>>, b: Option<&Rc<KeyBindingContextPredicate>>) -> bool {
     use crate::keys::context_stack;
-    const SCOPES: [KeyScope; 13] = [
+    const SCOPES: [KeyScope; 14] = [
         KeyScope::Window,
         KeyScope::List,
         KeyScope::Columns,
@@ -201,6 +201,7 @@ fn overlap(a: Option<&Rc<KeyBindingContextPredicate>>, b: Option<&Rc<KeyBindingC
         KeyScope::PathBar,
         KeyScope::Search,
         KeyScope::SearchResults,
+        KeyScope::Activity,
         KeyScope::Palette,
         KeyScope::ThemePicker,
         KeyScope::Sheet,

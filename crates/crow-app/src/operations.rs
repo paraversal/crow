@@ -1287,7 +1287,6 @@ pub struct Blocked {
     /// "{label} ({HH:MM})" of the later entry that removed the item.
     pub by: Option<String>,
     /// That entry deleted the item permanently (rather than trashing it).
-    #[allow(dead_code)]
     pub deleted: bool,
 }
 

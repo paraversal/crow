@@ -123,6 +123,12 @@ actions!(
         Redo,
         CancelOperation,
         ToggleActivity,
+        /// Activity: open the History row under the cursor to list its items.
+        ShowActivityItems,
+        /// Activity: close the open row (from an item, go back to its row).
+        HideActivityItems,
+        /// Activity: show the item's current copy in Crow (its folder, or the Trash).
+        RevealActivityItem,
         /// The toolbar's folder menu: the folder's whole context menu, and its toolbar pins.
         ShowFolderMenu,
         // Sheets (conflicts, confirmations)
@@ -295,6 +301,13 @@ pub fn finder_keymap() -> Vec<KeyBinding> {
         KeyBinding::new("cmd-shift-z", Redo, Some("Crow")),
         KeyBinding::new("escape", CancelOperation, Some("Crow")),
         KeyBinding::new("cmd-alt-l", ToggleActivity, Some("Crow")),
+        // Activity rows: ↑/↓ walk rows and the items of open ones like a Finder outline.
+        KeyBinding::new("up", MoveUp, Some("Activity")),
+        KeyBinding::new("down", MoveDown, Some("Activity")),
+        KeyBinding::new("right", ShowActivityItems, Some("Activity")),
+        KeyBinding::new("left", HideActivityItems, Some("Activity")),
+        KeyBinding::new("space", QuickLook, Some("Activity")),
+        KeyBinding::new("cmd-r", RevealActivityItem, Some("Activity")),
         KeyBinding::new("ctrl-cmd-m", ShowFolderMenu, Some("Crow")),
         KeyBinding::new("enter", SheetConfirm, Some("Sheet")),
         KeyBinding::new("escape", SheetCancel, Some("Sheet")),
@@ -467,6 +480,10 @@ pub fn vim_keymap() -> Vec<KeyBinding> {
         KeyBinding::new("j", MoveDown, Some("ThemePicker && vim")),
         KeyBinding::new("k", MoveUp, Some("ThemePicker && vim")),
         // No j/k in the palette: its input always has focus, and plain letters must type.
+        KeyBinding::new("j", MoveDown, Some("Activity && vim")),
+        KeyBinding::new("k", MoveUp, Some("Activity && vim")),
+        KeyBinding::new("l", ShowActivityItems, Some("Activity && vim")),
+        KeyBinding::new("h", HideActivityItems, Some("Activity && vim")),
         KeyBinding::new("j", MoveDown, Some("SearchResults && vim")),
         KeyBinding::new("k", MoveUp, Some("SearchResults && vim")),
     ]

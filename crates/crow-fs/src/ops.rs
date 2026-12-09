@@ -238,6 +238,8 @@ pub struct RecordItem {
     pub was: Option<PathBuf>,
     /// Where the operation left it (None for a permanent delete).
     pub now: Option<PathBuf>,
+    /// `was` is a copy in a Trash folder (an undone Trash that put it back).
+    pub was_in_trash: bool,
     /// `now` is a copy in a Trash folder.
     pub in_trash: bool,
     /// The item was replaced by the operation and went to the Trash; it is not what
@@ -326,6 +328,7 @@ impl Record {
                 Step::Created(path, identity) => items.push(RecordItem {
                     was: None,
                     now: Some(path.clone()),
+                    was_in_trash: true,
                     in_trash: false,
                     replaced: false,
                     identity: identity.clone(),
@@ -333,6 +336,7 @@ impl Record {
                 Step::Moved { from, to, identity } => items.push(RecordItem {
                     was: Some(from.clone()),
                     now: Some(to.clone()),
+                    was_in_trash: false,
                     in_trash: false,
                     replaced: false,
                     identity: identity.clone(),
@@ -341,6 +345,7 @@ impl Record {
                     let item = RecordItem {
                         was: Some(original.clone()),
                         now: Some(trashed.clone()),
+                        was_in_trash: false,
                         in_trash: true,
                         replaced: has_others,
                         identity: identity.clone(),
@@ -350,6 +355,7 @@ impl Record {
                 Step::Restored { original, trashed, identity } => items.push(RecordItem {
                     was: Some(trashed.clone()),
                     now: Some(original.clone()),
+                    was_in_trash: false,
                     in_trash: false,
                     replaced: false,
                     identity: identity.clone(),
@@ -357,6 +363,7 @@ impl Record {
                 Step::BatchRenamed { moves } => items.extend(moves.iter().map(|entry| RecordItem {
                     was: Some(entry.source.clone()),
                     now: Some(entry.target.clone()),
+                    was_in_trash: false,
                     in_trash: false,
                     replaced: false,
                     identity: Some(entry.identity.clone()),
@@ -364,6 +371,7 @@ impl Record {
                 Step::Deleted(path) => items.push(RecordItem {
                     was: Some(path.clone()),
                     now: None,
+                    was_in_trash: false,
                     in_trash: false,
                     replaced: false,
                     identity: None,

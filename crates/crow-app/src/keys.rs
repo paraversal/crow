@@ -24,6 +24,8 @@ pub enum KeyScope {
     PathBar,
     Search,
     SearchResults,
+    /// The Activity list in the right sidebar.
+    Activity,
     Palette,
     ThemePicker,
     Sheet,
@@ -63,6 +65,7 @@ pub fn context_stack(scope: KeyScope, layer: KeymapLayer) -> Vec<KeyContext> {
         KeyScope::SearchResults => {
             vec![context("Crow"), context("Search"), context(if vim { "SearchResults vim" } else { "SearchResults" })]
         }
+        KeyScope::Activity => vec![context("Crow"), context(if vim { "Activity vim" } else { "Activity" })],
         KeyScope::Palette => vec![
             context("Crow"),
             context(if vim { "Sheet Palette vim" } else { "Sheet Palette" }),
@@ -451,6 +454,9 @@ mod tests {
                 (CommandId::ShowThemePicker, "⌥⌘T"),
                 (CommandId::OpenSettings, "⌘,"),
                 (CommandId::ToggleActivity, "⌥⌘L"),
+                (CommandId::ShowActivityItems, "→"),
+                (CommandId::HideActivityItems, "←"),
+                (CommandId::RevealActivityItem, "⌘R"),
                 (CommandId::ShowFolderMenu, "⌃⌘M"),
                 (CommandId::RemoveFromSidebar, "⌘⌫"),
                 (CommandId::MoveFavoriteUp, "⌥⌘↑"),

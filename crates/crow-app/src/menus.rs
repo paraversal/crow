@@ -391,13 +391,25 @@ mod tests {
                 "Show Git Diff",
                 "Calculate Folder Sizes",
                 "Show Activity",
+                "Show Activity Items",
+                "Hide Activity Items",
                 "Show Folder Menu",
                 "Theme…",
             ]
         );
         assert_eq!(
             by_name("Go"),
-            ["Back", "Forward", "Enclosing Folder", "—", "Go to…", "Go to Folder…", "Edit Path", "Reveal Result"]
+            [
+                "Back",
+                "Forward",
+                "Enclosing Folder",
+                "—",
+                "Go to…",
+                "Go to Folder…",
+                "Edit Path",
+                "Reveal Result",
+                "Reveal Activity Item"
+            ]
         );
         assert_eq!(
             by_name("Crow"),
