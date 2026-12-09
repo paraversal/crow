@@ -231,6 +231,43 @@ pub enum Step {
     BatchRenamed { moves: Vec<BatchRenameEntry> },
 }
 
+/// One item a record is about, for the History row's open body.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecordItem {
+    /// Where the item was before the operation (None for a created item).
+    pub was: Option<PathBuf>,
+    /// Where the operation left it (None for a permanent delete).
+    pub now: Option<PathBuf>,
+    /// `now` is a copy in a Trash folder.
+    pub in_trash: bool,
+    /// The item was replaced by the operation and went to the Trash; it is not what
+    /// the row is about.
+    pub replaced: bool,
+    pub identity: Option<FileIdentity>,
+}
+
+/// How an item on disk compares with the identity recorded for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ItemState {
+    Same,
+    Changed,
+    Gone,
+}
+
+/// A no-follow check of `path` against `expected`: `same_after_rename` for a Trash
+/// copy, `same_object` otherwise. A missing identity is `Changed`.
+pub fn check_item(path: &Path, expected: &Option<FileIdentity>, in_trash: bool) -> io::Result<ItemState> {
+    let now = match identity(path) {
+        Ok(now) => now,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(ItemState::Gone),
+        Err(e) => return Err(e),
+    };
+    let same = expected
+        .as_ref()
+        .is_some_and(|expected| if in_trash { expected.same_after_rename(&now) } else { expected.same_object(&now) });
+    Ok(if same { ItemState::Same } else { ItemState::Changed })
+}
+
 /// What an operation did, for the activity log and undo.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Record {
@@ -275,6 +312,66 @@ impl Record {
         let size = (!items.is_empty() && items.iter().all(|i| i.kind == EntryKind::File))
             .then(|| items.iter().map(|i| i.size).sum());
         (size, items.iter().map(|i| i.mtime).max())
+    }
+
+    /// The items the record is about, in step order, then the copies it replaced
+    /// (a Trash step in a record with other steps).
+    pub fn items(&self) -> Vec<RecordItem> {
+        let has_others =
+            self.steps.iter().any(|s| matches!(s, Step::Created(..) | Step::Moved { .. } | Step::Restored { .. }));
+        let mut items = Vec::new();
+        let mut replaced = Vec::new();
+        for step in &self.steps {
+            match step {
+                Step::Created(path, identity) => items.push(RecordItem {
+                    was: None,
+                    now: Some(path.clone()),
+                    in_trash: false,
+                    replaced: false,
+                    identity: identity.clone(),
+                }),
+                Step::Moved { from, to, identity } => items.push(RecordItem {
+                    was: Some(from.clone()),
+                    now: Some(to.clone()),
+                    in_trash: false,
+                    replaced: false,
+                    identity: identity.clone(),
+                }),
+                Step::Trashed { original, trashed, identity } => {
+                    let item = RecordItem {
+                        was: Some(original.clone()),
+                        now: Some(trashed.clone()),
+                        in_trash: true,
+                        replaced: has_others,
+                        identity: identity.clone(),
+                    };
+                    if has_others { replaced.push(item) } else { items.push(item) }
+                }
+                Step::Restored { original, trashed, identity } => items.push(RecordItem {
+                    was: Some(trashed.clone()),
+                    now: Some(original.clone()),
+                    in_trash: false,
+                    replaced: false,
+                    identity: identity.clone(),
+                }),
+                Step::BatchRenamed { moves } => items.extend(moves.iter().map(|entry| RecordItem {
+                    was: Some(entry.source.clone()),
+                    now: Some(entry.target.clone()),
+                    in_trash: false,
+                    replaced: false,
+                    identity: Some(entry.identity.clone()),
+                })),
+                Step::Deleted(path) => items.push(RecordItem {
+                    was: Some(path.clone()),
+                    now: None,
+                    in_trash: false,
+                    replaced: false,
+                    identity: None,
+                }),
+            }
+        }
+        items.extend(replaced);
+        items
     }
 
     /// The items the operation produced (to select them afterwards).
@@ -1065,16 +1162,10 @@ enum Match {
 /// left to the caller (it has its own message); a step recorded without an identity
 /// cannot be vouched for, so it refuses too.
 fn verify(path: &Path, expected: &Option<FileIdentity>, how: Match) -> Result<(), OpError> {
-    let now = match identity(path) {
-        Ok(now) => now,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(io_err(path)(e)),
-    };
-    let same = expected.as_ref().is_some_and(|expected| match how {
-        Match::Object => expected.same_object(&now),
-        Match::AfterRename => expected.same_after_rename(&now),
-    });
-    if same { Ok(()) } else { Err(OpError::Changed(path.to_path_buf())) }
+    match check_item(path, expected, matches!(how, Match::AfterRename)).map_err(io_err(path))? {
+        ItemState::Gone | ItemState::Same => Ok(()),
+        ItemState::Changed => Err(OpError::Changed(path.to_path_buf())),
+    }
 }
 
 /// Reverse `record`, newest step first. Returns the record of the reversal (undoing

@@ -1279,6 +1279,50 @@ pub fn stop_label(cx: &App) -> String {
 /// Old path → new path for the items an undo or redo renamed.
 pub type RenameMap = std::collections::HashMap<PathBuf, PathBuf>;
 
+/// Why an older entry's items can't be found where its record says: the error and
+/// the later entry that trashed or deleted one.
+#[derive(Debug)]
+pub struct Blocked {
+    pub error: ops::OpError,
+    /// "{label} ({HH:MM})" of the later entry that removed the item.
+    pub by: Option<String>,
+    /// That entry deleted the item permanently (rather than trashing it).
+    #[allow(dead_code)]
+    pub deleted: bool,
+}
+
+impl Blocked {
+    /// The status-line text an undo shows.
+    pub fn undo_message(&self) -> String {
+        match (&self.error, &self.by) {
+            (ops::OpError::NotFound(path), Some(label)) => {
+                let name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into());
+                format!("“{name}” is gone: {label} removed it. Undo that first.")
+            }
+            _ => self.error.to_string(),
+        }
+    }
+}
+
+/// Log entry `index`'s record with its paths followed through the moves and renames
+/// of the later entries that weren't undone: where its items are now. Memory only.
+pub fn current_record(index: usize, ops: &Operations) -> Result<Arc<Record>, Blocked> {
+    let Some(entry) = ops.log.get(index) else {
+        return Err(Blocked { error: ops::OpError::NotUndoable, by: None, deleted: false });
+    };
+    let later = || ops.log[index + 1..].iter().filter(|e| !e.undone);
+    entry.record.forwarded_blaming(later().map(|e| e.record.as_ref())).map(Arc::new).map_err(|(error, blame)| {
+        // An item a later entry trashed: name that entry, so the user knows what to undo first.
+        let blocking = blame.and_then(|position| later().nth(position));
+        let by = blocking.map(|e| {
+            let when: chrono::DateTime<chrono::Local> = e.at.into();
+            format!("{} ({})", crate::style::display_text(&e.record.label), when.format("%H:%M"))
+        });
+        let deleted = blocking.is_some_and(|e| e.record.steps.iter().any(|s| matches!(s, ops::Step::Deleted(_))));
+        Blocked { error, by, deleted }
+    })
+}
+
 /// Undo log entry `index` (the newest by default). Undo checks the disk first and
 /// refuses rather than overwrite anything that changed since.
 pub fn undo(index: Option<usize>, cx: &mut App, on_done: impl FnOnce(Vec<PathBuf>, RenameMap, &mut App) + 'static) {
@@ -1290,28 +1334,14 @@ pub fn undo(index: Option<usize>, cx: &mut App, on_done: impl FnOnce(Vec<PathBuf
             return;
         }
         let Some(index) = index.or_else(|| ops.undo_stack.last().copied()) else { return };
-        let Some(entry) = ops.log.get(index).filter(|e| !e.undone && e.record.is_undoable()) else { return };
+        if !ops.log.get(index).is_some_and(|e| !e.undone && e.record.is_undoable()) {
+            return;
+        }
         // An older entry's items may have been renamed or moved since: follow them.
-        let later = ops.log[index + 1..].iter().filter(|e| !e.undone).map(|e| e.record.as_ref());
-        match entry.record.forwarded_blaming(later) {
-            Ok(record) => (index, Arc::new(record), ops.trash.clone()),
-            Err((e, blame)) => {
-                // An item a later entry trashed: name that entry, so the user knows what to undo first.
-                let blocking = blame.and_then(|position| {
-                    ops.log[index + 1..].iter().filter(|e| !e.undone).nth(position).map(|e| {
-                        let when: chrono::DateTime<chrono::Local> = e.at.into();
-                        format!("{} ({})", crate::style::display_text(&e.record.label), when.format("%H:%M"))
-                    })
-                });
-                let text = match (&e, blocking) {
-                    (ops::OpError::NotFound(path), Some(label)) => {
-                        let name =
-                            path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into());
-                        format!("“{name}” is gone: {label} removed it. Undo that first.")
-                    }
-                    _ => e.to_string(),
-                };
-                message(text, true, cx);
+        match current_record(index, ops) {
+            Ok(record) => (index, record, ops.trash.clone()),
+            Err(blocked) => {
+                message(blocked.undo_message(), true, cx);
                 cx.refresh_windows();
                 return;
             }

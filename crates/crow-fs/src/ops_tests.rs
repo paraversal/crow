@@ -2326,3 +2326,106 @@ fn undoing_an_older_creation_follows_a_later_cross_volume_move() {
     let forwarded = created.record.forwarded([&moved.record]).unwrap();
     assert!(matches!(undo(&forwarded, &f.trash), Err(OpError::Changed(_))));
 }
+
+fn id_of(path: &Path) -> Option<FileIdentity> {
+    FileIdentity::of(path).ok()
+}
+
+#[test]
+fn a_record_lists_its_items_for_every_step_kind() {
+    let p = |s: &str| PathBuf::from(s);
+    let record = Record {
+        label: "x".into(),
+        steps: vec![
+            Step::Created(p("/a/new"), None),
+            Step::Moved { from: p("/a/from"), to: p("/b/to"), identity: None },
+            Step::Trashed { original: p("/a/old"), trashed: p("/t/old"), identity: None },
+            Step::Restored { original: p("/a/back"), trashed: p("/t/back"), identity: None },
+            Step::Deleted(p("/a/gone")),
+        ],
+    };
+    let items = record.items();
+    let shape: Vec<_> = items
+        .iter()
+        .map(|i| (i.was.as_deref().map(Path::to_owned), i.now.as_deref().map(Path::to_owned), i.in_trash, i.replaced))
+        .collect();
+    assert_eq!(
+        shape,
+        vec![
+            (None, Some(p("/a/new")), false, false),
+            (Some(p("/a/from")), Some(p("/b/to")), false, false),
+            (Some(p("/t/back")), Some(p("/a/back")), false, false),
+            (Some(p("/a/gone")), None, false, false),
+            // The Trash step in a record with other steps is a replaced copy, listed last.
+            (Some(p("/a/old")), Some(p("/t/old")), true, true),
+        ]
+    );
+
+    // A plain Trash is the row's own item.
+    let trash = Record {
+        label: "x".into(),
+        steps: vec![Step::Trashed { original: p("/a/o"), trashed: p("/t/o"), identity: None }],
+    };
+    assert!(trash.items().iter().all(|i| i.in_trash && !i.replaced));
+}
+
+#[test]
+fn a_batch_rename_lists_one_item_per_entry() {
+    let f = Fixture::new("items-batch");
+    let a = f.file("a", "1");
+    let b = f.file("b", "22");
+    let entry = |source: &Path, target: &str| BatchRenameEntry {
+        source: source.to_path_buf(),
+        target: f.path(target),
+        identity: id_of(source).unwrap(),
+    };
+    let record = Record {
+        label: "Rename".into(),
+        steps: vec![Step::BatchRenamed { moves: vec![entry(&a, "a2"), entry(&b, "b2")] }],
+    };
+    let items = record.items();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[1].was.as_deref(), Some(b.as_path()));
+    assert_eq!(items[1].now.as_deref(), Some(f.path("b2").as_path()));
+    assert!(items[1].identity.is_some());
+}
+
+#[test]
+fn trash_with_a_replace_lists_the_new_item_first() {
+    let f = Fixture::new("items-replace");
+    let dest = f.dir("dest");
+    f.file("dest/a", "old");
+    let src = f.file("a", "new");
+    let moved = f.run_with(
+        Request::Move { paths: paths(vec![src]), into: dest.clone() },
+        &HashMap::from([(dest.join("a"), Resolution::Replace)]),
+    );
+    ok(&moved);
+    let items = moved.record.items();
+    assert_eq!(items.len(), 2);
+    assert!(!items[0].replaced && items[0].now.as_deref() == Some(dest.join("a").as_path()));
+    assert!(items[1].replaced && items[1].in_trash);
+}
+
+#[test]
+fn check_item_tells_same_changed_and_gone() {
+    let f = Fixture::new("check-item");
+    let a = f.file("a", "hello");
+    let id = id_of(&a);
+    assert_eq!(check_item(&a, &id, false).unwrap(), ItemState::Same);
+    // Edited in place: still the object, so not a Trash copy's concern.
+    std::fs::write(&a, "hello, edited").unwrap();
+    assert_eq!(check_item(&a, &id, false).unwrap(), ItemState::Same);
+    // In the Trash, an edit (size and mtime) counts as a change.
+    assert_eq!(check_item(&a, &id, true).unwrap(), ItemState::Changed);
+    // No identity recorded: cannot be vouched for.
+    assert_eq!(check_item(&a, &None, false).unwrap(), ItemState::Changed);
+    // Replaced by another file at the same path.
+    let id = id_of(&a);
+    let other = f.file("other", "x");
+    std::fs::remove_file(&a).unwrap();
+    std::fs::rename(&other, &a).unwrap();
+    assert_eq!(check_item(&a, &id, false).unwrap(), ItemState::Changed);
+    std::fs::remove_file(&a).unwrap();
+    assert_eq!(check_item(&a, &id, false).unwrap(), ItemState::Gone);
+}
