@@ -1359,7 +1359,7 @@ fn label_line(label: &str, history: Option<usize>) -> gpui::Div {
 /// The newest 50 log entries.
 pub(super) fn history_rows(log: &[operations::LogEntry]) -> Vec<HistoryLine> {
     use crow_core::activity::{HistoryRow, Tell};
-    let shown: Vec<_> = log.iter().enumerate().rev().take(50).collect();
+    let shown: Vec<_> = log.iter().enumerate().rev().take(super::activity_rows::MAX_ROWS).collect();
     let names = crow_core::activity::folder_names(shown.iter().flat_map(|(_, e)| {
         // "3 folders" names none of them.
         let from = (e.places.from.len() == 1).then(|| e.places.from[0].as_path());

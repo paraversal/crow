@@ -22319,7 +22319,7 @@ fn a_long_label_keeps_its_end_and_same_named_folders_differ(cx: &mut TestAppCont
 
 // ----- Activity: open a row (history-clarity H3) -----
 
-use super::activity_rows::{ActivityCursor, Now, Peek, item_lines};
+use super::activity_rows::{ActivityCursor, Peek, item_lines};
 
 fn trash_named(view: &Entity<CrowWindow>, cx: &mut VisualTestContext, root: &Path, name: &str, text: &str) {
     std::fs::write(root.join(name), text).unwrap();
@@ -22640,5 +22640,68 @@ fn an_odd_long_name_renders_in_an_open_row(cx: &mut TestAppContext) {
     let panel = cx.debug_bounds("activity").expect("Activity is open");
     let item = cx.debug_bounds("activity-item-0-0").expect("the item is drawn");
     assert!(item.right() <= panel.right(), "the long name ellipsizes: {item:?} {panel:?}");
-    let _ = Now::Same;
+}
+
+#[gpui::test]
+fn the_buttons_landing_moves_nothing_below(cx: &mut TestAppContext) {
+    let root = fixture("activity-open-reserve");
+    let (view, mut cx) = open(cx, &root);
+    trash_named(&view, &mut cx, &root, "a.txt", "a");
+    trash_named(&view, &mut cx, &root, "b.txt", "b");
+    cx.simulate_keystrokes("cmd-alt-l");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("down right");
+    settle_rows(&view, &mut cx);
+    cx.run_until_parked();
+    let below = |cx: &mut VisualTestContext| {
+        cx.debug_bounds("activity-label-end-0").unwrap().origin - cx.debug_bounds("activity").unwrap().origin
+    };
+    let with_buttons = below(&mut cx);
+    assert!(cx.debug_bounds("activity-ql-65536").is_some());
+    // The same row while its check is still running: the buttons' place is held.
+    view.update(&mut cx, |w, cx| {
+        w.activity_rows.details.get_mut(&1).unwrap().items[0].now = None;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("activity-ql-65536").is_none(), "no buttons before the check");
+    assert_eq!(below(&mut cx), with_buttons, "the row below stays put");
+}
+
+#[gpui::test]
+fn vim_keys_walk_open_and_close_activity_rows(cx: &mut TestAppContext) {
+    let root = fixture("activity-open-vim");
+    let (view, mut cx) = open(cx, &root);
+    use_vim(&view, &mut cx);
+    trash_named(&view, &mut cx, &root, "a.txt", "a");
+    trash_named(&view, &mut cx, &root, "b.txt", "b");
+    cx.simulate_keystrokes("cmd-alt-l");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("j l");
+    settle_rows(&view, &mut cx);
+    assert_eq!(rows_state(&view, &cx), (vec![1], Some(ActivityCursor::Row(1))), "j picks the newest row, l opens it");
+    cx.simulate_keystrokes("j");
+    assert_eq!(rows_state(&view, &cx).1, Some(ActivityCursor::Item(1, 0)), "j walks into the open row");
+    cx.simulate_keystrokes("k h");
+    assert_eq!(rows_state(&view, &cx), (vec![], Some(ActivityCursor::Row(1))), "k back to the row, h closes it");
+}
+
+#[gpui::test]
+fn the_chevron_opens_and_closes_a_row_by_mouse(cx: &mut TestAppContext) {
+    let root = fixture("activity-open-click");
+    let (view, mut cx) = open(cx, &root);
+    trash_named(&view, &mut cx, &root, "a.txt", "a");
+    cx.simulate_keystrokes("cmd-alt-l");
+    cx.run_until_parked();
+    let chevron = cx.debug_bounds("activity-disclose-0").expect("every row has a chevron");
+    cx.simulate_click(chevron.center(), gpui::Modifiers::default());
+    settle_rows(&view, &mut cx);
+    cx.run_until_parked();
+    assert_eq!(rows_state(&view, &cx), (vec![0], Some(ActivityCursor::Row(0))), "a click opens the row");
+    assert!(cx.debug_bounds("activity-show-0").is_some());
+    let chevron = cx.debug_bounds("activity-disclose-0").unwrap();
+    cx.simulate_click(chevron.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
+    assert_eq!(rows_state(&view, &cx).0, Vec::<usize>::new(), "a second click closes it");
+    assert!(cx.debug_bounds("activity-body-0").is_none());
 }

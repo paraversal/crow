@@ -435,6 +435,9 @@ impl CrowWindow {
     }
 }
 
+/// The height of an item's button row (a pill's), held while its check runs.
+const BUTTON_ROW: gpui::Pixels = px(22.);
+
 /// Activity's button builder: id, label, primary, context.
 pub(super) type Pill<'a> =
     dyn FnMut((&'static str, u64), &str, bool, &Context<CrowWindow>) -> gpui::Stateful<gpui::Div> + 'a;
@@ -501,10 +504,10 @@ pub(super) fn render_row_body(
                 .on_click(cx.listener(move |this, _, window, cx| this.quick_look_path(&for_look, window, cx)));
             let reveal = pill(("activity-show", key), show, false, cx)
                 .on_click(cx.listener(move |this, _, window, cx| this.reveal_path(path.clone(), window, cx)));
-            div().flex().gap_2().child(quick).child(reveal)
+            div().h(BUTTON_ROW).flex().items_center().gap_2().child(quick).child(reveal)
         });
-        // The buttons' height is kept while the check runs, so they appearing moves nothing.
-        let reserve = (usable && item.now.is_none()).then(|| div().h(px(20.)));
+        // The buttons' height is kept while the check runs, so their appearing moves nothing.
+        let reserve = (usable && item.now.is_none()).then(|| div().h(BUTTON_ROW));
         let line = |text: String| {
             div().overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(px(11.)).text_color(muted).child(text)
         };
