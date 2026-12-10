@@ -24088,6 +24088,31 @@ fn rows_show_tag_colours_and_follow_a_change_and_its_undo(cx: &mut TestAppContex
 }
 
 #[gpui::test]
+fn tags_sheet_keeps_the_cursor_line_in_view(cx: &mut TestAppContext) {
+    use crow_fs::tags::Tag;
+    let root = fixture("tags-scroll");
+    let many: Vec<Tag> = (0..12).map(|i| Tag::new(format!("Project {i:02}"), 0)).collect();
+    crow_fs::tags::write(&root.join("notes.txt"), &many).unwrap();
+    let (view, mut cx) = open(cx, &root);
+    cx.simulate_keystrokes("down down");
+    assert_eq!(selected_names(&view, &cx), ["notes.txt"]);
+    pane(&view, &cx).update_in(&mut cx, |p, window, cx| p.run_command(CommandId::EditTags, window, cx));
+    cx.run_until_parked();
+    let count = view.read_with(&cx, |w, _| w.tag_editor_lines()).expect("open").len();
+    assert!(count > 12, "more lines than the list shows at once");
+    cx.simulate_keystrokes("down");
+    for _ in 1..count {
+        cx.simulate_keystrokes("down");
+    }
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+    let last = cx.debug_bounds(format!("tag-line-{}", count - 1).leak()).expect("the last line is drawn");
+    let buttons = cx.debug_bounds("tag-editor-cancel").expect("Cancel");
+    assert!(last.bottom() <= buttons.top(), "the cursor's line is scrolled into view: {last:?} vs {buttons:?}");
+}
+
+#[gpui::test]
 fn tags_sheet_moves_with_vim_keys_and_tab_reaches_cancel(cx: &mut TestAppContext) {
     let root = fixture("tags-vim");
     let (view, mut cx) = open(cx, &root);

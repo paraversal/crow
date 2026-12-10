@@ -12,7 +12,9 @@ use std::sync::Arc;
 
 use crow_core::tag_edit::{TagEdit, TagState};
 use crow_fs::ops::Request;
-use gpui::{Context, Entity, FocusHandle, FontWeight, IntoElement, Role, Subscription, Toggled, Window, div, px};
+use gpui::{
+    Context, Entity, FocusHandle, FontWeight, IntoElement, Role, ScrollHandle, Subscription, Toggled, Window, div, px,
+};
 
 use super::*;
 use crate::actions::{SheetCancel, SheetConfirm};
@@ -31,6 +33,8 @@ pub(super) struct TagEditor {
     /// Items whose tags couldn't be read (counted as having none).
     unreadable: usize,
     cursor: usize,
+    /// Keeps the cursor's line in view as the keys move it.
+    scroll: ScrollHandle,
     _subscription: Subscription,
 }
 
@@ -63,6 +67,7 @@ impl CrowWindow {
             edit: None,
             unreadable: 0,
             cursor: 0,
+            scroll: ScrollHandle::new(),
             _subscription: subscription,
         });
         let known = crate::tags::known_tags(&cx.global::<Ui>().tags);
@@ -119,6 +124,7 @@ impl CrowWindow {
         let Some(edit) = &mut editor.edit else { return };
         if let Some(line) = edit.add_typed(&text, crow_fs::tags::color_for(&text)) {
             editor.cursor = line;
+            editor.scroll.scroll_to_item(line);
         }
         input.update(cx, |input, cx| input.set_text("", window, cx));
         cx.notify();
@@ -176,6 +182,9 @@ impl CrowWindow {
                 self.toggle_tag_line(line, cx);
             }
             _ => return false,
+        }
+        if let Some(editor) = &self.tag_editor {
+            editor.scroll.scroll_to_item(editor.cursor);
         }
         cx.notify();
         true
@@ -339,6 +348,7 @@ impl CrowWindow {
                         .tab_stop(true)
                         .max_h(px(260.))
                         .overflow_y_scroll()
+                        .track_scroll(&editor.scroll)
                         .children(lines),
                 )
                 .children(unreadable)
@@ -363,13 +373,13 @@ impl CrowWindow {
         ))
     }
 
-    /// The lines as text for tests: "> " at the cursor, then the state mark.
     /// The items the open Tags… sheet edits.
     #[cfg(test)]
     pub(super) fn tag_editor_paths(&self) -> Option<Vec<PathBuf>> {
         self.tag_editor.as_ref().map(|editor| editor.paths.clone())
     }
 
+    /// The lines as text for tests: "> " at the cursor, then the state mark.
     #[cfg(test)]
     pub(super) fn tag_editor_lines(&self) -> Option<Vec<String>> {
         let editor = self.tag_editor.as_ref()?;
