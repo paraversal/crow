@@ -22947,3 +22947,44 @@ fn a_partial_redo_returns_what_it_redid_to_its_row(cx: &mut TestAppContext) {
     let rest = cx.read(|cx| cx.global::<Operations>().redo_stack_for_test());
     assert_eq!(rest, [("Undo Trash “c.txt”".to_owned(), 0)], "the rest stays on the redo stack");
 }
+
+/// E12: the palette's Quick Look acts where the keys were when it opened: on the
+/// Activity cursor when Activity had them, on the pane's selection otherwise.
+#[gpui::test]
+fn the_palettes_quick_look_follows_the_focus_it_opened_from(cx: &mut TestAppContext) {
+    use crate::effects::Call;
+    let root = fixture("palette-quick-look-activity");
+    let (view, mut cx) = open(cx, &root);
+    trash_named(&view, &mut cx, &root, "a.txt", "a");
+    let copy = cx.read(|cx| cx.global::<Operations>().log[0].record.items()[0].now.clone().unwrap());
+    click_selector(&mut cx, "row-notes.txt");
+    cx.simulate_keystrokes("cmd-alt-l");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("down");
+    assert_eq!(rows_state(&view, &cx).1, Some(ActivityCursor::Row(0)));
+    effect_calls(&mut cx);
+    cx.simulate_keystrokes("cmd-k");
+    cx.simulate_input(">quick look");
+    settle(&view, &mut cx);
+    cx.simulate_keystrokes("enter");
+    pump(&mut cx);
+    let calls = effect_calls(&mut cx);
+    assert!(calls.contains(&Call::ToggleQuickLook(copy.clone())), "the Activity item: {calls:?}");
+    assert!(!calls.contains(&Call::ToggleQuickLook(root.join("notes.txt"))), "{calls:?}");
+    assert!(view.read_with(&cx, |w, cx| w.activity_open(cx)));
+
+    // From the pane, it is the pane's selection.
+    let pane_focus = view.read_with(&cx, |w, cx| w.pane().read(cx).focus_handle().clone());
+    cx.update(|window, cx| window.focus(&pane_focus, cx));
+    cx.run_until_parked();
+    assert!(!cx.update(|window, cx| view.read(cx).activity_owns_focus(window, cx)));
+    effect_calls(&mut cx);
+    cx.simulate_keystrokes("cmd-k");
+    cx.simulate_input(">quick look");
+    settle(&view, &mut cx);
+    cx.simulate_keystrokes("enter");
+    pump(&mut cx);
+    let calls = effect_calls(&mut cx);
+    assert!(calls.contains(&Call::ToggleQuickLook(root.join("notes.txt"))), "the pane's selection: {calls:?}");
+    assert!(!calls.contains(&Call::ToggleQuickLook(copy)), "{calls:?}");
+}

@@ -55,6 +55,8 @@ pub(super) struct Palette {
     /// The file surface that opened the palette, so a plugin command can
     /// restore its focus and revalidate the same scope/selection.
     plugin_context: Option<crate::plugins::FileCommandContext>,
+    /// Activity had the keys when the palette opened: Quick Look goes to its cursor.
+    from_activity: bool,
     _subscription: Subscription,
 }
 
@@ -295,6 +297,7 @@ impl CrowWindow {
             TextInputEvent::CompletionRequested => this.complete_palette(window, cx),
         });
         let plugin_context = crate::plugins::current_command_context(cx);
+        let from_activity = self.activity_owns_focus(window, cx);
         let focus = input.read(cx).focus_handle(cx);
         window.focus(&focus, cx);
         self.palette = Some(Palette {
@@ -311,6 +314,7 @@ impl CrowWindow {
             file_narrow: None,
             scroll: ScrollHandle::new(),
             plugin_context,
+            from_activity,
             _subscription: subscription,
         });
         // The current folder's files and hidden subfolders arrive in the
@@ -632,9 +636,18 @@ impl CrowWindow {
         // Typing a whole path for a folder the palette already offers is the slow way.
         let path_mode = palette.path.is_some();
         let plugin_context = palette.plugin_context.clone();
+        let from_activity = palette.from_activity;
         retire!(self, cx, palette);
         self.focus_center(window, cx);
         match item {
+            // Quick Look acts where the keys were, as Space does: on the Activity cursor.
+            Some(Item::Command { command, .. })
+                if command.id == palette::CommandId::QuickLook && from_activity && self.activity_open(cx) =>
+            {
+                window.focus(&self.activity_focus, cx);
+                self.activity_quick_look(window, cx);
+                ui::record_command(command.id, cx);
+            }
             Some(Item::Command { command, .. }) => {
                 self.run_command(command.id, window, cx);
                 ui::record_command(command.id, cx);
