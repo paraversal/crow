@@ -24033,3 +24033,47 @@ fn tags_from_a_search_result_menu_edits_the_result(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_eq!(view.read_with(&cx, |w, _| w.tag_editor_paths()), Some(vec![path]), "the result, not the folder's row");
 }
+
+/// Draw, let the row-tag reads land, and draw again.
+fn draw_with_tags(view: &Entity<CrowWindow>, cx: &mut VisualTestContext) {
+    for _ in 0..3 {
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        settle(view, cx);
+    }
+}
+
+#[gpui::test]
+fn rows_show_tag_colours_and_follow_a_change_and_its_undo(cx: &mut TestAppContext) {
+    use crow_fs::tags::{BLUE, RED, Tag};
+    let root = fixture("row-tag-dots");
+    crow_fs::tags::write(&root.join("beta"), &[Tag::new("Work", BLUE)]).unwrap();
+    let (view, mut cx) = open(cx, &root);
+    draw_with_tags(&view, &mut cx);
+    let colors = |cx: &mut VisualTestContext, name: &str| {
+        let path = root.join(name);
+        cx.read(|cx| crate::row_tags::colors(&path, cx).to_vec())
+    };
+    assert_eq!(colors(&mut cx, "beta"), [BLUE], "read for the row on screen");
+    assert!(cx.debug_bounds("row-tag-dots").is_some(), "beta's row draws its dot");
+    assert_eq!(colors(&mut cx, "notes.txt"), [] as [u8; 0]);
+
+    // Red on notes.txt through the colour row: its dot follows without a reload.
+    cx.simulate_keystrokes("down down");
+    let at = row_center(&mut cx, "row-notes.txt");
+    right_click(&mut cx, at);
+    let titles = last_menu_titles(&mut cx);
+    let row = titles.iter().position(|line| line.starts_with('●')).expect("the colour row");
+    let pane = pane(&view, &cx);
+    pane.update_in(&mut cx, |p, window, cx| p.choose_context_item(Some(crow_macos::submenu_index(row, 0)), window, cx));
+    settle(&view, &mut cx);
+    draw_with_tags(&view, &mut cx);
+    assert_eq!(colors(&mut cx, "notes.txt"), [RED]);
+
+    cx.simulate_keystrokes("cmd-z");
+    settle(&view, &mut cx);
+    draw_with_tags(&view, &mut cx);
+    assert_eq!(colors(&mut cx, "notes.txt"), [] as [u8; 0], "Undo takes the dot away");
+    assert_eq!(colors(&mut cx, "beta"), [BLUE], "other rows keep theirs");
+}

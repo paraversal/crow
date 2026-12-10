@@ -2533,19 +2533,23 @@ impl Render for Sidebar {
                 }
                 Row::Recent(_) => (None, Some(crate::icons::Glyph::Clock), None),
                 Row::ICloud(_) => (None, Some(crate::icons::Glyph::Cloud), None),
-                Row::PluginItem { row: item, .. } => (
-                    None,
-                    if matches!(item.destination, SectionDestination::Tag { .. }) {
-                        Some(crate::icons::Glyph::Tag)
-                    } else if path_less {
-                        // A saved query has no folder to ask Finder about.
-                        Some(crate::icons::Glyph::Folder)
-                    } else {
-                        // A project or another plugin folder.
-                        outline.then(outline_folder)
-                    },
-                    None,
-                ),
+                Row::PluginItem { row: item, .. } => {
+                    let tag = matches!(item.destination, SectionDestination::Tag { .. });
+                    (
+                        None,
+                        if tag {
+                            Some(crate::icons::Glyph::Tag)
+                        } else if path_less {
+                            // A saved query has no folder to ask Finder about.
+                            Some(crate::icons::Glyph::Folder)
+                        } else {
+                            // A project or another plugin folder.
+                            outline.then(outline_folder)
+                        },
+                        // A tag's glyph takes its Finder colour, when one is known.
+                        tag.then(|| crate::tags::tag_rgb(crow_fs::tags::color_for(&item.text), &theme)).flatten(),
+                    )
+                }
                 Row::Volume(volume) if outline => (
                     None,
                     Some(if volume.path == Path::new("/") {

@@ -310,6 +310,8 @@ pub struct SearchView {
     _subscription: Subscription,
     _ui_subscription: Subscription,
     _cloud_subscription: Option<Subscription>,
+    /// Repaints when the rows' tag colours are read.
+    _row_tags_subscription: Option<Subscription>,
     /// Repaint the band's focus ring when the field or the results take focus.
     _focus_subscriptions: Vec<Subscription>,
     /// Focus subscriptions need a window; attach once on the first render, so a
@@ -616,6 +618,8 @@ impl SearchView {
             }
             None => (0, None),
         };
+        let row_tags_subscription =
+            crate::row_tags::service(cx).map(|service| cx.observe(&service, |_, _, cx| cx.notify()));
         let predicates = if let Some(tag) = &tag {
             crow_search::Predicates { tags: vec![tag.as_str().to_owned()], ..Default::default() }
         } else {
@@ -705,6 +709,7 @@ impl SearchView {
             _subscription: subscription,
             _ui_subscription: ui_subscription,
             _cloud_subscription: cloud_subscription,
+            _row_tags_subscription: row_tags_subscription,
             _focus_subscriptions: Vec::new(),
             focus_attached: false,
             metadata_order_dirty: false,
@@ -3835,6 +3840,7 @@ impl SearchView {
             let service = service.0.clone();
             service.update(cx, |service, cx| service.observe((self.cloud_source, 0), &cloud_visible, cx));
         }
+        crate::row_tags::observe((self.cloud_source, 0), &cloud_visible, cx);
         let decoration_ids = crate::plugins::decoration_ids(cx);
         let has_decorations = !decoration_ids.is_empty();
         let plugin_scope = self.plugin_scope_key();
@@ -3875,7 +3881,13 @@ impl SearchView {
                     .then(|| color_alpha(theme.role("accent"), (flash * 0x40 as f32) as u8));
                 let selected = self.selection.contains(&row.path);
                 let on_selection = selected && focused;
-                let truncated = truncate_middle_parts(&row.name, name_room, px(13.), window);
+                let tag_colors: Arc<[u8]> = crate::row_tags::colors(&row.path, cx).into();
+                let truncated = truncate_middle_parts(
+                    &row.name,
+                    crate::row_tags::name_room(&tag_colors, name_room),
+                    px(13.),
+                    window,
+                );
                 let name_ranges: Vec<Range<usize>> = row
                     .name_ranges
                     .iter()
@@ -4075,6 +4087,7 @@ impl SearchView {
                                                     .when(presentation.dim, |name| name.italic())
                                                     .child(name),
                                             )
+                                            .children(crate::row_tags::dots(&tag_colors, theme))
                                             .children(cloud_status::badge(cloud, theme))
                                             .when(has_decorations, |cell| {
                                                 cell.child(

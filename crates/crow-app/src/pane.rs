@@ -647,6 +647,9 @@ impl Pane {
         if let Some(service) = thumbnail_service {
             service_subscriptions.push(cx.observe(&service, |_, _, cx| cx.notify()));
         }
+        if let Some(service) = crate::row_tags::service(cx) {
+            service_subscriptions.push(cx.observe(&service, |_, _, cx| cx.notify()));
+        }
         let mut pane = Self {
             history: History::new(Location::Folder(dir.clone())),
             saved_sessions: HashMap::new(),
@@ -997,6 +1000,8 @@ impl Pane {
     }
 
     fn observe_cloud(&mut self, source: CloudSource, paths: &[PathBuf], cx: &mut Context<Self>) {
+        // The same rows show their tag colours.
+        crate::row_tags::observe(source, paths, cx);
         if let Some(service) = cx.try_global::<CloudStatusService>() {
             let service = service.0.clone();
             service.update(cx, |service, cx| service.observe(source, paths, cx));
@@ -2380,6 +2385,11 @@ impl Pane {
             // The rows under the rectangle changed: indices from the old layout
             // must not select whatever moved into them.
             self.cancel_marquee(cx);
+        }
+        if matches!(event, FolderEvent::Loaded | FolderEvent::Changed | FolderEvent::WatcherApplied { .. }) {
+            // A tag change on disk arrives as a change to the item.
+            let dir = folder.read(cx).dir().to_path_buf();
+            crate::row_tags::invalidate_under(&dir, cx);
         }
         if matches!(event, FolderEvent::Loaded | FolderEvent::Changed)
             && let Some(service) = cx.try_global::<CloudStatusService>()
@@ -4855,7 +4865,8 @@ impl Pane {
                     - CELL_PADDING
                     - if has_decorations { 32.0 } else { 0.0 });
                 let cloud = self.cloud_status(&entry.path, cx).or(entry.dataless.then_some(CloudStatus::NotDownloaded));
-                let name_room = cloud_status::name_room(cloud, name_room);
+                let tag_colors: Arc<[u8]> = crate::row_tags::colors(&entry.path, cx).into();
+                let name_room = crate::row_tags::name_room(&tag_colors, cloud_status::name_room(cloud, name_room));
                 let name = truncate_middle_parts(&entry.name, name_room, font_size, window);
                 let ranges = folder.row_match(ix).map(|range| map_range(&name, range));
                 let expanded = folder.is_expanded(&entry.path, cx);
@@ -5096,6 +5107,7 @@ impl Pane {
                                             None => label,
                                         }
                                     })
+                                    .children(crate::row_tags::dots(&tag_colors, theme))
                                     .children(crate::cloud_status::badge(cloud, theme))
                                     .when(has_decorations, |cell| {
                                         cell.child(
@@ -5464,6 +5476,11 @@ impl Pane {
                         .children(
                             crate::cloud_status::badge(cloud, theme)
                                 .map(|badge| div().absolute().top(px(0.)).right(px(0.)).child(badge)),
+                        )
+                        // Tag colours in the opposite corner: the two-line name never reflows.
+                        .children(
+                            crate::row_tags::dots(crate::row_tags::colors(&entry.path, cx), theme)
+                                .map(|dots| div().absolute().bottom(px(0.)).right(px(0.)).child(dots)),
                         );
                     // The status badge sits in the tile's side margin, beside the icon box
                     // (never over it): a margin as wide as the tile leaves the icon.
@@ -5919,7 +5936,8 @@ impl Pane {
                 let cloud = self.cloud_status(&entry.path, cx).or(entry.dataless.then_some(CloudStatus::NotDownloaded));
                 let navigable = entry.is_dir && !entry.is_package();
                 let presentation = presentations.get(&entry.path).cloned().unwrap_or_default();
-                let mut room = cloud_status::name_room(cloud, name_room);
+                let tag_colors: Arc<[u8]> = crate::row_tags::colors(&entry.path, cx).into();
+                let mut room = crate::row_tags::name_room(&tag_colors, cloud_status::name_room(cloud, name_room));
                 if navigable {
                     room -= arrow_width + px(8.);
                 }
@@ -6127,6 +6145,7 @@ impl Pane {
                                     None => label,
                                 }
                             })
+                            .children(crate::row_tags::dots(&tag_colors, theme))
                             .children(crate::cloud_status::badge(cloud, theme))
                             .when_some(presentation.badge.clone(), |cell, text| {
                                 cell.child(
