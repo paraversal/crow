@@ -6030,7 +6030,7 @@ impl Pane {
                         &splitter_focus,
                         &theme,
                     ))
-                    .child(info_pane::tab_body(&self.info, body, cx)),
+                    .child(info_pane::tab_body(&self.info, body, None, cx)),
             );
         }
         strip

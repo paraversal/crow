@@ -744,7 +744,13 @@ pub fn tab_strip(info: &Entity<InfoPane>, theme: &Theme, cx: &mut App) -> gpui::
 
 /// The active tab owns the scroll view and its controls from the first frame.
 /// Fade its content through the pane background while the underline tracks the tab.
-pub fn tab_body(info: &Entity<InfoPane>, body: AnyElement, cx: &App) -> gpui::Stateful<Div> {
+/// `scroll` is for a tab that scrolls itself (Activity keeps its cursor in view).
+pub fn tab_body(
+    info: &Entity<InfoPane>,
+    body: AnyElement,
+    scroll: Option<&gpui::ScrollHandle>,
+    cx: &App,
+) -> gpui::Stateful<Div> {
     let mode = cx.global::<Ui>().feedback.mode;
     let motion = info.read(cx).tab_motion;
     let motion = motion.and_then(|motion| motion.progress(mode, crate::clock::now()).map(|t| (motion, t)));
@@ -759,7 +765,15 @@ pub fn tab_body(info: &Entity<InfoPane>, body: AnyElement, cx: &App) -> gpui::St
     } else {
         body
     };
-    div().id("info-body").debug_selector(|| "info-body".into()).flex_1().min_h_0().p_4().overflow_y_scroll().child(body)
+    div()
+        .id("info-body")
+        .debug_selector(|| "info-body".into())
+        .flex_1()
+        .min_h_0()
+        .p_4()
+        .overflow_y_scroll()
+        .when_some(scroll, |body, scroll| body.track_scroll(scroll))
+        .child(body)
 }
 
 #[allow(clippy::too_many_arguments)]

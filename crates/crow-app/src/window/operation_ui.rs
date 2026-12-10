@@ -10,6 +10,7 @@ use crate::operations::{self, JobPhase, Maintenance, Origin, RenameMap, RequestI
 use crow_core::motion::Fx;
 use crow_fs::ops::{ConflictKey, Resolution};
 
+use super::activity_rows::{ActivityCursor, render_row_body};
 use crate::chrome::cycle_focus;
 
 /// Quit, unless work is pending: then the active Crow window asks first. With no
@@ -917,27 +918,44 @@ impl CrowWindow {
             )
         };
         let entries = history_rows(&cx.global::<Operations>().log);
+        self.sync_activity_rows(&entries.iter().map(|row| row.index).collect::<Vec<_>>(), cx);
+        let ring = self.activity_owns_focus(window, cx);
+        let vim = cx.global::<Ui>().settings.keymap == crow_core::KeymapLayer::Vim;
+        let resolver = crate::icon_packs::Resolver::for_source(cx, &self.pane().read(cx).icon_source(cx));
         let mut previous = std::mem::take(&mut self.activity_controls);
         let mut controls = Vec::new();
-        let mut pill = |id: (&'static str, u64), label: &'static str, primary: bool, cx: &Context<Self>| {
+        let mut pill = |id: (&'static str, u64), label: &str, primary: bool, cx: &Context<Self>| {
             let debug = format!("{}-{}", id.0, id.1);
             let focus = previous.remove(&id).unwrap_or_else(|| cx.focus_handle());
             controls.push(focus.clone());
             self.activity_controls.insert(id, focus.clone());
-            div()
+            let base = div()
                 .id(id)
                 .debug_selector(move || debug.clone())
                 .track_focus(&focus)
                 .focus_visible(|style| style.shadow(cursor_ring(&theme)))
                 .role(Role::Button)
-                .aria_label(label)
-                .px_2()
+                .aria_label(SharedString::from(label.to_owned()));
+            // The disclosure is a chevron in a 20 px box; every other control is a pill.
+            if id.0 == "activity-disclose" {
+                let glyph = if label.starts_with("Hide") { Glyph::ChevronDown } else { Glyph::ChevronRight };
+                return base
+                    .flex_none()
+                    .w(px(20.))
+                    .h(px(20.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_sm()
+                    .child(icons::glyph(glyph, 12., "fg-muted", &theme));
+            }
+            base.px_2()
                 .py(px(2.))
                 .rounded_sm()
                 .text_size(px(11.))
                 .bg(color(if primary { theme.role("accent") } else { theme.role("surface-raised") }))
                 .text_color(color(if primary { theme.role("on-accent") } else { theme.role("fg") }))
-                .child(label)
+                .child(SharedString::from(label.to_owned()))
         };
         let running_label = active.as_ref().map(|(_, label, ..)| operations::running_label(label));
         let active_row = active.map(|(id, label, phase, pause_supported, has_conflict)| {
@@ -1106,6 +1124,7 @@ impl CrowWindow {
             .map(|row| {
                 let aria = row.spoken();
                 let HistoryLine { index: i, label, from, into, facts, error, undoable } = row;
+                let open = self.activity_rows.open.contains(&i);
                 let line = || div().overflow_hidden().whitespace_nowrap().text_ellipsis();
                 // The folders give way; the time and what tells rows apart never do.
                 let has_folders = from.is_some() || into.is_some();
@@ -1123,13 +1142,33 @@ impl CrowWindow {
                             .whitespace_nowrap()
                             .child(if has_folders { format!("· {facts}") } else { facts }),
                     );
-                div()
-                    .id(("activity-entry", i))
-                    .role(Role::ListItem)
-                    .aria_label(aria)
+                // Every row has the chevron, so opening one never moves its label.
+                let disclose = pill(
+                    ("activity-disclose", i as u64),
+                    &format!("{} items in {}", if open { "Hide" } else { "Show" }, label),
+                    false,
+                    cx,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let open = this.activity_rows.open.contains(&i);
+                    this.activity_rows.cursor = Some(ActivityCursor::Row(i));
+                    this.activity_set_open(i, !open, cx);
+                }));
+                let head = div()
+                    .id(("activity-line", i))
+                    .debug_selector(move || format!("activity-line-{i}"))
                     .flex()
                     .items_center()
-                    .gap_2()
+                    .gap_1()
+                    .rounded_sm()
+                    .relative()
+                    .when(ring && self.activity_rows.cursor == Some(ActivityCursor::Row(i)), |line| {
+                        line.shadow(cursor_ring(&theme))
+                    })
+                    .when(self.activity_rows.cursor == Some(ActivityCursor::Row(i)), |line| {
+                        line.child(super::activity_rows::keep_in_view(&self.activity_rows, cx))
+                    })
+                    .child(disclose)
                     .child(
                         div()
                             .flex_1()
@@ -1155,7 +1194,23 @@ impl CrowWindow {
                         } else {
                             button.opacity(0.5)
                         })
-                    })
+                    });
+                let body = open.then(|| self.activity_rows.details.get(&i)).flatten().map(|detail| {
+                    render_row_body(i, &label, detail, &self.activity_rows, ring, &resolver, &theme, &mut pill, cx)
+                });
+                div()
+                    .id(("activity-entry", i))
+                    .debug_selector(move || format!("activity-entry-{i}"))
+                    .role(Role::ListItem)
+                    .aria_label(aria)
+                    .flex()
+                    .flex_col()
+                    .rounded_md()
+                    .px_1()
+                    .py(px(2.))
+                    .when(open, |entry| entry.bg(color(theme.role("surface-raised"))))
+                    .child(head)
+                    .children(body)
             })
             .collect();
         if previous.values().any(|focus| focus.is_focused(window)) {
@@ -1170,6 +1225,37 @@ impl CrowWindow {
             .id("activity")
             .debug_selector(|| "activity".into())
             .track_focus(&self.activity_focus)
+            // keys::context_stack (KeyScope::Activity) mirrors this.
+            .key_context(if vim { "Activity vim" } else { "Activity" })
+            .on_action(cx.listener(|this, _: &crate::actions::MoveUp, _, cx| {
+                this.activity_move(false, cx);
+                cx.stop_propagation();
+            }))
+            .on_action(cx.listener(|this, _: &crate::actions::MoveDown, _, cx| {
+                this.activity_move(true, cx);
+                cx.stop_propagation();
+            }))
+            .on_action(cx.listener(|this, _: &crate::actions::ShowActivityItems, _, cx| {
+                this.activity_open_row(cx);
+                cx.stop_propagation();
+            }))
+            .on_action(cx.listener(|this, _: &crate::actions::HideActivityItems, _, cx| {
+                this.activity_close_row(cx);
+                cx.stop_propagation();
+            }))
+            .on_action(cx.listener(|this, _: &crate::actions::RevealActivityItem, window, cx| {
+                this.activity_reveal(window, cx);
+                cx.stop_propagation();
+            }))
+            .on_action(cx.listener(|this, _: &crate::actions::QuickLook, window, cx| {
+                // On a focused button, Space presses it.
+                if this.activity_controls.values().any(|focus| focus.is_focused(window)) {
+                    cx.propagate();
+                    return;
+                }
+                this.activity_quick_look(window, cx);
+                cx.stop_propagation();
+            }))
             .on_action(move |_: &SwitchFocus, window, cx| {
                 cycle_focus(&forward_controls, true, window, cx);
                 cx.stop_propagation();
@@ -1277,7 +1363,7 @@ fn label_line(label: &str, history: Option<usize>) -> gpui::Div {
 /// The newest 50 log entries.
 pub(super) fn history_rows(log: &[operations::LogEntry]) -> Vec<HistoryLine> {
     use crow_core::activity::{HistoryRow, Tell};
-    let shown: Vec<_> = log.iter().enumerate().rev().take(50).collect();
+    let shown: Vec<_> = log.iter().enumerate().rev().take(super::activity_rows::MAX_ROWS).collect();
     let names = crow_core::activity::folder_names(shown.iter().flat_map(|(_, e)| {
         // "3 folders" names none of them.
         let from = (e.places.from.len() == 1).then(|| e.places.from[0].as_path());
