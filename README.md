@@ -38,6 +38,9 @@ It’s native Rust on [GPUI](https://github.com/zed-industries/zed/tree/main/cra
 
 ## Crow vs Finder
 
+**What works as in Finder**
+Sidebar, tabs, Quick Look, Trash by default, spring-loaded folders, iCloud status, drag and drop, and Finder tags: colour dots on rows and in the sidebar, the colour row in the right-click menu, and Tags… to add or remove any tag.
+
 **What Crow adds**
 - A ⌘K palette for folders, files and every command; `/` filters the folder you’re in.
 - Content search with live results and visible skip rules (`node_modules` never slows you down).
@@ -52,7 +55,7 @@ It’s native Rust on [GPUI](https://github.com/zed-industries/zed/tree/main/cra
 - Plain-text config with live reload and your comments kept, and plugins for new columns, previews and sidebar sections.
 
 **What Finder does that Crow doesn’t (yet)**
-AirDrop and Share, iCloud sharing, Quick Actions and Services, Get Info editing (permissions, default app), Spotlight smart folders, compress and archive, Connect to Server, Time Machine, Finder extensions such as Dropbox badges, and a signed and notarized build. The full list is in [docs/features.md](docs/features.md).
+iCloud sharing, Quick Actions and Services, Get Info editing (permissions, default app), Spotlight smart folders, extracting archives inside Crow, Connect to Server, Time Machine, Finder extensions such as Dropbox badges, and a signed and notarized build. The full list is in [docs/features.md](docs/features.md).
 
 ## Fast
 
