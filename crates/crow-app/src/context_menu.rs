@@ -56,6 +56,10 @@ const ITEMS: &[Slot] = &[
     Some(CommandId::AddToSidebar),
     None,
     Some(CommandId::MoveToTrash),
+    None,
+    // Finder's place: the colour dots, then Tags…, at the end.
+    Some(CommandId::TagColors),
+    Some(CommandId::EditTags),
 ];
 
 const FOLDER: &[Slot] = &[
@@ -219,6 +223,8 @@ pub fn entries(
             None => ContextMenuEntry::Separator,
             // The pane fills in the apps once they are read off the main thread.
             Some(CommandId::OpenWith) => ContextMenuEntry::Submenu { title: "Open With".to_owned(), lines: Vec::new() },
+            // The pane fills in which colours the selection carries once its tags are read.
+            Some(CommandId::TagColors) => ContextMenuEntry::ColorRow { dots: color_dots(&[], cx) },
             Some(id) => {
                 let command = command(*id);
                 let title = match id {
@@ -231,6 +237,31 @@ pub fn entries(
                     enabled: enabled(*id, state),
                     checked: *id == CommandId::KeepDownloaded && state.kept,
                 }
+            }
+        })
+        .collect()
+}
+
+/// The colour row's dots for items carrying `items`' tags, in Finder's order.
+/// With no items every dot is plain.
+pub fn color_dots(items: &[Vec<crow_fs::tags::Tag>], cx: &App) -> Vec<crow_macos::ColorDot> {
+    use crow_core::tag_edit::TagState;
+    let theme = &cx.global::<Ui>().theme;
+    let names = crow_fs::tags::label_names();
+    let states = crow_core::tag_edit::color_row_states(items);
+    crow_fs::tags::COLOR_ROW
+        .iter()
+        .zip(states)
+        .map(|(color, state)| {
+            let rgb = crate::tags::tag_rgb(*color, theme).map_or(0x80_80_80, |rgb| rgb.0);
+            crow_macos::ColorDot {
+                rgb: [(rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8],
+                name: names[usize::from(*color)].clone(),
+                state: match state {
+                    TagState::None => crow_macos::DotState::None,
+                    TagState::Some => crow_macos::DotState::Some,
+                    TagState::All => crow_macos::DotState::All,
+                },
             }
         })
         .collect()
@@ -521,6 +552,7 @@ const SEARCH: &[TitledSlot] = &[
     Some((CommandId::Cut, None)),
     Some((CommandId::CopyPath, None)),
     Some((CommandId::Share, None)),
+    Some((CommandId::EditTags, None)),
     None,
     Some((CommandId::MoveToTrash, None)),
 ];
@@ -583,7 +615,8 @@ mod tests {
             let slots = slots(kind);
             assert!(slots.first().is_some_and(Option::is_some) && slots.last().is_some_and(Option::is_some));
             assert!(!slots.windows(2).any(|pair| pair[0].is_none() && pair[1].is_none()));
-            for id in slots.iter().flatten() {
+            // The colour row is a view, not a command; Tags… beside it is its menu-bar twin.
+            for id in slots.iter().flatten().filter(|id| **id != CommandId::TagColors) {
                 assert!(command(*id).menu.is_some(), "{id:?} is in the menu bar too");
             }
         }

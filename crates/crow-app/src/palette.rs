@@ -111,6 +111,8 @@ pub enum CommandId {
     Duplicate,
     Compress,
     EditTags,
+    /// The items menu's row of colour-tag dots: a menu line with no command of its own.
+    TagColors,
     MakeAlias,
     MakeSymlink,
     ShowOriginal,
@@ -247,6 +249,7 @@ impl CommandId {
             CommandId::Duplicate => "duplicate",
             CommandId::Compress => "compress",
             CommandId::EditTags => "tags",
+            CommandId::TagColors => "tag-colors",
             CommandId::MakeAlias => "make-alias",
             CommandId::MakeSymlink => "make-symbolic-link",
             CommandId::ShowOriginal => "show-original",

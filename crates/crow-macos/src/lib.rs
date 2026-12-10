@@ -30,8 +30,8 @@ pub use cloud::{
     start_download as cloud_start_download, status as cloud_status, status_batch as cloud_status_batch,
 };
 pub use context_menu::{
-    ContextMenuEntry, MenuAnchor, MenuShortcut, SUBMENU_BASE, SUBMENU_STRIDE, SubmenuLine, capture_menu_anchor,
-    show_context_menu, submenu_choice, submenu_index,
+    ColorDot, ContextMenuEntry, DotState, MenuAnchor, MenuShortcut, SUBMENU_BASE, SUBMENU_STRIDE, SubmenuLine,
+    capture_menu_anchor, show_context_menu, submenu_choice, submenu_index,
 };
 pub use drag::{ComboDrag, begin_drag, drop_is_premature, remember_mouse_down};
 pub use files::{SystemTrash, open_path, pasteboard_change_count, read_file_urls, write_file_urls};

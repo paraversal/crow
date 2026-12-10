@@ -179,6 +179,8 @@ pub enum SearchEvent {
         paths: Vec<PathBuf>,
         suggested: crow_macos::OpenWithApps,
     },
+    /// Tags…: edit the tags of these results.
+    EditTags(Vec<PathBuf>),
 }
 
 impl EventEmitter<SearchEvent> for SearchView {}
@@ -2846,6 +2848,21 @@ impl SearchView {
         }
     }
 
+    /// Tags… for the selected results, or the cursor's row.
+    fn edit_tags(&mut self, _: &crate::actions::EditTags, _: &mut Window, cx: &mut Context<Self>) {
+        let mut paths = self.selected_paths();
+        if paths.is_empty()
+            && let Some(row) = self.results.get(self.cursor)
+        {
+            paths.push(row.path.clone());
+        }
+        if paths.is_empty() {
+            crate::operations::message("Select the items to tag", false, cx);
+            return;
+        }
+        cx.emit(SearchEvent::EditTags(paths));
+    }
+
     /// Open With…: the chooser for the selected results (or the cursor's), when none is a
     /// plain folder.
     fn open_with(&mut self, _: &crate::actions::OpenWith, _: &mut Window, cx: &mut Context<Self>) {
@@ -2906,6 +2923,7 @@ impl SearchView {
             CommandId::Cut => self.copy_selected(true, cx),
             CommandId::CopyPath => self.copy_path(&CopyPath, window, cx),
             CommandId::Share => self.share(&crate::actions::Share, window, cx),
+            CommandId::EditTags => self.edit_tags(&crate::actions::EditTags, window, cx),
             CommandId::OpenWith => self.open_with(&crate::actions::OpenWith, window, cx),
             CommandId::MoveToTrash => self.trash_selected(false, cx),
             CommandId::DeletePermanently => self.trash_selected(true, cx),
@@ -3703,6 +3721,7 @@ impl SearchView {
             .on_action(cx.listener(Self::cut))
             .on_action(cx.listener(Self::copy_path))
             .on_action(cx.listener(Self::share))
+            .on_action(cx.listener(Self::edit_tags))
             .on_action(cx.listener(Self::open_with))
             .on_action(cx.listener(Self::move_to_trash))
             .on_action(cx.listener(Self::delete_permanently))

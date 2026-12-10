@@ -70,6 +70,12 @@ mod view_motion;
 
 /// More visible rows than this and a reorder snaps instead of gliding.
 const REORDER_MAX_ROWS: usize = 200;
+/// The most items whose tags the items menu reads before it opens, for the colour row's
+/// marks. Past this the dots show no marks and only add.
+const TAG_MENU_CAP: usize = 1_000;
+
+/// Each selected item's tags, in selection order.
+type ItemTags = Vec<Vec<crow_fs::tags::Tag>>;
 use pane_filter::FilterPlace;
 use view_motion::ViewMotion;
 
@@ -556,6 +562,9 @@ pub struct Pane {
     context_menu_groups: crate::context_menu::Groups,
     /// The open menu's Open With ▸: the files it opens and the apps its lines name.
     context_menu_open_with: Option<(Vec<PathBuf>, crow_macos::OpenWithApps)>,
+    /// The open items menu's colour row: the items it tags and their tags as read when the
+    /// menu opened (`None` past [`TAG_MENU_CAP`] items: the dots then only add).
+    context_menu_tags: Option<(Vec<PathBuf>, Option<ItemTags>)>,
     /// Counts right-clicks, so a menu still waiting for Open With's apps doesn't open after
     /// a later right-click asked for another.
     context_menu_seq: u64,
@@ -745,6 +754,7 @@ impl Pane {
             context_menu_git: None,
             context_menu_groups: crate::context_menu::Groups::NONE,
             context_menu_open_with: None,
+            context_menu_tags: None,
             context_menu_seq: 0,
             plugin_selection: HashMap::new(),
             plugin_scope: None,
@@ -1512,6 +1522,7 @@ impl Pane {
             SearchEvent::ChooseApp { paths, suggested } => {
                 cx.emit(PaneEvent::ChooseApp { paths: paths.clone(), suggested: suggested.clone() })
             }
+            SearchEvent::EditTags(paths) => cx.emit(PaneEvent::EditTags(paths.clone())),
         }
     }
 
@@ -3608,10 +3619,13 @@ impl Pane {
         self.context_menu = Some(kind);
         self.context_menu_groups = state.groups();
         self.context_menu_open_with = None;
-        if state.groups().open_with
-            && let Some(targets) = self.open_with_targets(cx)
-        {
-            self.open_items_menu_with_apps(entries, targets, window, cx);
+        self.context_menu_tags = None;
+        if kind == MenuKind::Items {
+            // Open With's apps and the colour row's marks are read off the main thread
+            // first; the menu opens when they are in.
+            let apps = state.groups().open_with.then(|| self.open_with_targets(cx)).flatten();
+            let tagged = self.selected_paths(cx);
+            self.open_held_items_menu(entries, apps, tagged, window, cx);
             return;
         }
         let (sender, receiver) = futures::channel::oneshot::channel();
@@ -3951,10 +3965,11 @@ impl Pane {
 
     /// The items menu with Open With ▸: its apps are read off the main thread first, then the
     /// menu opens at the right-click that asked for it, unless another right-click came since.
-    fn open_items_menu_with_apps(
+    fn open_held_items_menu(
         &mut self,
         mut entries: Vec<crow_macos::ContextMenuEntry>,
-        targets: Vec<PathBuf>,
+        apps_for: Option<Vec<PathBuf>>,
+        tagged: Vec<PathBuf>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -3967,11 +3982,19 @@ impl Pane {
         };
         let seq = self.context_menu_seq;
         let lookup = {
-            let targets = targets.clone();
-            cx.background_spawn(async move { effects.apps_to_open(&targets) })
+            let apps_for = apps_for.clone();
+            let tagged = tagged.clone();
+            cx.background_spawn(async move {
+                let apps = apps_for.map(|targets| effects.apps_to_open(&targets));
+                // An unreadable item counts as untagged: the dot then adds, as Finder's does.
+                let tags = (tagged.len() <= TAG_MENU_CAP).then(|| {
+                    tagged.iter().map(|path| crow_fs::tags::read(path).unwrap_or_default()).collect::<Vec<_>>()
+                });
+                (apps, tags)
+            })
         };
         cx.spawn_in(window, async move |this, cx| {
-            let apps = lookup.await;
+            let (apps, tags) = lookup.await;
             let receiver = this
                 .update_in(cx, |this, _, cx| {
                     if this.context_menu_seq != seq {
@@ -3979,13 +4002,20 @@ impl Pane {
                         return None;
                     }
                     for entry in &mut entries {
-                        if let crow_macos::ContextMenuEntry::Submenu { title, lines } = entry
-                            && title == "Open With"
-                        {
-                            *lines = crate::context_menu::open_with_lines(&apps);
+                        match entry {
+                            crow_macos::ContextMenuEntry::Submenu { title, lines } if title == "Open With" => {
+                                if let Some(apps) = &apps {
+                                    *lines = crate::context_menu::open_with_lines(apps);
+                                }
+                            }
+                            crow_macos::ContextMenuEntry::ColorRow { dots } => {
+                                *dots = crate::context_menu::color_dots(tags.as_deref().unwrap_or_default(), cx);
+                            }
+                            _ => {}
                         }
                     }
-                    this.context_menu_open_with = Some((targets, apps));
+                    this.context_menu_open_with = apps_for.zip(apps);
+                    this.context_menu_tags = Some((tagged, tags));
                     let (sender, receiver) = futures::channel::oneshot::channel();
                     let shown = show(
                         entries,
@@ -3998,6 +4028,7 @@ impl Pane {
                         this.context_menu_plugins.clear();
                         this.context_menu_git = None;
                         this.context_menu_open_with = None;
+                        this.context_menu_tags = None;
                         cx.notify();
                     }
                     shown.then_some(receiver)
@@ -4048,6 +4079,24 @@ impl Pane {
         let Some(kind) = self.context_menu.take() else { return };
         let slots = crate::context_menu::slots_for(kind, self.context_menu_groups);
         let open_with = self.context_menu_open_with.take();
+        let tags = self.context_menu_tags.take();
+        if let Some((entry, dot)) = chosen.and_then(crow_macos::submenu_choice)
+            && slots.get(entry) == Some(&Some(CommandId::TagColors))
+            && let Some((paths, items)) = tags
+            && let Some(&color) = crow_fs::tags::COLOR_ROW.get(dot)
+        {
+            self.context_menu_plugins.clear();
+            self.context_menu_git = None;
+            window.focus(&self.focus, cx);
+            let (add, remove) = match &items {
+                Some(items) => crow_core::tag_edit::color_click(items, color),
+                // Too many items to have read: the dot adds its colour.
+                None => crow_core::tag_edit::color_click(&[], color),
+            };
+            crate::tags::note_added(&add, cx);
+            cx.emit(PaneEvent::Run(Request::SetTags { paths: paths.into(), add: add.into(), remove: remove.into() }));
+            return;
+        }
         if let Some((entry, line)) = chosen.and_then(crow_macos::submenu_choice)
             && slots.get(entry) == Some(&Some(CommandId::OpenWith))
             && let Some((targets, apps)) = open_with

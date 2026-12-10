@@ -364,6 +364,12 @@ impl CrowWindow {
     }
 
     /// The lines as text for tests: "> " at the cursor, then the state mark.
+    /// The items the open Tags… sheet edits.
+    #[cfg(test)]
+    pub(super) fn tag_editor_paths(&self) -> Option<Vec<PathBuf>> {
+        self.tag_editor.as_ref().map(|editor| editor.paths.clone())
+    }
+
     #[cfg(test)]
     pub(super) fn tag_editor_lines(&self) -> Option<Vec<String>> {
         let editor = self.tag_editor.as_ref()?;

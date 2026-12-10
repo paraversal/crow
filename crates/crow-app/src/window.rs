@@ -3471,6 +3471,7 @@ impl CrowWindow {
             SearchEvent::Copy { paths, cut } => self.copy_paths(paths.clone(), *cut, cx),
             SearchEvent::Save => self.save_search(&SaveSearch, window, cx),
             SearchEvent::BatchRename(entries) => self.open_batch_rename(entries.clone(), window, cx),
+            SearchEvent::EditTags(paths) => self.open_tag_editor(paths.clone(), window, cx),
             SearchEvent::ChooseApp { paths, suggested } => {
                 self.open_app_chooser(paths.clone(), suggested.clone(), window, cx)
             }

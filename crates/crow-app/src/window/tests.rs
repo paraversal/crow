@@ -4966,6 +4966,18 @@ fn last_menu_titles(cx: &mut VisualTestContext) -> Vec<String> {
                     .collect();
                 format!("{title} ▸ {}", lines.join(" | "))
             }
+            // "● Red ✓ · Orange –": a check where every item has the colour, a dash where some do.
+            ContextMenuEntry::ColorRow { dots } => {
+                let dots: Vec<_> = dots
+                    .into_iter()
+                    .map(|dot| match dot.state {
+                        crow_macos::DotState::All => format!("{} ✓", dot.name),
+                        crow_macos::DotState::Some => format!("{} –", dot.name),
+                        crow_macos::DotState::None => dot.name,
+                    })
+                    .collect();
+                format!("● {}", dots.join(" · "))
+            }
         })
         .collect()
 }
@@ -7114,7 +7126,18 @@ fn search_result_menu_lists_its_items_and_runs_them(cx: &mut TestAppContext) {
         .collect();
     assert_eq!(
         titles,
-        ["Open", "Reveal in Folder", "Quick Look", "Show Info", "Copy", "Cut", "Copy Path", "Share…", "Move to Trash"]
+        [
+            "Open",
+            "Reveal in Folder",
+            "Quick Look",
+            "Show Info",
+            "Copy",
+            "Cut",
+            "Copy Path",
+            "Share…",
+            "Tags…",
+            "Move to Trash"
+        ]
     );
     let copy_path = entries
         .iter()
@@ -23947,4 +23970,66 @@ fn the_info_tags_row_opens_tags_for_the_selection(cx: &mut TestAppContext) {
     assert!(lines.iter().any(|line| line.ends_with("Red")), "{lines:?}");
     cx.simulate_keystrokes("escape");
     settle(&view, &mut cx);
+}
+
+#[gpui::test]
+fn the_colour_row_marks_the_selection_and_toggles_a_colour_on_every_item(cx: &mut TestAppContext) {
+    use crow_fs::tags::{RED, Tag};
+    let root = fixture("tags-color-row");
+    let (beta, notes) = (root.join("beta"), root.join("notes.txt"));
+    crow_fs::tags::write(&beta, &[Tag::new("Red", RED)]).unwrap();
+    let (view, mut cx) = open(cx, &root);
+    settle(&view, &mut cx);
+    cx.simulate_keystrokes("down shift-down");
+    assert_eq!(selected_names(&view, &cx), ["beta", "notes.txt"]);
+    let at = row_center(&mut cx, "row-beta");
+    right_click(&mut cx, at);
+    let titles = last_menu_titles(&mut cx);
+    let row = titles.iter().position(|line| line.starts_with('●')).expect("the colour row");
+    assert_eq!(titles[row], "● Red – · Orange · Yellow · Green · Blue · Purple · Gray", "one of two is Red");
+    assert_eq!(titles.get(row + 1).map(String::as_str), Some("Tags…"), "Tags… follows, as in Finder");
+    assert_eq!(titles.last().map(String::as_str), Some("Tags…"), "both at the end of the menu");
+
+    // Red's dot: some have it, so it goes on both.
+    let red = crow_macos::submenu_index(row, 0);
+    let pane = pane(&view, &cx);
+    pane.update_in(&mut cx, |p, window, cx| p.choose_context_item(Some(red), window, cx));
+    settle(&view, &mut cx);
+    assert_eq!(disk_tags(&beta), [("Red".to_owned(), RED)]);
+    assert_eq!(disk_tags(&notes), [("Red".to_owned(), RED)]);
+    assert_eq!(history(&cx).first().map(|(label, _)| label.as_str()), Some("Add “Red” to “beta” and “notes.txt”"));
+
+    // Now both have it: the dot shows a check and takes it off both.
+    right_click(&mut cx, at);
+    let titles = last_menu_titles(&mut cx);
+    assert!(titles[row].starts_with("● Red ✓ ·"), "{}", titles[row]);
+    pane.update_in(&mut cx, |p, window, cx| p.choose_context_item(Some(red), window, cx));
+    settle(&view, &mut cx);
+    assert_eq!(disk_tags(&beta), []);
+    assert_eq!(disk_tags(&notes), []);
+    cx.simulate_keystrokes("cmd-z");
+    settle(&view, &mut cx);
+    assert_eq!(disk_tags(&beta), [("Red".to_owned(), RED)], "one Undo puts Red back on both");
+    assert_eq!(disk_tags(&notes), [("Red".to_owned(), RED)]);
+}
+
+#[gpui::test]
+fn tags_from_a_search_result_menu_edits_the_result(cx: &mut TestAppContext) {
+    let root = fixture("search-tags");
+    let (view, mut cx) = open(cx, &root);
+    cx.simulate_keystrokes("down");
+    cx.simulate_keystrokes("cmd-f");
+    cx.simulate_input("notes");
+    wait_for_search(&view, &mut cx);
+    let search = view.read_with(&cx, |w, _| w.search.clone()).expect("search open");
+    let path = search.read_with(&cx, |s, _| s.result_paths()[0].clone());
+    let at = row_center(&mut cx, "search-row-0");
+    right_click(&mut cx, at);
+    cx.run_until_parked();
+    let ix = crate::context_menu::search_slots(false)
+        .position(|slot| slot.is_some_and(|(id, _)| id == CommandId::EditTags))
+        .expect("Tags… is in the menu");
+    search.update_in(&mut cx, |search, window, cx| search.choose_menu_item(Some(ix), window, cx));
+    cx.run_until_parked();
+    assert_eq!(view.read_with(&cx, |w, _| w.tag_editor_paths()), Some(vec![path]), "the result, not the folder's row");
 }
