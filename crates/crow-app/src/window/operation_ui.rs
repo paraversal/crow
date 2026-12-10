@@ -1339,6 +1339,7 @@ impl HistoryLine {
     pub fn detail(&self) -> String {
         let folders = match (&self.from, &self.into) {
             (Some(from), Some(into)) => Some(format!("{from} to {into}")),
+            (None, Some(into)) => Some(format!("to {into}")),
             (from, _) => from.clone(),
         };
         let parts = [folders, Some(self.facts.clone()), self.error.clone()];
@@ -1385,6 +1386,7 @@ pub(super) fn history_rows(log: &[operations::LogEntry]) -> Vec<HistoryLine> {
                 many => format!("{} folders", many.len()),
             };
             let folders = match &e.places.into {
+                Some(into) if from.is_empty() => format!("to {}", folder(into)),
                 Some(into) => format!("{from} to {}", folder(into)),
                 None => from,
             };

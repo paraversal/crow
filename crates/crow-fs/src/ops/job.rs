@@ -677,7 +677,7 @@ impl<'a> Runner<'a> {
             return match commit {
                 Commit::Skipped => Ok(ItemResult::Skipped),
                 Commit::Placed { target, step_index } if moving && skipped.is_empty() => {
-                    self.retire_move_source(source, &target, step_index)?;
+                    self.retire_move_source(item, source, &target, step_index)?;
                     Ok(ItemResult::Done)
                 }
                 Commit::Placed { .. } => {
@@ -1022,11 +1022,21 @@ impl<'a> Runner<'a> {
         true
     }
 
-    fn retire_move_source(&mut self, source: &Path, target: &Path, step_index: usize) -> Result<(), Stop> {
+    fn retire_move_source(
+        &mut self,
+        item: &PlannedItem,
+        source: &Path,
+        target: &Path,
+        step_index: usize,
+    ) -> Result<(), Stop> {
         #[cfg(test)]
         self.fire_hook(|h| h.before_source_retire.clone());
-        match remove_tree(source) {
-            Ok(()) => {
+        let expected = identity(source).map_err(io_err(source))?;
+        if item.source_identity.as_ref().is_some_and(|planned| *planned != expected) {
+            return failed(OpError::SourceChanged(source.to_path_buf()));
+        }
+        match trash_move_source(source, &expected, self.trash) {
+            Ok(_) => {
                 if let Some(step) = self.record.steps.get_mut(step_index)
                     && let Step::Created(to, identity) = step
                 {
@@ -1035,11 +1045,10 @@ impl<'a> Runner<'a> {
                 }
                 Ok(())
             }
-            Err(error) => failed(OpError::SourceKept {
-                source: source.to_path_buf(),
-                target: target.to_path_buf(),
-                error: Arc::new(error),
-            }),
+            Err(OpError::Io(_, error)) => {
+                failed(OpError::SourceKept { source: source.to_path_buf(), target: target.to_path_buf(), error })
+            }
+            Err(error) => failed(error),
         }
     }
 
@@ -1084,7 +1093,7 @@ fn same_volume(source: &Path, target: &Path) -> bool {
 
 #[cfg(test)]
 fn force_cross_device() -> bool {
-    FORCE_CROSS_DEVICE.load(Ordering::Relaxed)
+    FORCE_CROSS_DEVICE.get()
 }
 
 #[cfg(not(test))]
@@ -1093,7 +1102,11 @@ fn force_cross_device() -> bool {
 }
 
 #[cfg(test)]
-pub(crate) static FORCE_CROSS_DEVICE: AtomicBool = AtomicBool::new(false);
+std::thread_local! {
+    /// Force the cross-volume branch for a synchronous test without changing
+    /// the semantics of another test running on a different thread.
+    pub(crate) static FORCE_CROSS_DEVICE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 struct Stage {
     container: PathBuf,
@@ -1172,6 +1185,12 @@ fn run_job(
         Err(Stop::Failed(error)) => (Some(error), control.is_cancelled()),
     };
     record.name_creation(&plan.request);
+    if kept_source
+        && record.steps.iter().any(|step| matches!(step, Step::Created(..)))
+        && !record.steps.iter().any(|step| matches!(step, Step::Moved { .. }))
+    {
+        record.label = part_label("Copy", &record.steps, false);
+    }
     let outcome = Arc::new(Outcome { record, error, cancelled, skipped, kept_source });
     control.finish();
     emit(JobEvent::Terminal { job_id, outcome: outcome.clone() });
@@ -1210,13 +1229,10 @@ pub fn execute(
     }
 }
 
-/// Move without replacing anything; across volumes, copy then delete the source.
-pub(super) fn move_item(
-    from: &Path,
-    to: &Path,
-    cancel: &AtomicBool,
-    on_bytes: &mut dyn FnMut(u64),
-) -> Result<(), OpError> {
+/// Move without replacing anything. For Undo/Redo across volumes, stage first
+/// and then send the source to the Trash before publishing. A restore from the
+/// Trash already has its original there and leaves it recoverable there.
+pub(super) fn move_item(from: &Path, to: &Path, trash: Option<&dyn Trash>) -> Result<(), OpError> {
     let renamed = if force_cross_device() {
         Err(io::Error::from(io::ErrorKind::CrossesDevices))
     } else {
@@ -1230,29 +1246,51 @@ pub(super) fn move_item(
             if !skipped.is_empty() {
                 return Err(OpError::WouldSkipSpecialFiles(from.to_path_buf(), skipped));
             }
+            let expected = identity(from).map_err(io_err(from))?;
             let stage = Stage::create(to, JobId(0), 0).map_err(|e| op_io(to, e))?;
-            let skipped = copy_tree(from, &stage.item, true, &mut |copied| {
-                if cancel.load(Ordering::Relaxed) {
-                    return Err(OpError::Cancelled);
-                }
-                on_bytes(copied);
-                Ok(())
-            })?;
+            let skipped = copy_tree(from, &stage.item, true, &mut |_| Ok(()))?;
             if !skipped.is_empty() {
                 return Err(OpError::WouldSkipSpecialFiles(from.to_path_buf(), skipped));
             }
-            rename_no_clobber(&stage.item, to).map_err(|e| op_io(to, e))?;
-            // The copy is in place; a source that cannot be removed is reported
-            // as kept, like a cross-volume move in a job.
-            remove_tree(from).map_err(|error| OpError::SourceKept {
-                source: from.to_path_buf(),
-                target: to.to_path_buf(),
-                error: Arc::new(error),
-            })
+            if identity(from).map_err(io_err(from))? != expected {
+                return Err(OpError::SourceChanged(from.to_path_buf()));
+            }
+            let trashed = trash.map(|trash| trash_move_source(from, &expected, trash)).transpose().map_err(
+                |error| match error {
+                    OpError::Io(_, cause) => OpError::CannotTrashSource(from.to_path_buf(), cause),
+                    error => error,
+                },
+            )?;
+            if let Err(error) = rename_no_clobber(&stage.item, to) {
+                if let Some(trashed) = trashed {
+                    restore_move_source(from, trashed)?;
+                }
+                return Err(op_io(to, error));
+            }
+            Ok(())
         }
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(OpError::NameTaken(to.to_path_buf())),
         Err(e) => Err(op_io(from, e)),
     }
+}
+
+/// Any descendants that changed while the tree was being copied remain in the
+/// Trash. If the root itself was swapped while trashing, put it back unmodified.
+fn trash_move_source(source: &Path, expected: &FileIdentity, trash: &dyn Trash) -> Result<PathBuf, OpError> {
+    let trashed = trash.trash(source).map_err(io_err(source))?;
+    if identity(&trashed).is_ok_and(|now| now.same_object(expected)) {
+        return Ok(trashed);
+    }
+    restore_move_source(source, trashed)?;
+    Err(OpError::SourceChanged(source.to_path_buf()))
+}
+
+fn restore_move_source(source: &Path, trashed: PathBuf) -> Result<(), OpError> {
+    rename_no_clobber(&trashed, source).map_err(|error| OpError::RestoreBlocked {
+        target: source.to_path_buf(),
+        trashed,
+        error: Arc::new(error),
+    })
 }
 
 #[cfg(target_os = "macos")]

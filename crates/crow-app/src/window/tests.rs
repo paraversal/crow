@@ -13471,6 +13471,31 @@ fn copy_reports_skipped_special_files_in_the_status_line(cx: &mut TestAppContext
     assert!(!root.join("beta/alpha/socket").exists());
 }
 
+#[gpui::test]
+fn a_queued_copy_cannot_clear_the_previous_jobs_skip_notice(cx: &mut TestAppContext) {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let root = fixture("queued-special-skip");
+    let pipe = CString::new(root.join("alpha/pipe").as_os_str().as_bytes()).unwrap();
+    // SAFETY: pipe is a valid NUL-terminated path in the test fixture.
+    assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
+    let (view, mut cx) = open(cx, &root);
+    cx.update(|_, cx| cx.global_mut::<Operations>().test_hold_planning = true);
+    for source in [root.join("alpha"), root.join("notes.txt")] {
+        view.update_in(&mut cx, |this, window, cx| {
+            this.run_request(copy_request(&[source], root.join("beta")), window, cx);
+        });
+    }
+    assert_eq!(cx.read(|cx| cx.global::<Operations>().queue.len()), 1);
+    cx.update(|_, cx| crate::operations::release_planning(cx));
+    settle(&view, &mut cx);
+
+    assert_eq!(last_message(&cx), Some(("Skipped 1 pipe".into(), false)));
+    assert!(root.join("beta/alpha").exists());
+    assert!(root.join("beta/notes.txt").exists());
+}
+
 fn conflict_at(engine: JobId, attempt: u32, target: PathBuf) -> Conflict {
     Conflict {
         key: ConflictKey { job_id: engine, item_index: 0, attempt },
@@ -22897,21 +22922,26 @@ fn item_buttons_name_their_item_for_assistive_tech(cx: &mut TestAppContext) {
 fn a_partial_undo_splits_the_entry_and_redo_puts_back_the_undone_part(cx: &mut TestAppContext) {
     let root = fixture("undo-partial-split");
     let (view, mut cx) = open(cx, &root);
-    for name in ["a.txt", "b.txt", "c.txt"] {
-        std::fs::write(root.join(name), name).unwrap();
+    let all: Vec<PathBuf> = ["alpha/a.txt", "beta/b.txt", "beta/c.txt"].iter().map(|n| root.join(n)).collect();
+    for path in &all {
+        std::fs::write(path, path.file_name().unwrap().to_str().unwrap()).unwrap();
     }
-    let all: Vec<PathBuf> = ["a.txt", "b.txt", "c.txt"].iter().map(|n| root.join(n)).collect();
     enqueue_request(&view, &mut cx, crow_fs::ops::Request::Trash { paths: all.into() });
     assert_eq!(log_labels(&cx), [("Trash “a.txt”, “b.txt” and 1 more".to_owned(), false)]);
+    cx.simulate_keystrokes("cmd-alt-l");
+    cx.simulate_keystrokes("down right");
+    settle_rows(&view, &mut cx);
+    cx.simulate_keystrokes("down down down");
+    assert_eq!(rows_state(&view, &cx).1, Some(ActivityCursor::Item(0, 2)));
     // Something takes a.txt's place: undo puts back c and b, then stops at a.
-    std::fs::write(root.join("a.txt"), "in the way").unwrap();
+    std::fs::write(root.join("alpha/a.txt"), "in the way").unwrap();
     cx.simulate_keystrokes("cmd-z");
     settle(&view, &mut cx);
     assert_eq!(
         last_message(&cx),
         Some(("Undid 2 of 3 items of Trash “a.txt”, “b.txt” and 1 more; “a.txt” is in the way".to_owned(), true))
     );
-    assert!(root.join("b.txt").is_file() && root.join("c.txt").is_file());
+    assert!(root.join("beta/b.txt").is_file() && root.join("beta/c.txt").is_file());
     assert_eq!(
         log_labels(&cx),
         [("Trash “a.txt”".to_owned(), false), ("Trash “b.txt” and “c.txt”".to_owned(), true)],
@@ -22921,10 +22951,10 @@ fn a_partial_undo_splits_the_entry_and_redo_puts_back_the_undone_part(cx: &mut T
     assert_eq!(rows.len(), 2, "{rows:?}");
     assert_eq!(rows[0].0, "Trash “b.txt” and “c.txt”");
     assert_eq!(rows[1].0, "Trash “a.txt”");
-    // The shrunk row opens to its one remaining item.
-    cx.simulate_keystrokes("cmd-alt-l");
-    cx.run_until_parked();
-    cx.simulate_keystrokes("down down right");
+    assert!(rows[0].1.starts_with("beta · "), "{rows:?}");
+    assert!(rows[1].1.starts_with("alpha · "), "{rows:?}");
+    assert_eq!(rows_state(&view, &cx), (vec![0], Some(ActivityCursor::Row(0))));
+    // The already-open shrunk row now shows just its one remaining item.
     settle_rows(&view, &mut cx);
     assert_eq!(view.read_with(&cx, |w, _| w.activity_rows.details[&0].items.len()), 1);
     assert_eq!(row_lines(&view, &cx, 0, 0).name, "a.txt");
@@ -22933,15 +22963,15 @@ fn a_partial_undo_splits_the_entry_and_redo_puts_back_the_undone_part(cx: &mut T
     // Redo puts b and c back in the Trash, in their own row.
     pane(&view, &cx).update(&mut cx, |_, cx| crate::operations::redo(cx, |_, _, _| {}));
     settle(&view, &mut cx);
-    assert!(!root.join("b.txt").exists() && !root.join("c.txt").exists());
+    assert!(!root.join("beta/b.txt").exists() && !root.join("beta/c.txt").exists());
     assert_eq!(log_labels(&cx), [("Trash “a.txt”".to_owned(), false), ("Trash “b.txt” and “c.txt”".to_owned(), false)]);
     assert_eq!(last_message(&cx).map(|(text, _)| text), Some("Redo Trash “b.txt” and “c.txt”".to_owned()));
 
     // With the way clear, the rest of the first entry undoes.
-    std::fs::remove_file(root.join("a.txt")).unwrap();
+    std::fs::remove_file(root.join("alpha/a.txt")).unwrap();
     cx.update(|_, cx| crate::operations::undo(Some(0), cx, |_, _, _| {}));
     settle(&view, &mut cx);
-    assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), "a.txt", "the original is back");
+    assert_eq!(std::fs::read_to_string(root.join("alpha/a.txt")).unwrap(), "a.txt", "the original is back");
     assert_eq!(log_labels(&cx), [("Trash “a.txt”".to_owned(), true), ("Trash “b.txt” and “c.txt”".to_owned(), false)]);
 }
 
@@ -22951,26 +22981,47 @@ fn a_partial_undo_splits_the_entry_and_redo_puts_back_the_undone_part(cx: &mut T
 fn a_partial_redo_returns_what_it_redid_to_its_row(cx: &mut TestAppContext) {
     let root = fixture("redo-partial");
     let (view, mut cx) = open(cx, &root);
-    for name in ["b.txt", "c.txt"] {
+    for name in ["b.txt", "c.txt", "d.txt"] {
         std::fs::write(root.join(name), name).unwrap();
     }
-    let both: Vec<PathBuf> = ["b.txt", "c.txt"].iter().map(|n| root.join(n)).collect();
-    enqueue_request(&view, &mut cx, crow_fs::ops::Request::Trash { paths: both.into() });
+    let files: Vec<PathBuf> = ["b.txt", "c.txt", "d.txt"].iter().map(|n| root.join(n)).collect();
+    enqueue_request(&view, &mut cx, crow_fs::ops::Request::Trash { paths: files.into() });
     cx.simulate_keystrokes("cmd-z");
     settle(&view, &mut cx);
-    assert_eq!(log_labels(&cx), [("Trash “b.txt” and “c.txt”".to_owned(), true)]);
-    // c.txt goes away outside Crow: the redo trashes b, then finds c gone.
-    std::fs::remove_file(root.join("c.txt")).unwrap();
+    assert_eq!(log_labels(&cx), [("Trash “b.txt”, “c.txt” and 1 more".to_owned(), true)]);
+    // Clear the way for the next part one file at a time, keeping inode identity.
+    for name in ["c.txt", "d.txt"] {
+        std::fs::rename(root.join(name), root.join("alpha").join(name)).unwrap();
+    }
+    // Redo trashes b, then finds c missing.
     cx.simulate_keystrokes("cmd-shift-z");
     settle(&view, &mut cx);
     assert_eq!(
         last_message(&cx),
-        Some(("Redid 1 of 2 items of Trash “b.txt” and “c.txt”; “c.txt” no longer exists".to_owned(), true))
+        Some(("Redid 1 of 3 items of Trash “b.txt”, “c.txt” and 1 more; “c.txt” no longer exists".to_owned(), true))
     );
     assert!(!root.join("b.txt").exists());
     assert_eq!(log_labels(&cx), [("Trash “b.txt”".to_owned(), false)], "the row holds what was redone");
     let rest = cx.read(|cx| cx.global::<Operations>().redo_stack_for_test());
-    assert_eq!(rest, [("Undo Trash “c.txt”".to_owned(), 0)], "the rest stays on the redo stack");
+    assert_eq!(rest, [("Undo Trash “c.txt” and “d.txt”".to_owned(), 0)], "the rest stays on the redo stack");
+
+    std::fs::rename(root.join("alpha/c.txt"), root.join("c.txt")).unwrap();
+    cx.simulate_keystrokes("cmd-shift-z");
+    settle(&view, &mut cx);
+    assert_eq!(log_labels(&cx), [("Trash “b.txt” and “c.txt”".to_owned(), false)]);
+    assert_eq!(cx.read(|cx| cx.global::<Operations>().redo_stack_for_test()), [("Undo Trash “d.txt”".to_owned(), 0)]);
+
+    std::fs::rename(root.join("alpha/d.txt"), root.join("d.txt")).unwrap();
+    cx.simulate_keystrokes("cmd-shift-z");
+    settle(&view, &mut cx);
+    assert_eq!(log_labels(&cx), [("Trash “b.txt”, “c.txt” and 1 more".to_owned(), false)]);
+    assert_eq!(cx.read(|cx| cx.global::<Operations>().undo_stack.clone()), [0]);
+    assert!(cx.read(|cx| cx.global::<Operations>().redo_stack_for_test().is_empty()));
+    cx.simulate_keystrokes("cmd-z");
+    settle(&view, &mut cx);
+    for name in ["b.txt", "c.txt", "d.txt"] {
+        assert_eq!(std::fs::read_to_string(root.join(name)).unwrap(), name);
+    }
 }
 
 /// E12: the palette's Quick Look acts where the keys were when it opened: on the
@@ -22998,9 +23049,9 @@ fn the_palettes_quick_look_follows_the_focus_it_opened_from(cx: &mut TestAppCont
     assert!(!calls.contains(&Call::ToggleQuickLook(root.join("notes.txt"))), "{calls:?}");
     assert!(view.read_with(&cx, |w, cx| w.activity_open(cx)));
 
-    // From the pane, it is the pane's selection.
-    let pane_focus = view.read_with(&cx, |w, cx| w.pane().read(cx).focus_handle().clone());
-    cx.update(|window, cx| window.focus(&pane_focus, cx));
+    // The retiring palette still covers the pane until its fade redraws.
+    finish_motion(&view, &mut cx);
+    click_selector(&mut cx, "row-name-notes.txt");
     cx.run_until_parked();
     assert!(!cx.update(|window, cx| view.read(cx).activity_owns_focus(window, cx)));
     effect_calls(&mut cx);

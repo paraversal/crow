@@ -28,10 +28,6 @@ impl Trash for FolderTrash {
     }
 }
 
-/// `FORCE_CROSS_DEVICE` is one process-wide flag; the tests that raise it take this
-/// lock so one test's reset cannot land in the middle of another's run.
-static CROSS_DEVICE: Mutex<()> = Mutex::new(());
-
 struct Fixture {
     root: PathBuf,
     trash: FolderTrash,
@@ -603,8 +599,6 @@ fn created_identity(record: &Record) -> Option<FileIdentity> {
 /// file in place and still reported the undo as done.
 #[test]
 fn undoing_an_older_creation_follows_later_renames_and_never_succeeds_empty() {
-    // A Move here must stay a rename: a copy (another test's FORCE_CROSS_DEVICE) is a new inode.
-    let _serial = CROSS_DEVICE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let f = Fixture::new("forward");
     let created = f.run(Request::NewFile { parent: f.root.clone() });
     ok(&created);
@@ -811,10 +805,9 @@ fn a_cross_volume_move_of_a_folder_with_an_unreadable_item_keeps_the_source() {
     f.file("src/tree/secret.txt", "s");
     let dest = f.dir("dest");
     let secret = Unreadable::new(f.path("src/tree/secret.txt"));
-    let _serial = CROSS_DEVICE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    FORCE_CROSS_DEVICE.store(true, Ordering::Relaxed);
+    FORCE_CROSS_DEVICE.set(true);
     let out = f.run(Request::Move { paths: paths(vec![f.path("src/tree")]), into: dest.clone() });
-    FORCE_CROSS_DEVICE.store(false, Ordering::Relaxed);
+    FORCE_CROSS_DEVICE.set(false);
     assert!(names_item(&out.error, "secret.txt"), "{:?}", out.error);
     assert!(entries(&dest).is_empty(), "{:?}", entries(&dest));
     drop(secret);
@@ -839,10 +832,9 @@ fn undoing_a_cross_volume_move_of_a_folder_with_an_unreadable_item_keeps_it_in_p
         }],
     };
     let secret = Unreadable::new(f.path("dest/tree/secret.txt"));
-    let _serial = CROSS_DEVICE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    FORCE_CROSS_DEVICE.store(true, Ordering::Relaxed);
+    FORCE_CROSS_DEVICE.set(true);
     let result = undo(&record, &f.trash);
-    FORCE_CROSS_DEVICE.store(false, Ordering::Relaxed);
+    FORCE_CROSS_DEVICE.set(false);
     assert!(names_item(&result.as_ref().err().cloned(), "secret.txt"), "{result:?}");
     assert!(entries(&f.path("src")).is_empty(), "{:?}", entries(&f.path("src")));
     drop(secret);
@@ -869,11 +861,10 @@ fn moving_across_volumes_copies_then_removes_the_source() {
     f.file("src/tree/a.txt", "a");
     f.file("src/tree/sub/b.txt", "b");
     let before = f.snapshot();
-    let _serial = CROSS_DEVICE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    FORCE_CROSS_DEVICE.store(true, Ordering::Relaxed);
+    FORCE_CROSS_DEVICE.set(true);
     let out = f.run(Request::Move { paths: paths(vec![f.path("src/tree")]), into: f.dir("dest") });
     let undone = undo(&out.record, &f.trash);
-    FORCE_CROSS_DEVICE.store(false, Ordering::Relaxed);
+    FORCE_CROSS_DEVICE.set(false);
     ok(&out);
     undone.expect("undo across volumes");
     let after_undo = f.snapshot();
@@ -1293,7 +1284,40 @@ fn metadata_xattrs_and_acl_survive_both_copy_paths() {
 }
 
 #[test]
-fn a_cross_volume_move_keeps_the_destination_when_the_source_cannot_be_removed() {
+fn a_cross_volume_move_keeps_late_nested_writes_recoverable() {
+    let f = Fixture::new("source-race");
+    f.file("src/tree/dir/original.txt", "original");
+    let late = f.path("src/tree/dir/late.txt");
+    let dest = f.dir("dest");
+    let options = job_options(TestHooks {
+        force_cross_device: true,
+        before_source_retire: Some(Arc::new(move || std::fs::write(&late, "only copy").unwrap())),
+        ..Default::default()
+    });
+    let outcome = f.start(Request::Move { paths: paths(vec![f.path("src/tree")]), into: dest }, options).terminal();
+    ok(&outcome);
+    assert!(!f.path("src/tree").exists(), "the original is in the Trash");
+    assert!(!f.path("dest/tree/dir/late.txt").exists(), "the file arrived after staging");
+    let retired = std::fs::read_dir(f.path(".trash")).unwrap().next().unwrap().unwrap().path();
+    assert_eq!(std::fs::read(retired.join("dir/late.txt")).unwrap(), b"only copy");
+
+    f.file("dest/tree/dir/original.txt", "edited after the move");
+    FORCE_CROSS_DEVICE.set(true);
+    let undone = undo(&outcome.record, &f.trash).unwrap();
+    assert_eq!(std::fs::read(f.path("src/tree/dir/original.txt")).unwrap(), b"edited after the move");
+    assert!(!f.path("dest/tree").exists());
+
+    f.file("src/tree/dir/original.txt", "edited after undo");
+    undo(&undone, &f.trash).unwrap();
+    FORCE_CROSS_DEVICE.set(false);
+    assert_eq!(std::fs::read(f.path("dest/tree/dir/original.txt")).unwrap(), b"edited after undo");
+    assert!(!f.path("src/tree").exists());
+    assert_eq!(std::fs::read(retired.join("dir/late.txt")).unwrap(), b"only copy");
+    assert_eq!(entries(&f.path(".trash")).len(), 3, "all retired versions are recoverable");
+}
+
+#[test]
+fn a_cross_volume_move_keeps_the_destination_when_the_source_cannot_be_trashed() {
     use std::os::unix::fs::PermissionsExt;
     let f = Fixture::new("job-source-kept");
     f.file("src/tree/a.txt", "a");
@@ -1314,7 +1338,7 @@ fn a_cross_volume_move_keeps_the_destination_when_the_source_cannot_be_removed()
     std::fs::set_permissions(f.path("src"), std::fs::Permissions::from_mode(0o755)).unwrap();
     assert!(matches!(outcome.error, Some(OpError::SourceKept { .. })), "{:?}", outcome.error);
     assert_eq!(f.snapshot()["dest/tree/a.txt"], "a", "the complete destination stays");
-    assert!(f.path("src/tree").exists(), "the source was not fully retired");
+    assert_eq!(std::fs::read(f.path("src/tree/a.txt")).unwrap(), b"a", "the complete original stays");
     assert!(
         matches!(outcome.record.steps.as_slice(), [Step::Created(target, Some(_))] if *target == dest.join("tree"))
     );
@@ -1776,6 +1800,7 @@ fn a_cross_volume_move_with_skipped_special_files_keeps_the_entire_source() {
     ok(&out);
     assert_eq!(out.skipped.to_string(), "1 pipe and 1 socket");
     assert!(out.kept_source);
+    assert_eq!(out.record.label, "Copy “tree” to dest");
     assert_eq!(entries(&f.path("dest/tree")), ["data"]);
     assert_eq!(std::fs::read(f.path("dest/tree/data")).unwrap(), b"data");
     assert_eq!(std::fs::read(f.path("src/tree/data")).unwrap(), b"data");
@@ -2324,7 +2349,7 @@ fn a_symlink_to_a_folder_is_duplicated_as_a_file() {
 }
 
 #[test]
-fn undoing_a_move_across_volumes_reports_a_source_that_cannot_be_removed() {
+fn undoing_a_move_across_volumes_can_retry_after_the_source_cannot_be_trashed() {
     use std::os::unix::fs::PermissionsExt;
     let f = Fixture::new("undo-source-kept");
     f.file("dest/x.txt", "x");
@@ -2338,13 +2363,71 @@ fn undoing_a_move_across_volumes_reports_a_source_that_cannot_be_removed() {
         }],
     };
     std::fs::set_permissions(f.path("dest"), std::fs::Permissions::from_mode(0o555)).unwrap();
-    let _serial = CROSS_DEVICE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    FORCE_CROSS_DEVICE.store(true, Ordering::Relaxed);
+    FORCE_CROSS_DEVICE.set(true);
     let result = undo(&record, &f.trash);
-    FORCE_CROSS_DEVICE.store(false, Ordering::Relaxed);
     std::fs::set_permissions(f.path("dest"), std::fs::Permissions::from_mode(0o755)).unwrap();
-    assert!(matches!(result, Err(OpError::SourceKept { .. })), "{result:?}");
-    assert_eq!(f.snapshot()["src/x.txt"], "x", "the copy is in place");
+    assert!(matches!(result, Err(OpError::CannotTrashSource(..))), "{result:?}");
+    assert!(result.unwrap_err().to_string().contains("was left in place"));
+    assert_eq!(std::fs::read(f.path("dest/x.txt")).unwrap(), b"x");
+    assert!(entries(&f.path("src")).is_empty(), "the failed undo never publishes a copy");
+    assert!(entries(&f.path(".trash")).is_empty());
+
+    let undone = undo(&record, &f.trash).expect("retry with a writable source folder");
+    assert_eq!(std::fs::read(f.path("src/x.txt")).unwrap(), b"x");
+    assert!(!f.path("dest/x.txt").exists());
+    undo(&undone, &f.trash).expect("redo");
+    FORCE_CROSS_DEVICE.set(false);
+    assert_eq!(std::fs::read(f.path("dest/x.txt")).unwrap(), b"x");
+    assert!(!f.path("src/x.txt").exists());
+}
+
+#[test]
+fn undoing_a_cross_volume_move_restores_the_original_if_placement_conflicts() {
+    struct TrashWithConflict {
+        inner: FolderTrash,
+        target: PathBuf,
+    }
+
+    impl Trash for TrashWithConflict {
+        fn trash(&self, path: &Path) -> io::Result<PathBuf> {
+            let trashed = self.inner.trash(path)?;
+            std::fs::write(&self.target, "new occupant")?;
+            Ok(trashed)
+        }
+    }
+
+    let f = Fixture::new("undo-place-conflict");
+    let from = f.file("dest/x.txt", "original");
+    let to = f.dir("src").join("x.txt");
+    let trash = TrashWithConflict { inner: FolderTrash(f.path(".trash")), target: to.clone() };
+    let record = Record {
+        label: "Move".into(),
+        steps: vec![Step::Moved { from: to.clone(), to: from.clone(), identity: FileIdentity::of(&from).ok() }],
+    };
+    FORCE_CROSS_DEVICE.set(true);
+    let result = undo(&record, &trash);
+    FORCE_CROSS_DEVICE.set(false);
+    assert!(matches!(result, Err(OpError::Io(..))), "{result:?}");
+    assert_eq!(std::fs::read(&to).unwrap(), b"new occupant", "do not replace the new occupant");
+    assert_eq!(std::fs::read(&from).unwrap(), b"original", "restore the original to the source");
+    assert!(entries(&f.path(".trash")).is_empty());
+}
+
+#[test]
+fn restoring_from_trash_across_volumes_keeps_the_retired_copy_recoverable() {
+    let f = Fixture::new("undo-trash-cross");
+    let original = f.file("tree/x.txt", "data");
+    let outcome = f.run(Request::Trash { paths: paths(vec![original.clone()]) });
+    ok(&outcome);
+    let trashed = outcome.record.items()[0].now.clone().unwrap();
+    FORCE_CROSS_DEVICE.set(true);
+    let restored = undo(&outcome.record, &f.trash).unwrap();
+    FORCE_CROSS_DEVICE.set(false);
+    assert_eq!(std::fs::read(&original).unwrap(), b"data");
+    assert_eq!(std::fs::read(&trashed).unwrap(), b"data");
+    undo(&restored, &f.trash).expect("redo");
+    assert!(!original.exists());
+    assert_eq!(std::fs::read(&trashed).unwrap(), b"data");
 }
 
 #[test]
@@ -2488,7 +2571,6 @@ fn undoing_a_new_file_refuses_when_a_different_file_has_its_name() {
 #[test]
 fn undoing_a_move_refuses_when_the_moved_file_was_replaced() {
     let f = Fixture::new("undo-changed-moved");
-    let _serial = CROSS_DEVICE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     f.file("src/a.txt", "mine");
     let dest = f.dir("dest");
     let out = f.run(Request::Move { paths: paths(vec![f.path("src/a.txt")]), into: dest.clone() });
@@ -2553,13 +2635,12 @@ fn a_new_file_that_was_renamed_still_undoes() {
 #[test]
 fn a_cross_volume_move_records_the_copy_and_undoes() {
     let f = Fixture::new("undo-cross-volume");
-    let _serial = CROSS_DEVICE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     f.file("src/a.txt", "mine");
     let dest = f.dir("dest");
     let source_inode = FileIdentity::of(&f.path("src/a.txt")).unwrap().ino;
-    FORCE_CROSS_DEVICE.store(true, Ordering::Relaxed);
+    FORCE_CROSS_DEVICE.set(true);
     let out = f.run(Request::Move { paths: paths(vec![f.path("src/a.txt")]), into: dest.clone() });
-    FORCE_CROSS_DEVICE.store(false, Ordering::Relaxed);
+    FORCE_CROSS_DEVICE.set(false);
     ok(&out);
     let Step::Moved { identity: Some(recorded), .. } = &out.record.steps[0] else { panic!("{:?}", out.record) };
     assert_ne!(recorded.ino, source_inode, "the identity is the copy's, not the deleted source's");
@@ -2605,13 +2686,12 @@ fn an_edited_restored_item_still_redoes() {
 #[test]
 fn undoing_an_older_creation_follows_a_later_cross_volume_move() {
     let f = Fixture::new("forward-cross-volume");
-    let _serial = CROSS_DEVICE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let created = f.run(Request::NewFile { parent: f.root.clone() });
     ok(&created);
     let dest = f.dir("dest");
-    FORCE_CROSS_DEVICE.store(true, Ordering::Relaxed);
+    FORCE_CROSS_DEVICE.set(true);
     let moved = f.run(Request::Move { paths: paths(vec![f.path("untitled")]), into: dest.clone() });
-    FORCE_CROSS_DEVICE.store(false, Ordering::Relaxed);
+    FORCE_CROSS_DEVICE.set(false);
     ok(&moved);
     let forwarded = created.record.forwarded([&moved.record]).unwrap();
     undo(&forwarded, &f.trash).expect("the copy is the item the move left, so the older entry undoes");
@@ -2622,9 +2702,9 @@ fn undoing_an_older_creation_follows_a_later_cross_volume_move() {
     let created = f.run(Request::NewFile { parent: f.root.clone() });
     ok(&created);
     let dest = f.dir("dest");
-    FORCE_CROSS_DEVICE.store(true, Ordering::Relaxed);
+    FORCE_CROSS_DEVICE.set(true);
     let moved = f.run(Request::Move { paths: paths(vec![f.path("untitled")]), into: dest.clone() });
-    FORCE_CROSS_DEVICE.store(false, Ordering::Relaxed);
+    FORCE_CROSS_DEVICE.set(false);
     ok(&moved);
     swap_in(&f, &dest.join("untitled"), "replacement");
     let forwarded = created.record.forwarded([&moved.record]).unwrap();

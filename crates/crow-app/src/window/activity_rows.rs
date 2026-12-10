@@ -345,6 +345,14 @@ impl CrowWindow {
                 (stamped, RowDetail { stamp: stamped, note, facts_only, items, more }, jobs)
             };
             let run = jobs.iter().any(Option::is_some);
+            if let Some(ActivityCursor::Item(current, at)) = self.activity_rows.cursor
+                && current == row
+            {
+                let previous = self.activity_rows.details.get(&row).and_then(|old| old.items.get(at));
+                let next = previous.and_then(|old| detail.items.iter().position(|item| item.item == old.item));
+                self.activity_rows.cursor =
+                    Some(next.map_or(ActivityCursor::Row(row), |at| ActivityCursor::Item(row, at)));
+            }
             self.activity_rows.details.insert(row, detail);
             if !run {
                 continue;

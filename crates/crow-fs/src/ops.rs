@@ -13,7 +13,7 @@
 //! - "Replace" stages the new bytes before moving the approved target to the Trash,
 //!   so a failed copy cannot destroy the old item.
 //! - A cancelled or failed copy leaves no partial item behind; the source is untouched.
-//! - A move across volumes deletes the source only after the copy is complete.
+//! - A move across volumes retires a fully copied source through the Trash.
 //! - Undo refuses to overwrite anything that appeared in the meantime.
 
 use crate::listing::{is_package_ext, is_package_ext_bytes};
@@ -620,12 +620,14 @@ pub enum OpError {
         trashed: PathBuf,
         error: Arc<io::Error>,
     },
-    /// A cross-volume move put the destination in place but could not remove the source.
+    /// A cross-volume move put the destination in place but could not trash the source.
     SourceKept {
         source: PathBuf,
         target: PathBuf,
         error: Arc<io::Error>,
     },
+    /// An undo or redo copied into its private stage but could not trash its source.
+    CannotTrashSource(PathBuf, Arc<io::Error>),
     /// An undo must reverse the entire item before retiring its source.
     WouldSkipSpecialFiles(PathBuf, SkippedSpecialFiles),
     /// This filesystem has no verified primitive for the operation.
@@ -669,10 +671,13 @@ impl fmt::Display for OpError {
             OpError::SourceKept { source, target, error } => {
                 write!(
                     f,
-                    "“{}” was copied to “{}”, but the original couldn't be removed: {error}",
+                    "“{}” was copied to “{}”, but the original couldn't be sent to the Trash: {error}",
                     name(source),
                     name(target)
                 )
+            }
+            OpError::CannotTrashSource(path, error) => {
+                write!(f, "“{}” was left in place because it couldn't be sent to the Trash: {error}", name(path))
             }
             OpError::WouldSkipSpecialFiles(path, skipped) => {
                 write!(f, "“{}” was left in place because copying it would skip {skipped}", name(path))
@@ -1342,7 +1347,6 @@ fn undo_step(
     reversed: &mut Record,
     missing: &mut Option<PathBuf>,
 ) -> Result<(), OpError> {
-    let never = AtomicBool::new(false);
     match step {
         Step::Created(path, expected) => {
             // Undoing a creation moves it to the Trash rather than deleting it.
@@ -1365,7 +1369,7 @@ fn undo_step(
             if same_file(from, to) {
                 std::fs::rename(to, from).map_err(io_err(to))?;
             } else {
-                job::move_item(to, from, &never, &mut |_| {})?;
+                job::move_item(to, from, Some(trash))?;
             }
             let identity = identity(from).ok();
             reversed.steps.push(Step::Moved { from: to.clone(), to: from.clone(), identity });
@@ -1388,7 +1392,7 @@ fn undo_step(
             }
             // Nothing edits a file in the Trash, so its content indicators must still match.
             verify(trashed, expected, Match::AfterRename)?;
-            job::move_item(trashed, original, &never, &mut |_| {})?;
+            job::move_item(trashed, original, None)?;
             let identity = identity(original).ok();
             reversed.steps.push(Step::Restored { original: original.clone(), trashed: trashed.clone(), identity });
         }
