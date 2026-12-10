@@ -2,7 +2,7 @@
 //! actions and shortcuts are the menu bar's and the palette's. `crow_macos` shows
 //! them as native menus; the chosen command runs as its action on the list.
 
-use crow_macos::{ContextMenuEntry, MenuShortcut};
+use crow_macos::{ContextMenuEntry, MenuShortcut, SubmenuLine};
 use gpui::{App, KeyBinding};
 
 use crate::keys::{self, KeyScope};
@@ -23,6 +23,7 @@ pub type Slot = Option<CommandId>;
 
 const ITEMS: &[Slot] = &[
     Some(CommandId::Open),
+    Some(CommandId::OpenWith),
     Some(CommandId::ShowPackageContents),
     Some(CommandId::QuickLook),
     Some(CommandId::ShowInfo),
@@ -89,6 +90,7 @@ pub fn slots_for(kind: MenuKind, groups: Groups) -> Vec<Slot> {
     for slot in all {
         if (!groups.link && *slot == Some(CommandId::ShowOriginal))
             || (!groups.has_package && *slot == Some(CommandId::ShowPackageContents))
+            || (!groups.open_with && *slot == Some(CommandId::OpenWith))
         {
             // One line inside a run: no separator to drop.
         } else if !cloud && is_cloud(slot) {
@@ -113,12 +115,15 @@ pub struct Groups {
     pub link: bool,
     /// Show Package Contents: the item under the cursor is a package.
     pub has_package: bool,
+    /// Open With ▸: every selected item is a file or a package (Finder offers no Open With
+    /// on a folder).
+    pub open_with: bool,
 }
 
 impl Groups {
-    pub const NONE: Groups = Groups { cloud: false, link: false, has_package: false };
+    pub const NONE: Groups = Groups { cloud: false, link: false, has_package: false, open_with: false };
     #[cfg(test)]
-    pub const ALL: Groups = Groups { cloud: true, link: true, has_package: true };
+    pub const ALL: Groups = Groups { cloud: true, link: true, has_package: true, open_with: true };
 }
 
 /// What decides which items can act right now.
@@ -140,6 +145,8 @@ pub struct MenuState {
     /// The item under the cursor is an alias or a symbolic link (Show Original).
     pub has_link: bool,
     pub has_package: bool,
+    /// The selection can be opened in an app (Open With ▸).
+    pub can_open_with: bool,
 }
 
 impl MenuState {
@@ -150,7 +157,12 @@ impl MenuState {
 
     /// Which conditional groups the menu shows.
     pub fn groups(self) -> Groups {
-        Groups { cloud: self.has_cloud(), link: self.has_link, has_package: self.has_package }
+        Groups {
+            cloud: self.has_cloud(),
+            link: self.has_link,
+            has_package: self.has_package,
+            open_with: self.can_open_with,
+        }
     }
 }
 
@@ -205,6 +217,8 @@ pub fn entries(
         .iter()
         .map(|slot| match slot {
             None => ContextMenuEntry::Separator,
+            // The pane fills in the apps once they are read off the main thread.
+            Some(CommandId::OpenWith) => ContextMenuEntry::Submenu { title: "Open With".to_owned(), lines: Vec::new() },
             Some(id) => {
                 let command = command(*id);
                 let title = match id {
@@ -220,6 +234,26 @@ pub fn entries(
             }
         })
         .collect()
+}
+
+/// Open With ▸'s lines: the apps, the shared default first and marked, then Other….
+/// Line `n < apps.len()` is `apps[n]`; the last line is Other….
+pub fn open_with_lines(apps: &crow_macos::OpenWithApps) -> Vec<SubmenuLine> {
+    let mut lines: Vec<SubmenuLine> = apps
+        .apps
+        .iter()
+        .enumerate()
+        .map(|(at, app)| {
+            let title = if at == 0 && apps.has_default { format!("{} (default)", app.name) } else { app.name.clone() };
+            SubmenuLine { icon: Some(app.path.clone()), ..SubmenuLine::new(title, false) }
+        })
+        .collect();
+    if lines.is_empty() {
+        lines.push(SubmenuLine { enabled: false, ..SubmenuLine::new("No apps", false) });
+    }
+    lines.push(SubmenuLine::separator());
+    lines.push(SubmenuLine::new("Other…", false));
+    lines
 }
 
 /// What was right-clicked in the sidebar.
@@ -401,7 +435,7 @@ pub fn toolbar_entries(state: MenuState, pins: &[String], cx: &App) -> Vec<Conte
         title: "Pin to Toolbar".to_owned(),
         lines: pinnable()
             .into_iter()
-            .map(|pin| (title(command(pin.command)).to_owned(), crow_core::toolbar::is_pinned(pins, pin.id)))
+            .map(|pin| SubmenuLine::new(title(command(pin.command)), crow_core::toolbar::is_pinned(pins, pin.id)))
             .collect(),
     });
     entries

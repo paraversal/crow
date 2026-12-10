@@ -223,6 +223,7 @@ struct Exits {
     git_review: Option<crate::motion_ui::Leaving<git_review::GitReview>>,
     column_picker: Option<crate::motion_ui::Leaving<column_picker::ColumnPicker>>,
     tag_picker: Option<crate::motion_ui::Leaving<tag_picker::TagPicker>>,
+    app_chooser: Option<crate::motion_ui::Leaving<app_chooser::AppChooser>>,
 }
 
 pub struct CrowWindow {
@@ -234,6 +235,8 @@ pub struct CrowWindow {
     git_review: Option<git_review::GitReview>,
     column_picker: Option<column_picker::ColumnPicker>,
     tag_picker: Option<tag_picker::TagPicker>,
+    /// Open With's app chooser (Other…, the palette's Open With…).
+    app_chooser: Option<app_chooser::AppChooser>,
     /// Benchmark runs leave Recent alone, so its saves don't land in the measurement.
     bench: bool,
     show_hidden: bool,
@@ -437,6 +440,7 @@ impl CrowWindow {
             git_review: None,
             column_picker: None,
             tag_picker: None,
+            app_chooser: None,
             bench,
             show_hidden,
             search_includes_hidden,
@@ -530,6 +534,7 @@ impl CrowWindow {
             || self.git_review.is_some()
             || self.column_picker.is_some()
             || self.tag_picker.is_some()
+            || self.app_chooser.is_some()
     }
 
     /// The focus surfaces the topmost overlay owns, in the precedence the fuzzer's
@@ -559,6 +564,8 @@ impl CrowWindow {
             }
         } else if let Some(palette) = &self.palette {
             allowed.push(("palette", palette.input.read(cx).focus_handle(cx)));
+        } else if let Some(chooser) = &self.app_chooser {
+            allowed.push(("app chooser", chooser.input.read(cx).focus_handle(cx)));
         } else if let Some(picker) = &self.picker {
             allowed.push(("picker", picker.focus.clone()));
         } else if let Some(picker) = &self.column_picker {
@@ -2347,6 +2354,7 @@ impl CrowWindow {
             || self.git_review.is_some()
             || self.column_picker.is_some()
             || self.tag_picker.is_some()
+            || self.app_chooser.is_some()
         {
             return None;
         }
@@ -2953,6 +2961,9 @@ impl CrowWindow {
             PaneEvent::Run(request) => self.run_request(request.clone(), window, cx),
             PaneEvent::BatchRename(entries) => self.open_batch_rename(entries.clone(), window, cx),
             PaneEvent::ChooseTags => self.open_tag_picker(window, cx),
+            PaneEvent::ChooseApp { paths, suggested } => {
+                self.open_app_chooser(paths.clone(), suggested.clone(), window, cx)
+            }
             PaneEvent::Copy { paths, cut } => self.copy_paths(paths.clone(), *cut, cx),
             PaneEvent::Entered(dir) => {
                 // A stale message would otherwise outlive the place it described (Q2).
@@ -3444,6 +3455,9 @@ impl CrowWindow {
             SearchEvent::Copy { paths, cut } => self.copy_paths(paths.clone(), *cut, cx),
             SearchEvent::Save => self.save_search(&SaveSearch, window, cx),
             SearchEvent::BatchRename(entries) => self.open_batch_rename(entries.clone(), window, cx),
+            SearchEvent::ChooseApp { paths, suggested } => {
+                self.open_app_chooser(paths.clone(), suggested.clone(), window, cx)
+            }
         }
     }
 
@@ -4212,6 +4226,7 @@ impl Render for CrowWindow {
         let column_picker = lend!(column_picker, self.render_column_picker(window, cx));
         let tag_picker = lend!(tag_picker, self.render_tag_picker(cx));
         let palette = lend!(palette, self.render_palette(window, cx));
+        let app_chooser = lend!(app_chooser, self.render_app_chooser(window, cx));
         if !behind.is_empty() {
             window.request_animation_frame();
         }
@@ -4443,6 +4458,7 @@ impl Render for CrowWindow {
             .children(column_picker)
             .children(tag_picker)
             .children(palette)
+            .children(app_chooser)
     }
 }
 
@@ -4520,6 +4536,9 @@ impl CrowWindow {
             ),
             Some(Sheet::Onboarding { .. }) => out.extend(["onboarding-no", "onboarding-show"].map(str::to_owned)),
             _ => {}
+        }
+        if self.app_chooser.is_some() {
+            out.extend((0..6).map(|index| format!("app-chooser-row-{index}")));
         }
         if self.tag_picker.is_some() {
             out.extend((0..8).map(|index| format!("tag-toggle-{index}")));
@@ -4748,6 +4767,7 @@ fn missing_focus_violation(focus_required: bool) -> Option<crate::fuzz::Violatio
 }
 
 mod activity_rows;
+mod app_chooser;
 pub(crate) mod batch_rename;
 pub(crate) mod column_picker;
 pub(crate) mod git_review;
@@ -4757,6 +4777,7 @@ mod path_edit;
 pub(crate) mod saved_query_form;
 pub(crate) mod shelf;
 pub(crate) mod side_panes;
+pub(crate) use app_chooser::open_with;
 mod tag_picker;
 
 /// A toolbar button's click as a small square to point a popover at: the button itself

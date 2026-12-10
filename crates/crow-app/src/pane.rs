@@ -37,8 +37,8 @@ use crate::actions::{
     BeginJump, BeginMark, ChooseTags, ClearFilter, Compress, CopyFiles, CopyPath, CutFiles, DeletePermanently,
     DownloadNow, Duplicate, EnterRow, ExtendDown, ExtendToFirst, ExtendToLast, ExtendUp, FilterFocusField,
     FilterFocusResults, KeepDownloaded, MakeAlias, MakeSymlink, MoveDown, MoveLeft, MoveRight, MoveToFirst, MoveToLast,
-    MoveToTrash, MoveUp, NewFile, NewFolder, OpenSelection, OpenTerminal, PasteFiles, PasteMoveFiles, QuickLook,
-    RemoveDownload, Rename, SelectAll, Share, ShowInFinder, ShowOriginal, ShowPackageContents, StartFilter,
+    MoveToTrash, MoveUp, NewFile, NewFolder, OpenSelection, OpenTerminal, OpenWith, PasteFiles, PasteMoveFiles,
+    QuickLook, RemoveDownload, Rename, SelectAll, Share, ShowInFinder, ShowOriginal, ShowPackageContents, StartFilter,
 };
 use crate::chrome::with_tooltip;
 use crate::cloud_status::{self, CloudSource, CloudStatusService};
@@ -138,6 +138,11 @@ pub enum PaneEvent {
     SaveSearch,
     /// The focused folder filter wants its tag picker opened.
     ChooseTags,
+    /// Open With ▸ Other… or Open With…: choose an app for `paths`, `suggested` first.
+    ChooseApp {
+        paths: Vec<PathBuf>,
+        suggested: crow_macos::OpenWithApps,
+    },
     FocusSidebar,
     /// Vim marks: `m x` (set) or `'x` (jump) for the letter `key`.
     Mark {
@@ -547,6 +552,8 @@ pub struct Pane {
     context_menu_git: Option<PathBuf>,
     /// The open menu was built with the iCloud group (see `context_menu::slots_for`).
     context_menu_groups: crate::context_menu::Groups,
+    /// The open menu's Open With ▸: the files it opens and the apps its lines name.
+    context_menu_open_with: Option<(Vec<PathBuf>, crow_macos::OpenWithApps)>,
     /// The last selection signature announced to plugin hooks, per column.
     plugin_selection: HashMap<usize, u64>,
     /// The focused surface whose plugin scope was last announced.
@@ -732,6 +739,7 @@ impl Pane {
             context_menu_plugins: Vec::new(),
             context_menu_git: None,
             context_menu_groups: crate::context_menu::Groups::NONE,
+            context_menu_open_with: None,
             plugin_selection: HashMap::new(),
             plugin_scope: None,
             sidebar_walk: false,
@@ -1495,6 +1503,9 @@ impl Pane {
             SearchEvent::Copy { paths, cut } => cx.emit(PaneEvent::Copy { paths: paths.clone(), cut: *cut }),
             SearchEvent::Save => cx.emit(PaneEvent::SaveSearch),
             SearchEvent::BatchRename(entries) => cx.emit(PaneEvent::BatchRename(entries.clone())),
+            SearchEvent::ChooseApp { paths, suggested } => {
+                cx.emit(PaneEvent::ChooseApp { paths: paths.clone(), suggested: suggested.clone() })
+            }
         }
     }
 
@@ -1866,6 +1877,7 @@ impl Pane {
             CommandId::PasteMove => self.paste_move_files(&PasteMoveFiles, window, cx),
             CommandId::CopyPath => self.copy_path(&CopyPath, window, cx),
             CommandId::Share => self.share(&Share, window, cx),
+            CommandId::OpenWith => self.open_with(&OpenWith, window, cx),
             CommandId::ShowInFinder => self.show_in_finder(&ShowInFinder, window, cx),
             CommandId::OpenTerminal => self.open_terminal(&OpenTerminal, window, cx),
             CommandId::ShowSpaceUsed => self.show_space_used(cx),
@@ -3474,6 +3486,7 @@ impl Pane {
                 .is_some_and(|parent| read_only_volume(parent, cx).is_some()),
             has_link: folder.cursor_entry().is_some_and(|entry| entry.is_alias || entry.is_symlink),
             has_package: folder.cursor_entry().is_some_and(Entry::is_package),
+            can_open_with: self.open_with_targets(cx).is_some(),
             ..self.folder_menu_state(true, cx)
         }
     }
@@ -3576,6 +3589,13 @@ impl Pane {
         }
         self.context_menu = Some(kind);
         self.context_menu_groups = state.groups();
+        self.context_menu_open_with = None;
+        if state.groups().open_with
+            && let Some(targets) = self.open_with_targets(cx)
+        {
+            self.open_items_menu_with_apps(entries, targets, window, cx);
+            return;
+        }
         let (sender, receiver) = futures::channel::oneshot::channel();
         // Off the main thread (tests) the recorder answers at once; in the app the
         // native menu calls back when it closes.
@@ -3912,9 +3932,113 @@ impl Pane {
     }
 
     /// The menu closed, with the item at `chosen` picked (an index into its slots), or none.
+    /// The items menu with Open With ▸: its apps are read off the main thread first, then the
+    /// menu opens at the right-click that asked for it.
+    fn open_items_menu_with_apps(
+        &mut self,
+        mut entries: Vec<crow_macos::ContextMenuEntry>,
+        targets: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let effects = crate::effects::effects(cx);
+        let Some(show) = effects.hold_context_menu(window) else {
+            self.context_menu = None;
+            self.context_menu_plugins.clear();
+            self.context_menu_git = None;
+            return;
+        };
+        let lookup = {
+            let targets = targets.clone();
+            cx.background_spawn(async move { effects.apps_to_open(&targets) })
+        };
+        cx.spawn_in(window, async move |this, cx| {
+            let apps = lookup.await;
+            let receiver = this
+                .update_in(cx, |this, _, cx| {
+                    for entry in &mut entries {
+                        if let crow_macos::ContextMenuEntry::Submenu { title, lines } = entry
+                            && title == "Open With"
+                        {
+                            *lines = crate::context_menu::open_with_lines(&apps);
+                        }
+                    }
+                    this.context_menu_open_with = Some((targets, apps));
+                    let (sender, receiver) = futures::channel::oneshot::channel();
+                    let shown = show(
+                        entries,
+                        Box::new(move |chosen| {
+                            sender.send(chosen).ok();
+                        }),
+                    );
+                    if !shown {
+                        this.context_menu = None;
+                        this.context_menu_plugins.clear();
+                        this.context_menu_git = None;
+                        this.context_menu_open_with = None;
+                        cx.notify();
+                    }
+                    shown.then_some(receiver)
+                })
+                .ok()
+                .flatten();
+            let Some(receiver) = receiver else { return };
+            let chosen = receiver.await.ok().flatten();
+            this.update_in(cx, |this, window, cx| this.context_menu_closed(chosen, window, cx)).ok();
+        })
+        .detach();
+    }
+
+    /// The files Open With acts on: the selection, when it holds no plain folder.
+    fn open_with_targets(&self, cx: &App) -> Option<Vec<PathBuf>> {
+        let folder = self.focused_folder().read(cx);
+        let mut targets = Vec::new();
+        for entry in folder.selected_rows() {
+            if entry.is_dir && !entry.is_package() {
+                return None;
+            }
+            targets.push(entry.path.clone());
+        }
+        (!targets.is_empty()).then_some(targets)
+    }
+
+    /// Open With… (File menu, palette): the chooser, the apps for the selection first.
+    fn open_with(&mut self, _: &OpenWith, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(targets) = self.open_with_targets(cx) else {
+            let text = if self.selected_count(cx) == 0 { "Select the files to open" } else { "Folders open in Crow" };
+            crate::operations::message(text, false, cx);
+            return;
+        };
+        let effects = crate::effects::effects(cx);
+        let lookup = {
+            let targets = targets.clone();
+            cx.background_spawn(async move { effects.apps_to_open(&targets) })
+        };
+        cx.spawn(async move |this, cx| {
+            let suggested = lookup.await;
+            this.update(cx, |_, cx| cx.emit(PaneEvent::ChooseApp { paths: targets, suggested })).ok();
+        })
+        .detach();
+    }
+
     fn context_menu_closed(&mut self, chosen: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(kind) = self.context_menu.take() else { return };
         let slots = crate::context_menu::slots_for(kind, self.context_menu_groups);
+        let open_with = self.context_menu_open_with.take();
+        if let Some((entry, line)) = chosen.and_then(crow_macos::submenu_choice)
+            && slots.get(entry) == Some(&Some(CommandId::OpenWith))
+            && let Some((targets, apps)) = open_with
+        {
+            self.context_menu_plugins.clear();
+            self.context_menu_git = None;
+            window.focus(&self.focus, cx);
+            match apps.apps.get(line) {
+                Some(app) => crate::window::open_with(targets, app.path.clone(), cx),
+                // The last line: Other….
+                None => cx.emit(PaneEvent::ChooseApp { paths: targets, suggested: apps }),
+            }
+            return;
+        }
         let builtins = slots.len();
         let git = self.context_menu_git.take();
         let after_builtins = builtins + 1 + usize::from(git.is_some());
@@ -3943,6 +4067,12 @@ impl Pane {
     #[cfg(test)]
     pub fn context_menu(&self) -> Option<MenuKind> {
         self.context_menu
+    }
+
+    /// The open menu's conditional groups, so a test picks a line by the menu's own slots.
+    #[cfg(test)]
+    pub fn context_menu_groups(&self) -> crate::context_menu::Groups {
+        self.context_menu_groups
     }
 
     #[cfg(test)]
@@ -6927,6 +7057,7 @@ impl Render for Pane {
                     .on_action(cx.listener(Self::paste_move_files))
                     .on_action(cx.listener(Self::copy_path))
                     .on_action(cx.listener(Self::share))
+                    .on_action(cx.listener(Self::open_with))
                     .on_action(cx.listener(Self::show_in_finder))
                     .on_action(cx.listener(Self::open_terminal))
                     .when(cloud.download_now, |list| list.on_action(cx.listener(Self::download_now)))

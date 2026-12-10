@@ -509,11 +509,12 @@ mod tests {
                 CommandId::MakeSymlink,
                 CommandId::ShowPackageContents,
                 CommandId::Share,
+                CommandId::OpenWith,
             ] {
                 let command = COMMANDS.iter().find(|c| c.id == id).unwrap();
                 assert_eq!(text(command.action, command.scope, cx), None, "{id:?} has no binding");
             }
-            assert_eq!(COMMANDS.len(), expected.len() + 35, "every command is in the table");
+            assert_eq!(COMMANDS.len(), expected.len() + 36, "every command is in the table");
         });
     }
 }

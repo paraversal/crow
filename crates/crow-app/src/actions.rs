@@ -119,6 +119,8 @@ actions!(
         PasteFiles,
         PasteMoveFiles,
         CopyPath,
+        /// Open With…: choose an app for the selected files.
+        OpenWith,
         /// Share… the selection: AirDrop, Mail, Messages and the system's other services.
         Share,
         ShowInFinder,

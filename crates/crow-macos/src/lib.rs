@@ -15,6 +15,7 @@ mod icons;
 mod input_diag;
 mod metadata;
 mod names;
+mod open_with;
 mod quick_look;
 mod share;
 mod sound;
@@ -29,7 +30,8 @@ pub use cloud::{
     start_download as cloud_start_download, status as cloud_status, status_batch as cloud_status_batch,
 };
 pub use context_menu::{
-    ContextMenuEntry, MenuShortcut, SUBMENU_BASE, SUBMENU_STRIDE, show_context_menu, submenu_choice,
+    ContextMenuEntry, MenuAnchor, MenuShortcut, SUBMENU_BASE, SUBMENU_STRIDE, SubmenuLine, capture_menu_anchor,
+    show_context_menu, submenu_choice, submenu_index,
 };
 pub use drag::{ComboDrag, begin_drag, drop_is_premature, remember_mouse_down};
 pub use files::{SystemTrash, open_path, pasteboard_change_count, read_file_urls, write_file_urls};
@@ -41,6 +43,7 @@ pub use metadata::{
     Permissions, kind_name, package_type, permissions, tags, tags_checked, thumbnail_png, type_identifiers,
 };
 pub use names::{display_component_paths, display_components, display_name_at, localized_display_name_at};
+pub use open_with::{OpenWithApp, OpenWithApps, app_name, apps_to_open, open_with_app};
 pub use quick_look::{QuickLookKey, set_quick_look_key_handler, toggle_quick_look, update_quick_look};
 pub use share::{ShareAnchor, show_share_picker};
 pub use sound::{Sound, beep, play, preload, set_volume, stop, ui_sounds_enabled};

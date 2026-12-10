@@ -11,8 +11,8 @@ use std::cell::Cell;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
-use objc2_app_kit::{NSApplication, NSEventModifierFlags, NSMenu, NSMenuItem};
-use objc2_foundation::{NSInteger, NSString};
+use objc2_app_kit::{NSApplication, NSEvent, NSEventModifierFlags, NSMenu, NSMenuItem, NSView, NSWorkspace};
+use objc2_foundation::{NSInteger, NSSize, NSString};
 use raw_window_handle::HasWindowHandle;
 
 use crate::drag::ns_view;
@@ -39,18 +39,48 @@ pub enum ContextMenuEntry {
         checked: bool,
     },
     Separator,
-    /// A line that opens a submenu of checkable lines (`(title, checked)`). Choosing one
-    /// reports `SUBMENU_BASE + entry * SUBMENU_STRIDE + line`; see [`submenu_choice`].
+    /// A line that opens a submenu. Choosing one of its lines reports
+    /// `SUBMENU_BASE + entry * SUBMENU_STRIDE + line`; see [`submenu_choice`].
     Submenu {
         title: String,
-        lines: Vec<(String, bool)>,
+        lines: Vec<SubmenuLine>,
     },
+}
+
+/// One line of a submenu.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SubmenuLine {
+    pub title: String,
+    /// Drawn with a check mark.
+    pub checked: bool,
+    pub enabled: bool,
+    /// Drawn with this file's Finder icon (an app's, in Open With).
+    pub icon: Option<std::path::PathBuf>,
+    /// A separator line, not a choice.
+    pub separator: bool,
+}
+
+impl SubmenuLine {
+    /// A plain line, checked or not.
+    pub fn new(title: impl Into<String>, checked: bool) -> Self {
+        SubmenuLine { title: title.into(), checked, enabled: true, icon: None, separator: false }
+    }
+
+    /// A separator between groups of lines.
+    pub fn separator() -> Self {
+        SubmenuLine { separator: true, ..SubmenuLine::new("", false) }
+    }
 }
 
 /// A submenu line's choice is reported above any top-level index.
 pub const SUBMENU_BASE: usize = 1_000_000;
 /// Room for this many lines per submenu in the reported choice.
 pub const SUBMENU_STRIDE: usize = 1_000;
+
+/// The choice a submenu's `line` reports; the inverse of [`submenu_choice`].
+pub fn submenu_index(entry: usize, line: usize) -> usize {
+    SUBMENU_BASE + entry * SUBMENU_STRIDE + line
+}
 
 /// The `(entry, line)` a choice names, when it came from a submenu.
 pub fn submenu_choice(chosen: usize) -> Option<(usize, usize)> {
@@ -93,9 +123,45 @@ pub fn show_context_menu(
     entries: Vec<ContextMenuEntry>,
     done: impl FnOnce(Option<usize>) + 'static,
 ) -> bool {
-    let Some(mtm) = main_thread() else { return false };
-    let Some(view) = ns_view(window) else { return false };
-    let Some(event) = NSApplication::sharedApplication(mtm).currentEvent() else { return false };
+    match capture_menu_anchor(window) {
+        Some(anchor) => anchor.show(entries, done),
+        None => false,
+    }
+}
+
+/// Where a context menu opens: the window's view and the event (a right-click) that asked
+/// for it, kept so the menu can open after its lines are read off the main thread.
+pub struct MenuAnchor {
+    view: Retained<NSView>,
+    event: Retained<NSEvent>,
+}
+
+/// The anchor for a menu at the current event in `window`; `None` when there is no event or
+/// view to open it from (off the main thread, in tests).
+pub fn capture_menu_anchor(window: &impl HasWindowHandle) -> Option<MenuAnchor> {
+    let mtm = main_thread()?;
+    let view = ns_view(window)?;
+    let event = NSApplication::sharedApplication(mtm).currentEvent()?;
+    Some(MenuAnchor { view, event })
+}
+
+impl MenuAnchor {
+    /// Show `entries` at the captured event, as [`show_context_menu`] does.
+    pub fn show(self, entries: Vec<ContextMenuEntry>, done: impl FnOnce(Option<usize>) + 'static) -> bool {
+        let Some(mtm) = main_thread() else { return false };
+        let MenuAnchor { view, event } = self;
+        show_at(mtm, view, event, entries, done);
+        true
+    }
+}
+
+fn show_at(
+    mtm: MainThreadMarker,
+    view: Retained<NSView>,
+    event: Retained<NSEvent>,
+    entries: Vec<ContextMenuEntry>,
+    done: impl FnOnce(Option<usize>) + 'static,
+) {
     let done = Cell::new(Some(done));
     on_main_queue(move || {
         let Some(done) = done.take() else { return };
@@ -110,20 +176,32 @@ pub fn show_context_menu(
                     item.setTitle(&NSString::from_str(title));
                     let sub = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str(title));
                     sub.setAutoenablesItems(false);
-                    for (line, (line_title, checked)) in lines.iter().enumerate() {
+                    for (line, entry) in lines.iter().enumerate() {
+                        if entry.separator {
+                            sub.addItem(&NSMenuItem::separatorItem(mtm));
+                            continue;
+                        }
                         // SAFETY: the selector is implemented by MenuTarget, set as the target below.
                         let child = unsafe {
                             NSMenuItem::initWithTitle_action_keyEquivalent(
                                 NSMenuItem::alloc(mtm),
-                                &NSString::from_str(line_title),
+                                &NSString::from_str(&entry.title),
                                 Some(sel!(crowContextMenuChose:)),
                                 &NSString::from_str(""),
                             )
                         };
                         // SAFETY: the target outlives the menu: both live until this block returns.
                         unsafe { child.setTarget(Some(&*target as &AnyObject)) };
-                        child.setTag((SUBMENU_BASE + ix * SUBMENU_STRIDE + line) as NSInteger);
-                        child.setState(if *checked { 1 } else { 0 });
+                        child.setTag(submenu_index(ix, line) as NSInteger);
+                        child.setState(if entry.checked { 1 } else { 0 });
+                        child.setEnabled(entry.enabled);
+                        if let Some(icon) = &entry.icon {
+                            // An app's icon, as Finder's Open With draws it. NSWorkspace caches
+                            // icons; a few apps cost ~2 ms cold, like a row's icon (#47).
+                            let image = NSWorkspace::sharedWorkspace().iconForFile(&crate::ns_string(icon));
+                            image.setSize(NSSize::new(16., 16.));
+                            child.setImage(Some(&image));
+                        }
                         sub.addItem(&child);
                     }
                     item.setSubmenu(Some(&sub));
@@ -158,7 +236,6 @@ pub fn show_context_menu(
         NSMenu::popUpContextMenu_withEvent_forView(&menu, &event, &view);
         done(target.ivars().get().and_then(|tag| usize::try_from(tag).ok()));
     });
-    true
 }
 
 fn modifier_mask(shortcut: &MenuShortcut) -> NSEventModifierFlags {

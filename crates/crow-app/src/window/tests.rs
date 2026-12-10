@@ -4937,7 +4937,9 @@ fn open_terminal_failure_shows_the_status_line(cx: &mut TestAppContext) {
 
 /// The titles of the last context menu built, `"—"` for a separator, with `(off)` after a dimmed line.
 fn last_menu_titles(cx: &mut VisualTestContext) -> Vec<String> {
-    use crow_macos::ContextMenuEntry;
+    use crow_macos::{ContextMenuEntry, SubmenuLine};
+    // A menu with Open With ▸ opens once its apps are read off the main thread.
+    cx.run_until_parked();
     let entries = effect_calls(cx)
         .into_iter()
         .rev()
@@ -4955,7 +4957,12 @@ fn last_menu_titles(cx: &mut VisualTestContext) -> Vec<String> {
             ContextMenuEntry::Submenu { title, lines } => {
                 let lines: Vec<_> = lines
                     .into_iter()
-                    .map(|(line, checked)| format!("{}{line}", if checked { "✓ " } else { "" }))
+                    .map(|line| match line {
+                        SubmenuLine { separator: true, .. } => "—".to_owned(),
+                        SubmenuLine { title, checked, enabled, .. } => {
+                            format!("{}{title}{}", if checked { "✓ " } else { "" }, if enabled { "" } else { " (off)" })
+                        }
+                    })
                     .collect();
                 format!("{title} ▸ {}", lines.join(" | "))
             }
@@ -5168,7 +5175,8 @@ fn context_menu_records_entries_and_runs_a_scripted_choice(cx: &mut TestAppConte
     let root = fixture("effects-menu");
     let (view, mut cx) = open(cx, &root);
     click_selector(&mut cx, "row-notes.txt");
-    let ix = crate::context_menu::slots_for(MenuKind::Items, crate::context_menu::Groups::NONE)
+    let file = crate::context_menu::Groups { open_with: true, ..crate::context_menu::Groups::NONE };
+    let ix = crate::context_menu::slots_for(MenuKind::Items, file)
         .iter()
         .position(|slot| *slot == Some(CommandId::MoveToTrash))
         .expect("the trash line is in the menu");
@@ -16145,11 +16153,10 @@ fn open_menu(view: &Entity<CrowWindow>, cx: &VisualTestContext) -> Option<crate:
 /// Pick the menu line running `id`, as a click on it would.
 fn choose(view: &Entity<CrowWindow>, cx: &mut VisualTestContext, id: CommandId) {
     let kind = open_menu(view, cx).expect("a menu is open");
-    let ix = crate::context_menu::slots_for(kind, crate::context_menu::Groups::NONE)
-        .iter()
-        .position(|slot| *slot == Some(id))
-        .expect("in the menu");
     let pane = pane(view, cx);
+    let groups = pane.read_with(cx, |p, _| p.context_menu_groups());
+    let ix =
+        crate::context_menu::slots_for(kind, groups).iter().position(|slot| *slot == Some(id)).expect("in the menu");
     pane.update_in(cx, |p, window, cx| p.choose_context_item(Some(ix), window, cx));
     cx.run_until_parked();
 }
@@ -17266,7 +17273,8 @@ fn fuzzed_right_click_runs_the_chosen_item(cx: &mut TestAppContext) {
     use crate::fuzz::Step;
     use crate::palette::CommandId;
     let tree = fuzz_tree("fuzz-menu", 40);
-    let trash = crate::context_menu::slots_for(MenuKind::Items, crate::context_menu::Groups::NONE)
+    let file = crate::context_menu::Groups { open_with: true, ..crate::context_menu::Groups::NONE };
+    let trash = crate::context_menu::slots_for(MenuKind::Items, file)
         .iter()
         .position(|slot| *slot == Some(CommandId::MoveToTrash));
     let found = replay(
@@ -23311,7 +23319,7 @@ fn show_package_contents_only_appears_in_a_package_context_menu(cx: &mut TestApp
     let package_row = row_center(&mut cx, "row-Test.app");
     right_click(&mut cx, package_row);
     assert!(last_menu_titles(&mut cx).iter().any(|title| title == "Show Package Contents"));
-    let index = slots_for(MenuKind::Items, Groups { has_package: true, ..Groups::NONE })
+    let index = slots_for(MenuKind::Items, Groups { has_package: true, open_with: true, ..Groups::NONE })
         .iter()
         .position(|slot| *slot == Some(CommandId::ShowPackageContents))
         .unwrap();
@@ -23635,4 +23643,144 @@ fn share_from_a_search_result_menu_shares_the_result(cx: &mut TestAppContext) {
     search.update_in(&mut cx, |search, window, cx| search.choose_menu_item(Some(ix), window, cx));
     cx.run_until_parked();
     assert!(effect_calls(&mut cx).contains(&Call::Share(vec![path])));
+}
+
+fn open_with_script(cx: &mut VisualTestContext) {
+    use crow_macos::{OpenWithApp, OpenWithApps};
+    let app =
+        |name: &str| OpenWithApp { path: PathBuf::from(format!("/Applications/{name}.app")), name: name.to_owned() };
+    cx.update(|_, cx| {
+        crate::effects::recording(cx).expect("recording effects").set_open_with_apps(
+            OpenWithApps { apps: vec![app("TextEdit"), app("BBEdit")], has_default: true },
+            vec![app("Calculator"), app("TextEdit"), app("BBEdit"), app("Safari")],
+        )
+    });
+}
+
+/// The lines of the last menu's Open With submenu.
+fn open_with_lines(titles: &[String]) -> Vec<String> {
+    let line = titles.iter().find(|t| t.starts_with("Open With ▸")).cloned().unwrap_or_default();
+    line.trim_start_matches("Open With ▸").split(" | ").map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).collect()
+}
+
+#[gpui::test]
+fn open_with_lists_the_default_app_first_then_other(cx: &mut TestAppContext) {
+    use crate::effects::Call;
+    let root = fixture("open-with-menu");
+    let (view, mut cx) = open(cx, &root);
+    open_with_script(&mut cx);
+    settle(&view, &mut cx);
+    let notes = row_center(&mut cx, "row-notes.txt");
+    right_click(&mut cx, notes);
+    cx.run_until_parked();
+    let titles = last_menu_titles(&mut cx);
+    let open = titles.iter().position(|t| t == "Open").expect("Open");
+    assert!(titles[open + 1].starts_with("Open With"), "after Open: {titles:?}");
+    assert_eq!(open_with_lines(&titles), ["TextEdit (default)", "BBEdit", "—", "Other…"]);
+    // The second app: the files open in it.
+    let ix = crate::context_menu::slots_for(
+        crate::context_menu::MenuKind::Items,
+        pane(&view, &cx).read_with(&cx, |p, _| p.context_menu_groups()),
+    )
+    .iter()
+    .position(|slot| *slot == Some(CommandId::OpenWith))
+    .expect("Open With in the menu");
+    let choice = crow_macos::submenu_index(ix, 1);
+    pane(&view, &cx).update_in(&mut cx, |p, window, cx| p.choose_context_item(Some(choice), window, cx));
+    cx.run_until_parked();
+    let calls = effect_calls(&mut cx);
+    assert!(
+        calls.contains(&Call::OpenWith(vec![root.join("notes.txt")], PathBuf::from("/Applications/BBEdit.app"))),
+        "{calls:?}"
+    );
+}
+
+#[gpui::test]
+fn open_with_is_not_offered_for_a_folder(cx: &mut TestAppContext) {
+    let root = fixture("open-with-folder");
+    let (view, mut cx) = open(cx, &root);
+    open_with_script(&mut cx);
+    settle(&view, &mut cx);
+    let beta = row_center(&mut cx, "row-beta");
+    right_click(&mut cx, beta);
+    cx.run_until_parked();
+    let titles = last_menu_titles(&mut cx);
+    assert!(!titles.iter().any(|t| t.starts_with("Open With")), "{titles:?}");
+}
+
+#[gpui::test]
+fn open_with_says_so_when_no_app_opens_the_file(cx: &mut TestAppContext) {
+    let root = fixture("open-with-none");
+    let (view, mut cx) = open(cx, &root);
+    settle(&view, &mut cx);
+    let notes = row_center(&mut cx, "row-notes.txt");
+    right_click(&mut cx, notes);
+    cx.run_until_parked();
+    assert_eq!(open_with_lines(&last_menu_titles(&mut cx)), ["No apps (off)", "—", "Other…"]);
+}
+
+#[gpui::test]
+fn open_with_other_opens_the_chooser_and_return_opens_the_app(cx: &mut TestAppContext) {
+    use crate::effects::Call;
+    let root = fixture("open-with-other");
+    let (view, mut cx) = open(cx, &root);
+    open_with_script(&mut cx);
+    settle(&view, &mut cx);
+    cx.simulate_keystrokes("down down");
+    assert_eq!(selected_names(&view, &cx), ["notes.txt"]);
+    pane(&view, &cx).update_in(&mut cx, |p, window, cx| p.run_command(CommandId::OpenWith, window, cx));
+    cx.run_until_parked();
+    let rows = view.read_with(&cx, |w, _| w.app_chooser_rows()).expect("the chooser is open");
+    assert_eq!(rows, ["# Suggested", "> TextEdit (default)", "BBEdit", "# All Apps", "Calculator", "Safari"],);
+    let found = violations(&view, &mut cx);
+    assert!(found.is_empty(), "{found:?}");
+    cx.simulate_keystrokes("down down");
+    let rows = view.read_with(&cx, |w, _| w.app_chooser_rows()).expect("still open");
+    assert_eq!(rows[4], "> Calculator", "the cursor skips the title: {rows:?}");
+    cx.simulate_input("saf");
+    cx.run_until_parked();
+    let rows = view.read_with(&cx, |w, _| w.app_chooser_rows()).expect("still open");
+    assert_eq!(rows, ["# All Apps", "> Safari"]);
+    effect_calls(&mut cx);
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert!(view.read_with(&cx, |w, _| w.app_chooser_rows()).is_none(), "closed");
+    let calls = effect_calls(&mut cx);
+    assert!(
+        calls.contains(&Call::OpenWith(vec![root.join("notes.txt")], PathBuf::from("/Applications/Safari.app"))),
+        "{calls:?}"
+    );
+}
+
+#[gpui::test]
+fn escape_closes_the_app_chooser_without_opening(cx: &mut TestAppContext) {
+    use crate::effects::Call;
+    let root = fixture("open-with-escape");
+    let (view, mut cx) = open(cx, &root);
+    open_with_script(&mut cx);
+    settle(&view, &mut cx);
+    cx.simulate_keystrokes("down down");
+    pane(&view, &cx).update_in(&mut cx, |p, window, cx| p.run_command(CommandId::OpenWith, window, cx));
+    cx.run_until_parked();
+    assert!(view.read_with(&cx, |w, _| w.app_chooser_rows()).is_some());
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(view.read_with(&cx, |w, _| w.app_chooser_rows()).is_none());
+    assert!(!effect_calls(&mut cx).iter().any(|call| matches!(call, Call::OpenWith(..))));
+    let found = violations(&view, &mut cx);
+    assert!(found.is_empty(), "focus is back on the list: {found:?}");
+}
+
+#[gpui::test]
+fn open_with_on_a_folder_says_folders_open_in_crow(cx: &mut TestAppContext) {
+    let root = fixture("open-with-folder-cmd");
+    let (view, mut cx) = open(cx, &root);
+    settle(&view, &mut cx);
+    cx.simulate_keystrokes("down");
+    assert_eq!(selected_names(&view, &cx), ["beta"]);
+    pane(&view, &cx).update_in(&mut cx, |p, window, cx| p.run_command(CommandId::OpenWith, window, cx));
+    cx.run_until_parked();
+    let message = cx.read(|cx| cx.global::<Operations>().message.clone().map(|(text, _)| text.to_string()));
+    assert_eq!(message.as_deref(), Some("Folders open in Crow"));
+    assert!(view.read_with(&cx, |w, _| w.app_chooser_rows()).is_none());
 }

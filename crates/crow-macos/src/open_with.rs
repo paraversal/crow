@@ -1,0 +1,180 @@
+//! Open With: the apps Launch Services offers for files, and opening files in one of them.
+//!
+//! The lookups read the Launch Services database, so they run on a background thread
+//! (`NSWorkspace` answers from any thread); only the menu's icons are drawn on the main
+//! thread, from the same cache as the rows' icons.
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+
+use objc2::rc::{Retained, autoreleasepool};
+use objc2_app_kit::{NSWorkspace, NSWorkspaceOpenConfiguration};
+use objc2_foundation::{NSArray, NSURL};
+
+use crate::{localized_display_name_at, ns_url};
+
+/// One app that can open the files, with the name Finder shows for it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpenWithApp {
+    pub path: PathBuf,
+    pub name: String,
+}
+
+/// The apps for a set of files: the one they open in by default first, when they share it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OpenWithApps {
+    pub apps: Vec<OpenWithApp>,
+    /// `apps[0]` is the files' default app.
+    pub has_default: bool,
+}
+
+/// The apps that open every one of `paths` (Finder's rule for a mixed selection). The
+/// shared default app comes first; the rest follow by name. Blocks on Launch Services: call
+/// it off the main thread.
+pub fn apps_to_open(paths: &[PathBuf]) -> OpenWithApps {
+    autoreleasepool(|_| {
+        let workspace = NSWorkspace::sharedWorkspace();
+        let mut shared: Option<Vec<PathBuf>> = None;
+        let mut defaults: HashSet<Option<PathBuf>> = HashSet::new();
+        for path in paths {
+            let url = ns_url(path);
+            let apps: Vec<PathBuf> =
+                workspace.URLsForApplicationsToOpenURL(&url).iter().filter_map(|url| url_path(&url)).collect();
+            defaults.insert(workspace.URLForApplicationToOpenURL(&url).and_then(|url| url_path(&url)));
+            shared = Some(match shared {
+                None => apps,
+                Some(before) => before.into_iter().filter(|app| apps.contains(app)).collect(),
+            });
+        }
+        let default = (defaults.len() == 1).then(|| defaults.into_iter().next().flatten()).flatten();
+        let named = shared.unwrap_or_default().into_iter().map(|path| (app_name(&path), path)).collect();
+        ordered(named, default.as_deref())
+    })
+}
+
+/// `apps` as the submenu lists them: the default first, then by name, case ignored. Two
+/// apps with one name (two copies of an editor) say which folder each is in.
+fn ordered(apps: Vec<(String, PathBuf)>, default: Option<&Path>) -> OpenWithApps {
+    let mut seen = HashSet::new();
+    let mut apps: Vec<(String, PathBuf)> = apps.into_iter().filter(|(_, path)| seen.insert(path.clone())).collect();
+    apps.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()).then_with(|| a.1.cmp(&b.1)));
+    let has_default = match default.and_then(|default| apps.iter().position(|(_, path)| path == default)) {
+        Some(at) => {
+            let app = apps.remove(at);
+            apps.insert(0, app);
+            true
+        }
+        None => false,
+    };
+    let names: Vec<String> = apps.iter().map(|(name, _)| name.to_lowercase()).collect();
+    let apps = apps
+        .into_iter()
+        .map(|(name, path)| {
+            let twins = names.iter().filter(|other| **other == name.to_lowercase()).count() > 1;
+            let name = match path.parent().and_then(Path::file_name) {
+                Some(folder) if twins => format!("{name} ({})", folder.to_string_lossy()),
+                _ => name,
+            };
+            OpenWithApp { path, name }
+        })
+        .collect();
+    OpenWithApps { apps, has_default }
+}
+
+/// The name Finder shows for an app, without ".app".
+pub fn app_name(path: &Path) -> String {
+    let name = localized_display_name_at(path);
+    name.strip_suffix(".app").map(str::to_owned).unwrap_or(name)
+}
+
+/// Open `paths` together in `app`, as Finder's Open With does. Returns at once; the app
+/// reports its own errors.
+pub fn open_with_app(paths: &[PathBuf], app: &Path) -> Result<(), String> {
+    if paths.is_empty() {
+        return Ok(());
+    }
+    if !app.exists() {
+        return Err(format!("“{}” is no longer there", app_name(app)));
+    }
+    autoreleasepool(|_| {
+        let urls: Vec<Retained<NSURL>> = paths.iter().map(|path| ns_url(path)).collect();
+        let configuration = NSWorkspaceOpenConfiguration::configuration();
+        NSWorkspace::sharedWorkspace().openURLs_withApplicationAtURL_configuration_completionHandler(
+            &NSArray::from_retained_slice(&urls),
+            &ns_url(app),
+            &configuration,
+            None,
+        );
+    });
+    Ok(())
+}
+
+fn url_path(url: &NSURL) -> Option<PathBuf> {
+    url.path().map(|path| PathBuf::from(path.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn app(name: &str, path: &str) -> (String, PathBuf) {
+        (name.to_owned(), PathBuf::from(path))
+    }
+
+    #[test]
+    fn the_default_leads_and_the_rest_follow_by_name() {
+        let apps = vec![
+            app("TextEdit", "/System/Applications/TextEdit.app"),
+            app("bbedit", "/Applications/BBEdit.app"),
+            app("CotEditor", "/Applications/CotEditor.app"),
+        ];
+        let listed = ordered(apps, Some(Path::new("/Applications/CotEditor.app")));
+        let names: Vec<&str> = listed.apps.iter().map(|app| app.name.as_str()).collect();
+        assert_eq!(names, ["CotEditor", "bbedit", "TextEdit"]);
+        assert!(listed.has_default);
+    }
+
+    #[test]
+    fn no_shared_default_lists_by_name_only() {
+        let apps = vec![app("Safari", "/Applications/Safari.app"), app("Firefox", "/Applications/Firefox.app")];
+        let listed = ordered(apps, None);
+        assert_eq!(listed.apps[0].name, "Firefox");
+        assert!(!listed.has_default);
+        let listed = ordered(vec![app("Safari", "/Applications/Safari.app")], Some(Path::new("/Applications/X.app")));
+        assert!(!listed.has_default, "a default that can't open all of them isn't listed first");
+    }
+
+    #[test]
+    fn twins_say_where_they_are_and_repeats_go() {
+        let apps = vec![
+            app("Xcode", "/Applications/Xcode.app"),
+            app("Xcode", "/Users/Shared/Beta/Xcode.app"),
+            app("Xcode", "/Applications/Xcode.app"),
+        ];
+        let names: Vec<String> = ordered(apps, None).apps.into_iter().map(|app| app.name).collect();
+        assert_eq!(names, ["Xcode (Applications)", "Xcode (Beta)"]);
+    }
+
+    #[test]
+    fn a_text_file_opens_in_textedit_among_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.txt");
+        std::fs::write(&file, "x").unwrap();
+        let listed = apps_to_open(&[file]);
+        assert!(
+            listed.apps.iter().any(|app| app.path.ends_with("TextEdit.app")),
+            "{:?}",
+            listed.apps.iter().map(|app| &app.name).collect::<Vec<_>>()
+        );
+        assert!(listed.has_default);
+    }
+
+    #[test]
+    fn the_same_file_twice_lists_each_app_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.nothingopensthis");
+        std::fs::write(&file, "x").unwrap();
+        let listed = apps_to_open(&[file.clone(), file]);
+        assert_eq!(listed.apps.len(), listed.apps.iter().map(|app| &app.path).collect::<HashSet<_>>().len());
+    }
+}
