@@ -250,14 +250,7 @@ impl CrowWindow {
                                     .text_color(color(theme.role("accent")))
                                     .child(mark),
                             )
-                            .child(
-                                div()
-                                    .size(px(10.))
-                                    .flex_none()
-                                    .rounded_full()
-                                    .when_some(dot, |d, rgb| d.bg(color(rgb)))
-                                    .when(dot.is_none(), |d| d.border_1().border_color(muted)),
-                            )
+                            .child(crate::row_tags::tag_dot(dot, crate::row_tags::SIDEBAR_DOT, &theme))
                             .child(
                                 div()
                                     .flex_1()

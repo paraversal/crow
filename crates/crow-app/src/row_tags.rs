@@ -225,6 +225,19 @@ pub fn name_room(colors: &[u8], room: Pixels) -> Pixels {
     (room - px(badge_width(colors))).max(px(0.))
 }
 
+/// A sidebar tag's dot: Finder's size there, a little larger than a row's.
+pub const SIDEBAR_DOT: f32 = 10.;
+
+/// One tag's dot: filled with its colour, or a hollow muted ring for a tag
+/// without one (Finder's sidebar).
+pub fn tag_dot(rgb: Option<crow_theme::Rgb>, size: f32, theme: &Theme) -> Div {
+    let dot = div().size(px(size)).flex_none().rounded_full();
+    match rgb {
+        Some(rgb) => dot.bg(color(rgb)),
+        None => dot.border_1().border_color(color(theme.role("fg-muted"))),
+    }
+}
+
 /// The row's dots, after its name; `None` when it has no coloured tag. Named
 /// colours (the theme's base08… slots), the theme rule's exception.
 pub fn dots(colors: &[u8], theme: &Theme) -> Option<Div> {

@@ -4839,8 +4839,37 @@ fn sidebar_tag_and_saved_query_rows_keep_their_glyphs_under_a_generic_folder_pac
         (0..20).filter(|i| cx.debug_bounds(Box::leak(format!("sidebar-{name}-{i}").into_boxed_str())).is_some()).count()
     };
     assert_eq!(count("pack-icon"), 1, "only the favorite takes the pack's generic folder");
-    assert_eq!(count("line-icon"), 1, "the pinned tag keeps its tag glyph");
+    assert_eq!(count("tag-dot"), 1, "the pinned tag keeps its colour dot");
     assert_eq!(count("folder-icon"), 1, "the saved query keeps its own glyph");
+}
+
+#[gpui::test]
+fn sidebar_tags_draw_finder_dots_in_the_icon_slot(cx: &mut TestAppContext) {
+    let root = fixture("sidebar-tag-dots");
+    let (view, mut cx) = open(cx, &root);
+    write_config(
+        &view,
+        &mut cx,
+        "sidebar.toml",
+        &format!(
+            "pinned_tags = [\"Red\", \"Work\"]\n[[group]]\nname = \"Favorites\"\nitems = [{{ path = \"{}\" }}]\n[recent]\nshow = false\n[sections]\norder = [\"tags\"]\n",
+            root.display()
+        ),
+    );
+    settle(&view, &mut cx);
+    let found = |cx: &mut VisualTestContext, name: &str| -> Vec<gpui::Bounds<gpui::Pixels>> {
+        (0..20).filter_map(|i| cx.debug_bounds(Box::leak(format!("sidebar-{name}-{i}").into_boxed_str()))).collect()
+    };
+    let dots = found(&mut cx, "tag-dot");
+    assert_eq!(dots.len(), 2, "Red (filled) and Work (hollow, no colour) each draw a dot");
+    let favorite = found(&mut cx, "folder-icon")
+        .into_iter()
+        .chain(found(&mut cx, "line-icon"))
+        .chain(found(&mut cx, "native-icon"))
+        .next()
+        .expect("the favorite's icon");
+    assert_eq!(dots[0].left(), favorite.left(), "the dot sits in the icon slot: names stay aligned");
+    assert_eq!(dots[0].size.width, favorite.size.width);
 }
 
 #[gpui::test]
