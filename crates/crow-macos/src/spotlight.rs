@@ -118,19 +118,7 @@ fn run_mdfind(args: Vec<OsString>, mut sink: impl FnMut(Vec<SpotlightHit>), canc
             let _ = child.wait();
             return Ok(());
         }
-        // Raw bytes: one path that is not UTF-8 must not end the whole search.
-        line.clear();
-        match reader.read_until(b'\n', &mut line) {
-            Ok(0) | Err(_) => break,
-            Ok(_) => {}
-        }
-        if line.last() == Some(&b'\n') {
-            line.pop();
-        }
-        if line.is_empty() {
-            continue;
-        }
-        let path = PathBuf::from(OsString::from_vec(line.clone()));
+        let Some(path) = next_path(&mut reader, &mut line) else { break };
         let metadata = std::fs::metadata(&path).ok();
         let is_dir = metadata.as_ref().is_some_and(|meta| meta.is_dir());
         let modified = metadata.as_ref().and_then(|meta| meta.modified().ok());
@@ -154,9 +142,43 @@ fn run_mdfind(args: Vec<OsString>, mut sink: impl FnMut(Vec<SpotlightHit>), canc
     Ok(())
 }
 
+/// The next path in `mdfind`'s output, one per line, as raw bytes: one path that
+/// is not UTF-8 must not end the whole search. Skips empty lines; `None` at the end.
+fn next_path(reader: &mut impl BufRead, line: &mut Vec<u8>) -> Option<PathBuf> {
+    loop {
+        line.clear();
+        match reader.read_until(b'\n', line) {
+            Ok(0) | Err(_) => return None,
+            Ok(_) => {}
+        }
+        if line.last() == Some(&b'\n') {
+            line.pop();
+        }
+        if !line.is_empty() {
+            return Some(PathBuf::from(OsString::from_vec(line.clone())));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// MAC-6: a path that is not UTF-8 is kept byte for byte, and the paths after
+    /// it still arrive.
+    #[test]
+    fn output_paths_keep_raw_bytes_and_continue_past_non_utf8() {
+        use std::os::unix::ffi::OsStrExt;
+        let output: &[u8] = b"/a/first.txt\n/a/bad\xff\xfename\n\n/a/after.txt\n/a/last-without-newline";
+        let mut reader = output;
+        let mut line = Vec::new();
+        let paths: Vec<PathBuf> = std::iter::from_fn(|| next_path(&mut reader, &mut line)).collect();
+        assert_eq!(paths.len(), 4, "{paths:?}");
+        assert_eq!(paths[0], PathBuf::from("/a/first.txt"));
+        assert_eq!(paths[1].as_os_str().as_bytes(), b"/a/bad\xff\xfename");
+        assert_eq!(paths[2], PathBuf::from("/a/after.txt"));
+        assert_eq!(paths[3], PathBuf::from("/a/last-without-newline"));
+    }
 
     #[test]
     fn tag_and_name_terms_are_escaped_literals() {

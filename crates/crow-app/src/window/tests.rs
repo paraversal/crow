@@ -12120,6 +12120,34 @@ fn watcher_add_and_delete_are_retried_after_a_sort_change(cx: &mut TestAppContex
     });
 }
 
+/// APPC-7: a watcher batch whose listing was replaced while it merged is redone as a
+/// new background batch, never merged again on the main thread.
+#[gpui::test]
+fn a_watcher_batch_over_a_replaced_listing_is_redone_in_the_background(cx: &mut TestAppContext) {
+    let root = fixture("swap-during-apply");
+    let (view, mut cx) = open(cx, &root);
+    let folder = pane(&view, &cx).read_with(&cx, |p, _| p.test_folder());
+    folder.update(&mut cx, |f, _| f.stop_watcher_for_test());
+    let added = root.join("z.txt");
+    std::fs::write(&added, b"new").unwrap();
+    folder.update(&mut cx, |f, _| {
+        f.set_apply_delay(Duration::from_millis(300));
+        f.queue_changes(vec![added.clone()]);
+    });
+    cx.executor().advance_clock(Duration::from_millis(150));
+    cx.run_until_parked();
+    assert_eq!(folder.read_with(&cx, |f, _| f.apply_batches()), 1, "the first batch is in flight");
+    folder.update(&mut cx, |f, _| f.swap_entries_for_test());
+    let has_added =
+        |cx: &mut VisualTestContext| folder.read_with(cx, |f, _| f.entries().iter().any(|e| e.path == added));
+    wait_until(&mut cx, "the redone batch to add z.txt", |cx| {
+        cx.executor().advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
+        has_added(cx)
+    });
+    assert_eq!(folder.read_with(&cx, |f, _| f.apply_batches()), 2, "the paths went through a second background batch");
+}
+
 #[gpui::test]
 fn reconcile_after_a_sort_change_removes_a_deleted_addition(cx: &mut TestAppContext) {
     let root = fixture("sort-during-reconcile");

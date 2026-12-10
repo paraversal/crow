@@ -1416,3 +1416,26 @@ mod stage_cleanup_tests {
         assert!(!container.exists(), "the staging folder is gone, nothing is stranded");
     }
 }
+
+#[cfg(all(test, target_os = "macos"))]
+mod copy_tree_tests {
+    use super::*;
+
+    fn os_error(result: Result<(), OpError>) -> i32 {
+        match result {
+            Err(OpError::Io(_, error)) => error.raw_os_error().expect("an OS error"),
+            other => panic!("expected an I/O error, got {other:?}"),
+        }
+    }
+
+    /// FS-3: a copyfile that fails reports the error copyfile set (errno is read
+    /// before `copyfile_state_free`). Freeing the state happens not to touch errno
+    /// on current macOS, so this guards the error path rather than the order alone.
+    #[test]
+    fn a_failed_copy_reports_copyfiles_own_error() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let missing = dir.path().join("missing.txt");
+        let result = copy_tree(&missing, &dir.path().join("copy.txt"), false, &mut |_| Ok(()));
+        assert_eq!(os_error(result), libc::ENOENT, "the source's own error, not 0 or another errno");
+    }
+}
