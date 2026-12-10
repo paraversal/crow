@@ -2816,3 +2816,301 @@ fn check_item_tells_same_changed_and_gone() {
     std::fs::remove_file(&a).unwrap();
     assert_eq!(check_item(&a, &id, false).unwrap(), ItemState::Gone);
 }
+
+// ----- Compress (M11 A1) -----
+
+/// Expand `archive` with `ditto -x -k` and list what it holds: relative path → content
+/// (or "<dir>", "<link>"). `__MACOSX/` (the AppleDouble metadata) is left out.
+#[cfg(target_os = "macos")]
+fn expanded(archive: &Path) -> BTreeMap<String, String> {
+    let out = crate::test_support::TempDir::new("crow-compress-expand-");
+    let status = std::process::Command::new("/usr/bin/ditto").args(["-x", "-k"]).arg(archive).arg(&*out).status();
+    assert!(status.unwrap().success(), "ditto could not expand {}", archive.display());
+    fn walk(base: &Path, dir: &Path, tree: &mut BTreeMap<String, String>) {
+        for entry in std::fs::read_dir(dir).unwrap().filter_map(Result::ok) {
+            let path = entry.path();
+            let rel = path.strip_prefix(base).unwrap().to_string_lossy().into_owned();
+            if rel.starts_with("__MACOSX") {
+                continue;
+            }
+            let meta = path.symlink_metadata().unwrap();
+            if meta.is_symlink() {
+                tree.insert(rel, "<link>".into());
+            } else if meta.is_dir() {
+                tree.insert(rel, "<dir>".into());
+                walk(base, &path, tree);
+            } else {
+                tree.insert(rel, std::fs::read_to_string(&path).unwrap_or_else(|_| "<binary>".into()));
+            }
+        }
+    }
+    let mut tree = BTreeMap::new();
+    walk(&out, &out, &mut tree);
+    tree
+}
+
+fn tree(entries: &[(&str, &str)]) -> BTreeMap<String, String> {
+    entries.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect()
+}
+
+fn no_staging_left(f: &Fixture, dir: &str) {
+    let left: Vec<_> = std::fs::read_dir(f.path(dir))
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with(".crow-"))
+        .collect();
+    assert!(left.is_empty(), "staging left behind: {left:?}");
+}
+
+fn compress(f: &Fixture, items: Vec<PathBuf>) -> Outcome {
+    f.run(Request::Compress { paths: paths(items) })
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn compressing_one_file_gives_name_dot_zip_with_the_file_at_the_top() {
+    let f = Fixture::new("zip-file");
+    let a = f.file("src/a.txt", "alpha");
+    let out = compress(&f, vec![a.clone()]);
+    ok(&out);
+    let archive = f.path("src/a.txt.zip");
+    assert_eq!(out.record.results(), vec![archive.clone()]);
+    assert_eq!(out.record.label, "Compress “a.txt”");
+    assert_eq!(expanded(&archive), tree(&[("a.txt", "alpha")]));
+    assert_eq!(std::fs::read_to_string(&a).unwrap(), "alpha", "the original is untouched");
+    no_staging_left(&f, "src");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn compressing_one_folder_keeps_the_folder_in_the_archive() {
+    let f = Fixture::new("zip-folder");
+    f.file("src/dir/a.txt", "alpha");
+    f.file("src/dir/sub/b.txt", "beta");
+    let out = compress(&f, vec![f.path("src/dir")]);
+    ok(&out);
+    assert_eq!(
+        expanded(&f.path("src/dir.zip")),
+        tree(&[("dir", "<dir>"), ("dir/a.txt", "alpha"), ("dir/sub", "<dir>"), ("dir/sub/b.txt", "beta")])
+    );
+    no_staging_left(&f, "src");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn compressing_several_items_puts_them_at_the_top_of_archive_zip() {
+    let f = Fixture::new("zip-several");
+    let a = f.file("src/a.txt", "alpha");
+    f.file("src/dir/b.txt", "beta");
+    let link = f.path("src/link");
+    std::os::unix::fs::symlink("a.txt", &link).unwrap();
+    let out = compress(&f, vec![a, f.path("src/dir"), link]);
+    ok(&out);
+    assert_eq!(out.record.label, "Compress “a.txt”, “dir” and 1 more");
+    assert_eq!(
+        expanded(&f.path("src/Archive.zip")),
+        tree(&[("a.txt", "alpha"), ("dir", "<dir>"), ("dir/b.txt", "beta"), ("link", "<link>")]),
+        "a symlink stays a link"
+    );
+    no_staging_left(&f, "src");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_taken_archive_name_gets_finders_keep_both_name() {
+    let f = Fixture::new("zip-clash");
+    let a = f.file("src/a.txt", "alpha");
+    let b = f.file("src/b.txt", "beta");
+    f.file("src/Archive.zip", "not mine");
+    f.file("src/a.txt.zip", "not mine either");
+    let several = compress(&f, vec![a.clone(), b]);
+    ok(&several);
+    assert_eq!(several.record.results(), vec![f.path("src/Archive 2.zip")]);
+    let one = compress(&f, vec![a]);
+    ok(&one);
+    assert_eq!(one.record.results(), vec![f.path("src/a.txt 2.zip")]);
+    assert_eq!(std::fs::read_to_string(f.path("src/Archive.zip")).unwrap(), "not mine", "nothing is replaced");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_folder_holding_a_pipe_and_a_socket_is_compressed_without_them_and_they_are_counted() {
+    use std::os::unix::net::UnixListener;
+    let f = Fixture::new("zip-special");
+    f.file("src/d/a.txt", "alpha");
+    make_pipe(&f.path("src/d/p"));
+    let _socket = UnixListener::bind(f.path("src/d/s")).unwrap();
+    let plan = plan(Request::Compress { paths: paths(vec![f.path("src/d")]) }).unwrap();
+    assert!(plan.compress_staged, "ditto would hang on the pipe");
+    let out = compress(&f, vec![f.path("src/d")]);
+    ok(&out);
+    assert_eq!(out.skipped, SkippedSpecialFiles { pipes: 1, sockets: 1 });
+    assert_eq!(expanded(&f.path("src/d.zip")), tree(&[("d", "<dir>"), ("d/a.txt", "alpha")]));
+    no_staging_left(&f, "src");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn an_unreadable_file_fails_the_compress_and_leaves_nothing() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new("zip-unreadable");
+    f.file("src/d/a.txt", "alpha");
+    let secret = f.file("src/d/secret.txt", "s");
+    let other = f.file("src/other.txt", "o");
+    std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o000)).unwrap();
+    // One folder: ditto itself (it would skip the file and exit 0).
+    let one = compress(&f, vec![f.path("src/d")]);
+    // Several: the staging copy.
+    let several = compress(&f, vec![f.path("src/d"), other]);
+    std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o644)).unwrap();
+    for out in [one, several] {
+        match &out.error {
+            Some(OpError::Io(path, error)) => {
+                assert_eq!(path, &secret, "the item, not the tree");
+                assert!(error.to_string().contains("ermission denied"), "{error}");
+            }
+            other => panic!("expected the unreadable item's error, got {other:?}"),
+        }
+        assert!(out.record.steps.is_empty());
+    }
+    assert!(!f.path("src/d.zip").exists() && !f.path("src/Archive.zip").exists());
+    no_staging_left(&f, "src");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn undo_trashes_the_archive_and_refuses_once_it_was_replaced() {
+    let f = Fixture::new("zip-undo");
+    let a = f.file("src/a.txt", "alpha");
+    let out = compress(&f, vec![a.clone()]);
+    ok(&out);
+    let archive = f.path("src/a.txt.zip");
+    let undone = undo(&out.record, &f.trash).expect("undo");
+    assert!(!archive.exists(), "Undo trashed the archive");
+    assert!(a.exists(), "and left the original alone");
+    undo(&undone, &f.trash).expect("redo puts it back");
+    assert!(archive.exists());
+
+    let again = compress(&f, vec![f.file("src/b.txt", "beta")]);
+    ok(&again);
+    let b_zip = f.path("src/b.txt.zip");
+    std::fs::remove_file(&b_zip).unwrap();
+    std::fs::write(&b_zip, "someone else's").unwrap();
+    assert!(matches!(undo(&again.record, &f.trash), Err(OpError::Changed(_))), "H1: not the archive Crow made");
+    assert_eq!(std::fs::read_to_string(&b_zip).unwrap(), "someone else's");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn compress_keeps_a_name_with_a_combining_character() {
+    let f = Fixture::new("zip-nfd");
+    let nfd = f.file("src/e\u{301}.txt", "accent");
+    let out = compress(&f, vec![nfd]);
+    ok(&out);
+    let archive = out.record.results().pop().unwrap();
+    assert_eq!(
+        archive.file_name().unwrap().to_string_lossy().trim_end_matches(".zip").chars().count(),
+        "e\u{301}.txt".chars().count()
+    );
+    let inside = expanded(&archive);
+    assert_eq!(inside.len(), 1);
+    let (name, content) = inside.into_iter().next().unwrap();
+    assert!(names_equal(&name, "é.txt", NameSemantics { case_sensitive: true, normalization_insensitive: true }));
+    assert_eq!(content, "accent");
+}
+
+#[test]
+fn compress_names_the_selection_and_skips_selected_children_of_a_selected_folder() {
+    let f = Fixture::new("zip-plan");
+    let a = f.file("src/dir/a.txt", "a");
+    let planned = plan(Request::Compress { paths: paths(vec![f.path("src/dir"), a]) }).unwrap();
+    assert_eq!(planned.items.len(), 1);
+    assert_eq!(planned.items[0].target, f.path("src/dir.zip"), "one outermost item");
+    assert!(!planned.compress_staged);
+    assert_eq!(planned.total_bytes, 1);
+    assert_eq!(request_label(&Request::Compress { paths: paths(vec![f.path("x.png")]) }), "Compress “x.png”");
+    // A mixed selection (search results) lands beside the first item.
+    let b = f.file("other/b.txt", "b");
+    let mixed = plan(Request::Compress { paths: paths(vec![b, f.path("src/dir")]) }).unwrap();
+    assert_eq!(mixed.items[0].target, f.path("other/Archive.zip"));
+    assert!(mixed.compress_staged);
+    assert_eq!(
+        OpError::InCloudOnly(f.path("Report.pdf")).to_string(),
+        "“Report.pdf” is in iCloud only. Download it first."
+    );
+}
+
+/// Writes a fixed archive; with a gate, waits there (reporting progress, so a
+/// cancel is seen) before writing.
+struct FakeArchiver {
+    gate: Option<Arc<Gate>>,
+}
+
+impl Archiver for FakeArchiver {
+    fn archive(
+        &self,
+        _source: &Path,
+        _keep_parent: bool,
+        archive: &Path,
+        progress: &mut dyn FnMut(u64) -> Result<(), OpError>,
+    ) -> Result<(), OpError> {
+        std::fs::write(archive, "partial").map_err(|e| OpError::Io(archive.to_path_buf(), Arc::new(e)))?;
+        if let Some(gate) = &self.gate {
+            let released = Arc::new(AtomicBool::new(false));
+            let (g, r) = (gate.clone(), released.clone());
+            std::thread::spawn(move || {
+                g.reach();
+                r.store(true, Ordering::SeqCst);
+            });
+            while !released.load(Ordering::SeqCst) {
+                progress(0)?;
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        progress(1)?;
+        std::fs::write(archive, "zip").map_err(|e| OpError::Io(archive.to_path_buf(), Arc::new(e)))
+    }
+}
+
+#[test]
+fn a_cancelled_compress_leaves_no_archive_or_staging_and_offers_no_pause() {
+    let f = Fixture::new("zip-cancel");
+    let a = f.file("src/a.txt", "alpha");
+    let b = f.file("src/b.txt", "beta");
+    let gate = Gate::new();
+    let options = JobOptions {
+        progress_interval: Duration::ZERO,
+        archiver: Arc::new(FakeArchiver { gate: Some(gate.clone()) }),
+        ..Default::default()
+    };
+    let harness = f.start(Request::Compress { paths: paths(vec![a, b]) }, options);
+    assert!(!harness.job.pause_supported(), "a killed ditto can't resume");
+    assert!(!harness.job.pause());
+    gate.wait_reached();
+    harness.job.cancel();
+    let outcome = harness.terminal();
+    gate.release();
+    assert!(outcome.cancelled);
+    assert!(outcome.record.steps.is_empty());
+    assert!(!f.path("src/Archive.zip").exists());
+    no_staging_left(&f, "src");
+    assert!(harness.log.events().iter().any(|e| matches!(e, JobEvent::Started { pause_supported: false, .. })));
+}
+
+#[test]
+fn a_fake_archiver_result_is_placed_and_recorded() {
+    let f = Fixture::new("zip-fake");
+    let a = f.file("src/a.txt", "alpha");
+    let options = JobOptions {
+        progress_interval: Duration::ZERO,
+        archiver: Arc::new(FakeArchiver { gate: None }),
+        ..Default::default()
+    };
+    let outcome = f.start(Request::Compress { paths: paths(vec![a]) }, options).terminal();
+    assert!(outcome.error.is_none(), "{:?}", outcome.error);
+    let archive = f.path("src/a.txt.zip");
+    assert_eq!(std::fs::read_to_string(&archive).unwrap(), "zip");
+    assert!(matches!(&outcome.record.steps[..], [Step::Created(path, Some(_))] if *path == archive));
+    no_staging_left(&f, "src");
+}

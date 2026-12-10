@@ -27,6 +27,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 mod batch;
+mod compress;
 mod job;
 
 pub(crate) use batch::{BatchHooks, execute_batch, plan_approved_moves};
@@ -34,6 +35,7 @@ pub use batch::{
     BatchRenameEntry, BatchRenameInput, BatchRowState, BatchValidation, NameSemantics, RecoveryItem,
     is_owned_staging_path, name_semantics, names_equal, owned_staging_paths, validate_batch_rename,
 };
+pub use compress::{Archiver, Ditto};
 
 #[cfg(test)]
 pub(crate) use job::FORCE_CROSS_DEVICE;
@@ -82,6 +84,10 @@ pub enum Request {
     },
     /// Not undoable; the UI asks first.
     DeletePermanently {
+        paths: Arc<[PathBuf]>,
+    },
+    /// A ZIP archive of the items beside them, like Finder's Compress.
+    Compress {
         paths: Arc<[PathBuf]>,
     },
 }
@@ -189,9 +195,18 @@ pub struct Plan {
     /// For progress and the activity log: "Copy 3 items to Downloads".
     pub label: String,
     pub total_bytes: u64,
+    /// Compress: copy the items into a staging folder and archive that, rather than
+    /// handing the one item to the archiver as it is (several items, a symlink, or a
+    /// tree holding a pipe or socket the archiver would hang on).
+    pub(crate) compress_staged: bool,
 }
 
 impl Plan {
+    fn empty(request: Request) -> Self {
+        let label = request_label(&request);
+        Plan { request, items: Vec::new(), label, total_bytes: 0, compress_staged: false }
+    }
+
     pub fn conflicts(&self) -> impl Iterator<Item = &PlannedItem> {
         self.items.iter().filter(|i| i.conflict)
     }
@@ -632,6 +647,8 @@ pub enum OpError {
     WouldSkipSpecialFiles(PathBuf, SkippedSpecialFiles),
     /// This filesystem has no verified primitive for the operation.
     Unsupported(PathBuf, &'static str),
+    /// A cloud placeholder (dataless) that the operation would have to download.
+    InCloudOnly(PathBuf),
     /// The approved batch no longer matches the disk; nothing changed.
     BatchChanged(PathBuf),
     /// A batch could not restore everything. These are the exact locations.
@@ -683,6 +700,7 @@ impl fmt::Display for OpError {
                 write!(f, "“{}” was left in place because copying it would skip {skipped}", name(path))
             }
             OpError::Unsupported(p, what) => write!(f, "“{}”: {what} isn't supported on this volume", name(p)),
+            OpError::InCloudOnly(p) => write!(f, "“{}” is in iCloud only. Download it first.", name(p)),
             OpError::BatchChanged(p) => {
                 write!(f, "“{}” changed since the preview; nothing was renamed", name(p))
             }
@@ -861,28 +879,21 @@ fn copy_name_avoiding(dir: &Path, name: &OsStr, is_dir: bool, reserved: &HashMap
         .expect("an unbounded sequence has a free name")
 }
 
-/// Bytes under `path` (for progress), not following links. Cancellation is
-/// checked inside the traversal, so planning a huge folder is interruptible.
-fn tree_size(path: &Path, cancel: &AtomicBool) -> Result<u64, OpError> {
-    fn file_size(path: &Path, meta: &std::fs::Metadata) -> Result<u64, OpError> {
-        let file_type = meta.file_type();
-        if file_type.is_file() || file_type.is_symlink() {
-            Ok(meta.len())
-        } else if !SkippedSpecialFiles::of(file_type).is_empty() {
-            Ok(0)
-        } else {
-            Err(OpError::Unsupported(path.to_path_buf(), "copying this file type"))
-        }
-    }
-
+/// Visit `path` and everything under it, not following links, with each item's
+/// metadata. Cancellation is checked between folders, so a huge tree is interruptible.
+fn walk_tree(
+    path: &Path,
+    cancel: &AtomicBool,
+    visit: &mut dyn FnMut(&Path, &std::fs::Metadata) -> Result<(), OpError>,
+) -> Result<(), OpError> {
     if cancel.load(Ordering::Relaxed) {
         return Err(OpError::Cancelled);
     }
     let meta = path.symlink_metadata().map_err(io_err(path))?;
+    visit(path, &meta)?;
     if !meta.is_dir() {
-        return file_size(path, &meta);
+        return Ok(());
     }
-    let mut total = 0;
     // A worklist, not recursion: a tree thousands of folders deep must not
     // overflow the planning thread's stack.
     let mut folders = vec![path.to_path_buf()];
@@ -894,14 +905,62 @@ fn tree_size(path: &Path, cancel: &AtomicBool) -> Result<u64, OpError> {
             let entry = entry.map_err(io_err(&folder))?;
             let child = entry.path();
             let meta = child.symlink_metadata().map_err(io_err(&child))?;
+            visit(&child, &meta)?;
             if meta.is_dir() {
                 folders.push(child);
-            } else {
-                total += file_size(&child, &meta)?;
             }
         }
     }
+    Ok(())
+}
+
+/// The bytes a copy of `meta`'s item moves; a pipe or socket is skipped (0).
+fn file_size(path: &Path, meta: &std::fs::Metadata) -> Result<u64, OpError> {
+    let file_type = meta.file_type();
+    if file_type.is_dir() {
+        Ok(0)
+    } else if file_type.is_file() || file_type.is_symlink() {
+        Ok(meta.len())
+    } else if !SkippedSpecialFiles::of(file_type).is_empty() {
+        Ok(0)
+    } else {
+        Err(OpError::Unsupported(path.to_path_buf(), "copying this file type"))
+    }
+}
+
+/// Bytes under `path` (for progress), not following links. Cancellation is
+/// checked inside the traversal, so planning a huge folder is interruptible.
+fn tree_size(path: &Path, cancel: &AtomicBool) -> Result<u64, OpError> {
+    let mut total = 0u64;
+    walk_tree(path, cancel, &mut |path, meta| {
+        total += file_size(path, meta)?;
+        Ok(())
+    })?;
     Ok(total)
+}
+
+/// What Compress needs to know about one selected item's tree.
+#[derive(Default)]
+struct CompressScan {
+    bytes: u64,
+    /// A pipe or socket somewhere in the tree.
+    special: bool,
+}
+
+/// Walk `path` for Compress: its bytes and whether it holds a pipe or socket. A cloud
+/// placeholder anywhere refuses: reading it would download it (the user chose to say
+/// so rather than download behind their back).
+fn compress_scan(path: &Path, cancel: &AtomicBool) -> Result<CompressScan, OpError> {
+    let mut scan = CompressScan::default();
+    walk_tree(path, cancel, &mut |path, meta| {
+        if crate::cloud::dataless_metadata(meta) {
+            return Err(OpError::InCloudOnly(path.to_path_buf()));
+        }
+        scan.special |= !SkippedSpecialFiles::of(meta.file_type()).is_empty();
+        scan.bytes += file_size(path, meta)?;
+        Ok(())
+    })?;
+    Ok(scan)
 }
 
 fn target_identity(path: &Path) -> Result<Option<FileIdentity>, OpError> {
@@ -1057,6 +1116,7 @@ pub fn request_label(request: &Request) -> String {
         Request::Move { paths, into } => format!("Move {} to {}", named(paths), short_name(into)),
         Request::Trash { paths } => format!("Trash {}", named(paths)),
         Request::DeletePermanently { paths } => format!("Delete {} permanently", named(paths)),
+        Request::Compress { paths } => format!("Compress {}", named(paths)),
     }
 }
 
@@ -1072,6 +1132,7 @@ fn without_nested_paths(request: Request) -> Request {
         Request::Move { paths, into } => Request::Move { paths: reduce(paths), into },
         Request::Trash { paths } => Request::Trash { paths: reduce(paths) },
         Request::DeletePermanently { paths } => Request::DeletePermanently { paths: reduce(paths) },
+        Request::Compress { paths } => Request::Compress { paths: reduce(paths) },
         other => other,
     }
 }
@@ -1080,6 +1141,7 @@ fn without_nested_paths(request: Request) -> Request {
 pub fn plan_cancellable(request: Request, cancel: &AtomicBool) -> Result<Plan, OpError> {
     let request = without_nested_paths(request);
     let mut reserved: HashMap<PathBuf, ()> = HashMap::new();
+    let mut compress_staged = false;
     let items = match &request {
         Request::NewFolder { parent } => vec![PlannedItem {
             source: None,
@@ -1205,6 +1267,43 @@ pub fn plan_cancellable(request: Request, cancel: &AtomicBool) -> Result<Plan, O
                 target_identity: None,
             })
             .collect(),
+        Request::Compress { paths } => {
+            let Some(first) = paths.first() else { return Ok(Plan::empty(request)) };
+            let mut bytes = 0u64;
+            for path in paths.iter() {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(OpError::Cancelled);
+                }
+                let meta = path.symlink_metadata().map_err(io_err(path))?;
+                file_name_os(path)?;
+                let scan = compress_scan(path, cancel)?;
+                bytes = bytes.saturating_add(scan.bytes);
+                compress_staged |= scan.special || !(meta.is_file() || meta.is_dir());
+            }
+            compress_staged |= paths.len() > 1;
+            // Beside the items; a mixed selection (search results) goes beside the
+            // first, as Finder does.
+            let into = first.parent().ok_or_else(|| OpError::NotFound(first.clone()))?;
+            let name = if paths.len() == 1 {
+                compress::archive_name(first).ok_or_else(|| OpError::NotFound(first.clone()))?
+            } else {
+                OsString::from("Archive.zip")
+            };
+            let wanted = into.join(&name);
+            let target = if exists(&wanted) {
+                keep_both_candidates(into, &name, false).find(|p| !exists(p)).expect("an unbounded sequence")
+            } else {
+                wanted
+            };
+            vec![PlannedItem {
+                source: Some(first.clone()),
+                target,
+                conflict: false,
+                bytes,
+                source_identity: None,
+                target_identity: None,
+            }]
+        }
     };
     let total_bytes = items.iter().map(|i| i.bytes).sum();
     let label = match &request {
@@ -1214,7 +1313,7 @@ pub fn plan_cancellable(request: Request, cancel: &AtomicBool) -> Result<Plan, O
         }
         _ => request_label(&request),
     };
-    Ok(Plan { request, items, label, total_bytes })
+    Ok(Plan { request, items, label, total_bytes, compress_staged })
 }
 
 // ----- low-level moves and copies -----

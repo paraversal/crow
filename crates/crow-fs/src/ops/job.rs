@@ -91,6 +91,8 @@ pub struct JobOptions {
     pub late_default: Option<Resolution>,
     /// At most one progress event per interval. Zero emits every update.
     pub progress_interval: Duration,
+    /// Writes Compress's archive. The default runs `/usr/bin/ditto`.
+    pub archiver: Arc<dyn Archiver>,
     #[cfg(test)]
     pub(crate) hooks: Option<TestHooks>,
 }
@@ -102,6 +104,7 @@ impl Default for JobOptions {
             initial_default: None,
             late_default: None,
             progress_interval: Duration::from_millis(33),
+            archiver: Arc::new(Ditto),
             #[cfg(test)]
             hooks: None,
         }
@@ -397,6 +400,7 @@ struct Runner<'a> {
     job_id: JobId,
     request: Request,
     items: &'a [PlannedItem],
+    compress_staged: bool,
     options: &'a JobOptions,
     trash: &'a dyn Trash,
     control: &'a JobControl,
@@ -428,6 +432,7 @@ impl<'a> Runner<'a> {
             job_id,
             request: plan.request.clone(),
             items: &plan.items,
+            compress_staged: plan.compress_staged,
             options,
             trash,
             control,
@@ -630,7 +635,64 @@ impl<'a> Runner<'a> {
             }
             Request::BatchRename { .. } => unreachable!("a batch runs as one commit segment"),
             Request::Duplicate { .. } | Request::Copy { .. } | Request::Move { .. } => self.transfer(item),
+            Request::Compress { paths } => self.compress(item, &paths),
         }
+    }
+
+    /// Archive the items into a temporary zip inside a private staging folder beside
+    /// the target, then rename it to a free name. A cancel or failure leaves nothing:
+    /// the staging folder (and any partial zip in it) is Crow's own and is removed.
+    fn compress(&mut self, item: &PlannedItem, paths: &[PathBuf]) -> Result<ItemResult, Stop> {
+        let stop = |error: OpError| match error {
+            OpError::Cancelled => Stop::Cancelled,
+            error => Stop::Failed(error),
+        };
+        self.checkpoint()?;
+        let stage = Stage::create(&item.target, self.job_id, self.item_index).map_err(|e| op_io(&item.target, e))?;
+        let archive = stage.container.join("archive.zip");
+        let (source, keep_parent) = if self.compress_staged {
+            // The items side by side in one folder, archived without that folder: they
+            // land at the archive's top level, as in Finder's "Archive.zip".
+            let items = stage.container.join("items");
+            std::fs::create_dir(&items).map_err(|e| op_io(&items, e))?;
+            for path in paths {
+                self.checkpoint()?;
+                let name = file_name_os(path)?;
+                let is_dir = path.symlink_metadata().is_ok_and(|meta| meta.is_dir());
+                // Two selected items with one name (from search results) both go in.
+                let dest = std::iter::once(items.join(name))
+                    .chain(keep_both_candidates(&items, name, is_dir))
+                    .find(|candidate| !exists(candidate))
+                    .expect("an unbounded sequence has a free name");
+                let skipped = copy_tree(path, &dest, self.use_clone(), &mut |_| self.on_bytes(0)).map_err(stop)?;
+                self.skipped.add(skipped);
+            }
+            (items, false)
+        } else {
+            let path = paths.first().ok_or_else(|| Stop::Failed(OpError::NotFound(item.target.clone())))?;
+            let is_dir = path.symlink_metadata().map_err(|e| op_io(path, e))?.is_dir();
+            (path.clone(), is_dir)
+        };
+        let archiver = self.options.archiver.clone();
+        archiver.archive(&source, keep_parent, &archive, &mut |bytes| self.on_bytes(bytes)).map_err(stop)?;
+        self.on_bytes(item.bytes).map_err(stop)?;
+        self.checkpoint()?;
+        let parent = item.target.parent().ok_or_else(|| Stop::Failed(OpError::NotFound(item.target.clone())))?;
+        let name = file_name_os(&item.target)?;
+        let free = std::iter::once(item.target.clone())
+            .chain(keep_both_candidates(parent, name, false))
+            .filter(|candidate| !exists(candidate));
+        for candidate in free.take(MAX_COLLISION_RETRIES) {
+            match rename_no_clobber(&archive, &candidate) {
+                Ok(()) => {
+                    self.placed(&candidate, None);
+                    return Ok(ItemResult::Done);
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) => return failed(op_io(&candidate, e)),
+            }
+        }
+        failed(OpError::NameTaken(item.target.clone()))
     }
 
     fn transfer(&mut self, item: &PlannedItem) -> Result<ItemResult, Stop> {
@@ -1212,6 +1274,7 @@ pub fn execute(
         initial_default: Some(Resolution::KeepBoth),
         late_default: Some(Resolution::KeepBoth),
         progress_interval: Duration::ZERO,
+        archiver: Arc::new(Ditto),
         #[cfg(test)]
         hooks: None,
     };
