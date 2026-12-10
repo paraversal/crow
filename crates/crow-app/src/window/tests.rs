@@ -24077,3 +24077,34 @@ fn rows_show_tag_colours_and_follow_a_change_and_its_undo(cx: &mut TestAppContex
     assert_eq!(colors(&mut cx, "notes.txt"), [] as [u8; 0], "Undo takes the dot away");
     assert_eq!(colors(&mut cx, "beta"), [BLUE], "other rows keep theirs");
 }
+
+#[gpui::test]
+fn tags_sheet_moves_with_vim_keys_and_tab_reaches_cancel(cx: &mut TestAppContext) {
+    let root = fixture("tags-vim");
+    let (view, mut cx) = open(cx, &root);
+    write_config(&view, &mut cx, "settings.toml", "keymap = \"vim\"\n");
+    settle(&view, &mut cx);
+    cx.simulate_keystrokes("j j");
+    assert_eq!(selected_names(&view, &cx), ["notes.txt"]);
+    pane(&view, &cx).update_in(&mut cx, |p, window, cx| p.run_command(CommandId::EditTags, window, cx));
+    cx.run_until_parked();
+    let cursor = |cx: &mut VisualTestContext| {
+        let lines = view.read_with(cx, |w, _| w.tag_editor_lines()).expect("open");
+        lines.iter().position(|line| line.starts_with("> ")).expect("a cursor line")
+    };
+    // Down leaves the field for the list; j and k move there, Space ticks.
+    cx.simulate_keystrokes("down");
+    let first = cursor(&mut cx);
+    cx.simulate_keystrokes("j");
+    assert_eq!(cursor(&mut cx), first + 1, "j moves down");
+    cx.simulate_keystrokes("k");
+    assert_eq!(cursor(&mut cx), first, "k moves up");
+    cx.simulate_keystrokes("space");
+    let lines = view.read_with(&cx, |w, _| w.tag_editor_lines()).unwrap();
+    assert!(lines[first].starts_with("> [x]"), "{lines:?}");
+    // Tab goes on to Cancel: Return there closes and writes nothing.
+    cx.simulate_keystrokes("tab enter");
+    settle(&view, &mut cx);
+    assert!(view.read_with(&cx, |w, _| w.tag_editor_lines()).is_none(), "closed");
+    assert_eq!(disk_tags(&root.join("notes.txt")), []);
+}
