@@ -60,3 +60,7 @@ site *args:
 # Build the release .dmg (never tags, pushes or publishes); `just release --no-tag` skips the tag check
 release *args:
     ./scripts/release.sh {{args}}
+
+# Delete build leftovers Cargo left in target/ without forcing a recompile (`--dry-run` reports only)
+clean-target *args:
+    ./scripts/clean-target.py {{args}}
