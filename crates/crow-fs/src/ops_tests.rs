@@ -441,6 +441,104 @@ fn undo_never_overwrites_what_appeared_meanwhile() {
     assert_eq!(f.snapshot()["b.txt"], "original");
 }
 
+/// Swap the item in the Trash for a different file of the same name, as Put Back
+/// followed by trashing another file of that name would.
+fn replace_trash_copy(record: &Record, original: &Path) {
+    let trashed = record
+        .steps
+        .iter()
+        .find_map(|step| match step {
+            Step::Trashed { original: o, trashed, .. } if o == original => Some(trashed.clone()),
+            _ => None,
+        })
+        .expect("trashed step");
+    std::fs::remove_file(&trashed).unwrap();
+    std::fs::write(&trashed, "a different file").unwrap();
+}
+
+#[test]
+fn a_partial_undo_returns_the_steps_it_reversed() {
+    let f = Fixture::new("undo-partial-trash");
+    for name in ["a.txt", "b.txt", "c.txt"] {
+        f.file(name, name);
+    }
+    let out = f.run(Request::Trash { paths: paths(vec![f.path("a.txt"), f.path("b.txt"), f.path("c.txt")]) });
+    ok(&out);
+    // Undo runs newest first: c, then b, then a. The first item's copy changed, so
+    // two of three come back and the third is refused.
+    replace_trash_copy(&out.record, &f.path("a.txt"));
+    let Err(OpError::PartlyUndone { reversed, error }) = undo(&out.record, &f.trash) else {
+        panic!("expected a partial undo");
+    };
+    assert!(matches!(*error, OpError::Changed(ref p) if p.to_string_lossy().ends_with("a.txt")), "{error:?}");
+    let whole = OpError::PartlyUndone { reversed: reversed.clone(), error: error.clone() };
+    assert_eq!(whole.to_string(), error.to_string(), "the message is the stop's own");
+    let originals: Vec<_> = reversed
+        .steps
+        .iter()
+        .map(|step| match step {
+            Step::Restored { original, .. } => original.clone(),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(originals, vec![f.path("c.txt"), f.path("b.txt")], "exactly the reversed steps, in run order");
+    let snapshot = f.snapshot();
+    assert_eq!(snapshot.get("b.txt").map(String::as_str), Some("b.txt"));
+    assert_eq!(snapshot.get("c.txt").map(String::as_str), Some("c.txt"));
+    assert!(!snapshot.contains_key("a.txt"));
+    // The reversed part redoes on its own.
+    undo(&reversed, &f.trash).expect("redo the reversed part");
+    assert!(f.snapshot().is_empty());
+}
+
+#[test]
+fn a_partial_undo_stops_at_the_middle_item() {
+    let f = Fixture::new("undo-partial-middle");
+    for name in ["a.txt", "b.txt", "c.txt"] {
+        f.file(name, name);
+    }
+    let out = f.run(Request::Trash { paths: paths(vec![f.path("a.txt"), f.path("b.txt"), f.path("c.txt")]) });
+    ok(&out);
+    replace_trash_copy(&out.record, &f.path("b.txt"));
+    let Err(OpError::PartlyUndone { reversed, error }) = undo(&out.record, &f.trash) else {
+        panic!("expected a partial undo");
+    };
+    assert!(matches!(*error, OpError::Changed(ref p) if p.to_string_lossy().ends_with("b.txt")), "{error:?}");
+    assert_eq!(reversed.steps.len(), 1, "only the newest step ran before the refusal");
+    assert_eq!(f.snapshot().keys().collect::<Vec<_>>(), vec!["c.txt"]);
+}
+
+#[test]
+fn a_partial_undo_of_a_move_keeps_what_moved_back() {
+    let f = Fixture::new("undo-partial-move");
+    f.file("a.txt", "a");
+    f.file("b.txt", "b");
+    let dest = f.dir("dest");
+    let out = f.run(Request::Move { paths: paths(vec![f.path("a.txt"), f.path("b.txt")]), into: dest });
+    ok(&out);
+    // Something takes a.txt's old place, so its move back is refused; b's runs first.
+    f.file("a.txt", "newcomer");
+    let Err(OpError::PartlyUndone { reversed, error }) = undo(&out.record, &f.trash) else {
+        panic!("expected a partial undo");
+    };
+    assert!(matches!(*error, OpError::WouldOverwrite(ref p) if *p == f.path("a.txt")), "{error:?}");
+    assert!(matches!(reversed.steps.as_slice(), [Step::Moved { to, .. }] if *to == f.path("b.txt")));
+    let snapshot = f.snapshot();
+    assert_eq!(snapshot["a.txt"], "newcomer");
+    assert_eq!(snapshot["b.txt"], "b");
+    assert_eq!(snapshot["dest/a.txt"], "a");
+}
+
+#[test]
+fn an_undo_refused_at_its_first_step_is_a_plain_error() {
+    let f = Fixture::new("undo-partial-none");
+    f.file("a.txt", "a");
+    let out = f.run(Request::Trash { paths: paths(vec![f.path("a.txt")]) });
+    ok(&out);
+    replace_trash_copy(&out.record, &f.path("a.txt"));
+    assert!(matches!(undo(&out.record, &f.trash), Err(OpError::Changed(_))));
+}
+
 #[test]
 fn renames_check_names_and_handle_case_changes() {
     let f = Fixture::new("rename");

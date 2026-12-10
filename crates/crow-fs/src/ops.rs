@@ -584,6 +584,13 @@ pub enum OpError {
     BatchRecovery {
         items: Vec<RecoveryItem>,
     },
+    /// Undo (or redo) stopped partway. `reversed` holds the steps it did reverse, in
+    /// the order it ran them (the record's last steps first); `error` is why it stopped.
+    /// Only returned when at least one step was reversed.
+    PartlyUndone {
+        reversed: Record,
+        error: Box<OpError>,
+    },
     Io(PathBuf, Arc<io::Error>),
 }
 
@@ -629,6 +636,7 @@ impl fmt::Display for OpError {
                 }
                 Ok(())
             }
+            OpError::PartlyUndone { error, .. } => error.fmt(f),
             OpError::Io(p, e) => write!(f, "“{}”: {e}", name(p)),
         }
     }
@@ -1178,14 +1186,38 @@ fn verify(path: &Path, expected: &Option<FileIdentity>, how: Match) -> Result<()
 
 /// Reverse `record`, newest step first. Returns the record of the reversal (undoing
 /// that redoes the original). Stops at the first step it can't reverse safely;
-/// the steps reversed before that stay reversed.
+/// the steps reversed before that stay reversed and come back in
+/// [`OpError::PartlyUndone`], so the caller can keep them redoable.
 pub fn undo(record: &Record, trash: &dyn Trash) -> Result<Record, OpError> {
     if !record.is_undoable() {
         return Err(OpError::NotUndoable);
     }
-    let never = AtomicBool::new(false);
     let mut reversed = Record { label: format!("Undo {}", record.label), steps: Vec::new() };
     let mut missing = None;
+    if let Err(error) = undo_steps(record, trash, &mut reversed, &mut missing) {
+        // Steps run newest first, so what was not reversed is a prefix of the record.
+        return Err(if reversed.steps.is_empty() {
+            error
+        } else {
+            OpError::PartlyUndone { reversed, error: Box::new(error) }
+        });
+    }
+    if reversed.steps.is_empty()
+        && let Some(path) = missing
+    {
+        return Err(OpError::NotFound(path));
+    }
+    Ok(reversed)
+}
+
+/// Reverse `record`'s steps newest first into `reversed`, stopping at the first refusal.
+fn undo_steps(
+    record: &Record,
+    trash: &dyn Trash,
+    reversed: &mut Record,
+    missing: &mut Option<PathBuf>,
+) -> Result<(), OpError> {
+    let never = AtomicBool::new(false);
     for step in record.steps.iter().rev() {
         match step {
             Step::Created(path, expected) => {
@@ -1250,12 +1282,7 @@ pub fn undo(record: &Record, trash: &dyn Trash) -> Result<Record, OpError> {
             Step::Deleted(path) => return Err(OpError::NotFound(path.clone())),
         }
     }
-    if reversed.steps.is_empty()
-        && let Some(path) = missing
-    {
-        return Err(OpError::NotFound(path));
-    }
-    Ok(reversed)
+    Ok(())
 }
 
 #[cfg(test)]
