@@ -895,7 +895,8 @@ fn tags_value(tags: String, muted: bool, theme: &Theme, cx: &mut Context<InfoPan
         .role(Role::Button)
         .aria_label(format!("Tags: {tags}. Edit Tags…"))
         .cursor_pointer()
-        .text_color(color(theme.role(if muted { "fg-muted" } else { "fg" })))
+        // The accent colour, as the Where button: the Info tab's one colour for "click me".
+        .text_color(color(theme.role(if muted { "fg-muted" } else { "accent" })))
         .hover(|style| style.underline())
         .on_click(cx.listener(|_, _, _, cx| cx.emit(InfoPaneEvent::EditTags)))
         .child(tags)
