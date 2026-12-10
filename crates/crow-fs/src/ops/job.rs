@@ -1268,8 +1268,25 @@ fn copy_tree(
         // SAFETY: state is valid during the callback; COPIED writes one off_t.
         unsafe { libc::copyfile_state_get(state, libc::COPYFILE_STATE_COPIED as u32, (&raw mut copied).cast()) };
         let copied = copied.max(0) as u64;
+        if ctx.stopped.is_some() {
+            // Already stopping (a cancel or an earlier failure): copyfile reports the
+            // stop itself back as an error, which must not replace the reason.
+            return libc::COPYFILE_QUIT;
+        }
         if stage == libc::COPYFILE_ERR || what == libc::COPYFILE_RECURSE_ERROR {
-            ctx.failed_path = callback_path(src);
+            // An item copyfile could not copy stops the whole copy: continuing would
+            // report success for a tree with holes, and a move would then remove the
+            // source, losing the item. errno says why when the callback runs.
+            let error = io::Error::last_os_error();
+            let path = callback_path(src).unwrap_or_else(|| ctx.source.clone());
+            let error = if error.raw_os_error().is_some_and(|code| code != 0) {
+                error
+            } else {
+                io::Error::other("the item could not be copied")
+            };
+            ctx.failed_path = Some(path.clone());
+            ctx.stopped = Some(OpError::Io(path, Arc::new(error)));
+            return libc::COPYFILE_QUIT;
         }
         if what == libc::COPYFILE_RECURSE_FILE && stage == libc::COPYFILE_FINISH {
             ctx.finished_files = ctx.finished_files.saturating_add(source_size(src));
@@ -1329,7 +1346,7 @@ fn copy_tree(
     if let Some(error) = ctx.stopped.take() {
         return Err(error);
     }
-    if rc == 0 {
+    if rc == 0 && ctx.failed_path.is_none() {
         Ok(())
     } else {
         // Name the child copyfile failed on, not the tree root.
@@ -1437,5 +1454,28 @@ mod copy_tree_tests {
         let missing = dir.path().join("missing.txt");
         let result = copy_tree(&missing, &dir.path().join("copy.txt"), false, &mut |_| Ok(()));
         assert_eq!(os_error(result), libc::ENOENT, "the source's own error, not 0 or another errno");
+    }
+
+    /// SF7: an item copyfile cannot read stops the copy with an error naming it.
+    /// Before, the callback recorded it and continued, and copyfile returned 0.
+    #[test]
+    fn an_unreadable_item_stops_the_copy_and_is_named() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let tree = dir.path().join("tree");
+        std::fs::create_dir(&tree).unwrap();
+        std::fs::write(tree.join("a.txt"), "a").unwrap();
+        let secret = tree.join("secret.txt");
+        std::fs::write(&secret, "s").unwrap();
+        std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let result = copy_tree(&tree, &dir.path().join("copy"), false, &mut |_| Ok(()));
+        std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o644)).unwrap();
+        match &result {
+            Err(OpError::Io(path, error)) => {
+                assert_eq!(path, &secret, "the item, not the tree");
+                assert_eq!(error.raw_os_error(), Some(libc::EACCES), "{error}");
+            }
+            other => panic!("expected the item's error, got {other:?}"),
+        }
     }
 }

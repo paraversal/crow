@@ -747,6 +747,122 @@ fn do_then_undo_restores_the_tree() {
     assert!(exercised >= 25, "only {exercised} of 40 rounds did something; the test is too weak");
 }
 
+/// SF7: makes `path` unreadable until dropped, so the fixture can still clean up.
+struct Unreadable(PathBuf);
+
+impl Unreadable {
+    fn new(path: PathBuf) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for Unreadable {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o644));
+    }
+}
+
+/// An error that names `name` (the item copyfile could not copy), not the tree.
+fn names_item(error: &Option<OpError>, name: &str) -> bool {
+    matches!(error, Some(OpError::Io(path, _)) if path.file_name().is_some_and(|n| n == name))
+}
+
+fn entries(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> =
+        std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn copying_a_folder_with_an_unreadable_item_fails_and_names_it() {
+    let f = Fixture::new("copy-unreadable");
+    f.file("src/tree/a.txt", "a");
+    f.file("src/tree/secret.txt", "s");
+    let dest = f.dir("dest");
+    let secret = Unreadable::new(f.path("src/tree/secret.txt"));
+    let out = f.run(Request::Copy { paths: paths(vec![f.path("src/tree")]), into: dest.clone() });
+    assert!(names_item(&out.error, "secret.txt"), "{:?}", out.error);
+    assert!(entries(&dest).is_empty(), "no partial copy or stage is left: {:?}", entries(&dest));
+    assert!(out.record.steps.is_empty(), "nothing to undo");
+    drop(secret);
+    assert_eq!(f.snapshot().get("src/tree/secret.txt").map(String::as_str), Some("s"));
+}
+
+#[test]
+fn duplicating_a_folder_with_an_unreadable_item_fails_and_names_it() {
+    let f = Fixture::new("duplicate-unreadable");
+    f.file("tree/a.txt", "a");
+    f.file("tree/secret.txt", "s");
+    let secret = Unreadable::new(f.path("tree/secret.txt"));
+    let out = f.run(Request::Duplicate { paths: paths(vec![f.path("tree")]) });
+    assert!(names_item(&out.error, "secret.txt"), "{:?}", out.error);
+    drop(secret);
+    assert_eq!(entries(&f.root), [".trash", "tree"], "no half copy beside it");
+}
+
+#[test]
+fn a_cross_volume_move_of_a_folder_with_an_unreadable_item_keeps_the_source() {
+    let f = Fixture::new("move-unreadable");
+    f.file("src/tree/a.txt", "a");
+    f.file("src/tree/secret.txt", "s");
+    let dest = f.dir("dest");
+    let secret = Unreadable::new(f.path("src/tree/secret.txt"));
+    let _serial = CROSS_DEVICE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    FORCE_CROSS_DEVICE.store(true, Ordering::Relaxed);
+    let out = f.run(Request::Move { paths: paths(vec![f.path("src/tree")]), into: dest.clone() });
+    FORCE_CROSS_DEVICE.store(false, Ordering::Relaxed);
+    assert!(names_item(&out.error, "secret.txt"), "{:?}", out.error);
+    assert!(entries(&dest).is_empty(), "{:?}", entries(&dest));
+    drop(secret);
+    let snapshot = f.snapshot();
+    assert_eq!(snapshot.get("src/tree/secret.txt").map(String::as_str), Some("s"), "the item is not lost");
+    assert_eq!(snapshot.get("src/tree/a.txt").map(String::as_str), Some("a"));
+}
+
+#[test]
+fn undoing_a_cross_volume_move_of_a_folder_with_an_unreadable_item_keeps_it_in_place() {
+    // Undo moves back without a job (`move_item`); across volumes that is a copy too.
+    let f = Fixture::new("undo-move-unreadable");
+    f.file("dest/tree/a.txt", "a");
+    f.file("dest/tree/secret.txt", "s");
+    f.dir("src");
+    let record = Record {
+        label: "Move “tree” to dest".into(),
+        steps: vec![Step::Moved {
+            from: f.path("src/tree"),
+            to: f.path("dest/tree"),
+            identity: FileIdentity::of(&f.path("dest/tree")).ok(),
+        }],
+    };
+    let secret = Unreadable::new(f.path("dest/tree/secret.txt"));
+    let _serial = CROSS_DEVICE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    FORCE_CROSS_DEVICE.store(true, Ordering::Relaxed);
+    let result = undo(&record, &f.trash);
+    FORCE_CROSS_DEVICE.store(false, Ordering::Relaxed);
+    assert!(names_item(&result.as_ref().err().cloned(), "secret.txt"), "{result:?}");
+    assert!(entries(&f.path("src")).is_empty(), "{:?}", entries(&f.path("src")));
+    drop(secret);
+    assert_eq!(f.snapshot().get("dest/tree/secret.txt").map(String::as_str), Some("s"), "the item is not lost");
+}
+
+#[test]
+fn copying_into_a_read_only_folder_fails() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new("copy-read-only");
+    f.file("src/tree/a.txt", "a");
+    let dest = f.dir("dest");
+    std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let out = f.run(Request::Copy { paths: paths(vec![f.path("src/tree")]), into: dest.clone() });
+    std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(matches!(out.error, Some(OpError::Io(..))), "{:?}", out.error);
+    assert!(out.record.steps.is_empty(), "no copy is claimed");
+    assert!(entries(&dest).is_empty(), "{:?}", entries(&dest));
+}
+
 #[test]
 fn moving_across_volumes_copies_then_removes_the_source() {
     let f = Fixture::new("cross");
