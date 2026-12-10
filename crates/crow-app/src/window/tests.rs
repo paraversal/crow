@@ -23397,3 +23397,22 @@ fn opening_an_alias_to_a_folder_navigates_in_crow(cx: &mut TestAppContext) {
     );
     assert!(opened_paths(&mut cx).is_empty(), "nothing more went to the system");
 }
+
+#[gpui::test]
+fn opening_an_alias_crow_cannot_resolve_goes_to_the_system(cx: &mut TestAppContext) {
+    use crow_fs::ops::AliasWriter;
+    let root = fixture("open-alias-broken");
+    let gone = root.join("gone");
+    std::fs::create_dir(&gone).unwrap();
+    crow_macos::AliasFiles.write_alias(&gone, &root.join("gone alias")).unwrap();
+    std::fs::remove_dir(&gone).unwrap();
+    let (view, mut cx) = open(cx, &root);
+    settle(&view, &mut cx);
+    click_selector(&mut cx, "row-gone alias");
+    cx.simulate_keystrokes("cmd-down");
+    settle(&view, &mut cx);
+    // The system can mount a server alias or offer Fix Alias; Crow stays put.
+    assert_eq!(opened_paths(&mut cx), [root.join("gone alias")]);
+    assert_eq!(pane(&view, &cx).read_with(&cx, |p, cx| p.current_dir(cx)), root.to_path_buf());
+    assert_eq!(status_message(&cx), None);
+}

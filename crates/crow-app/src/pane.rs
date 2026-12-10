@@ -3159,7 +3159,9 @@ impl Pane {
     }
 
     /// Open an alias: one to a folder (not a package) navigates here, like the folder
-    /// would; anything else opens through the system as before, which resolves it.
+    /// would; anything else opens through the system as before, which resolves it. So
+    /// does an alias Crow can't resolve without mounting or asking (a server alias, a
+    /// broken one): the system can mount it or offer Finder's Fix Alias.
     fn open_alias(&mut self, alias: PathBuf, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             let lookup = alias.clone();
@@ -3174,8 +3176,7 @@ impl Pane {
                 .await;
             this.update(cx, |this, cx| match original {
                 Ok((original, true)) => this.navigate(original, cx),
-                Ok((_, false)) => this.open_file(alias, cx),
-                Err(_) => original_not_found(&alias, cx),
+                Ok((_, false)) | Err(_) => this.open_file(alias, cx),
             })
             .ok();
         })
