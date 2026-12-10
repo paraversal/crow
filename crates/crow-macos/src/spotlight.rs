@@ -120,9 +120,11 @@ fn run_mdfind(args: Vec<OsString>, mut sink: impl FnMut(Vec<SpotlightHit>), canc
             return Ok(());
         }
         let Some(path) = next_path(&mut reader, &mut line) else { break };
-        let metadata = std::fs::metadata(&path).ok();
+        let metadata = std::fs::symlink_metadata(&path).ok();
+        let is_symlink = metadata.as_ref().is_some_and(|meta| meta.is_symlink());
+        let metadata = if is_symlink { std::fs::metadata(&path).ok() } else { metadata };
         let is_dir = metadata.as_ref().is_some_and(|meta| meta.is_dir());
-        let is_package = is_dir && crow_fs::read_package_path(&path);
+        let is_package = is_dir && !is_symlink && crow_fs::read_package_path(&path);
         let modified = metadata.as_ref().and_then(|meta| meta.modified().ok());
         let size = metadata.as_ref().map_or(0, |meta| meta.len());
         batch.push(SpotlightHit { path, is_dir, is_package, modified, size });

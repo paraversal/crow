@@ -5144,9 +5144,15 @@ fn every_list_menu_command_has_a_handler_in_the_list(cx: &mut TestAppContext) {
     let missing: Vec<_> = crate::palette::COMMANDS
         .iter()
         .filter(|command| command.scope == KeyScope::List && command.menu.is_some())
-        // The iCloud commands have a handler only while the selection offers them.
+        // Selection-specific commands have a handler only when they can act.
         .filter(|command| {
-            !matches!(command.id, CommandId::DownloadNow | CommandId::RemoveDownload | CommandId::KeepDownloaded)
+            !matches!(
+                command.id,
+                CommandId::DownloadNow
+                    | CommandId::RemoveDownload
+                    | CommandId::KeepDownloaded
+                    | CommandId::ShowPackageContents
+            )
         })
         .filter(|command| !action_available(command.action, &mut cx))
         .map(|command| command.id)
@@ -23289,11 +23295,17 @@ fn show_package_contents_only_appears_in_a_package_context_menu(cx: &mut TestApp
     std::fs::create_dir(&package).unwrap();
     let (view, mut cx) = open(cx, &root);
     settle(&view, &mut cx);
+    click_selector(&mut cx, "row-alpha");
+    settle(&view, &mut cx);
+    assert!(!action_available(&crate::actions::ShowPackageContents, &mut cx), "File menu is disabled for a folder");
     let folder_row = row_center(&mut cx, "row-alpha");
     right_click(&mut cx, folder_row);
     assert!(!last_menu_titles(&mut cx).iter().any(|title| title.starts_with("Show Package Contents")));
     pane(&view, &cx).update_in(&mut cx, |p, window, cx| p.choose_context_item(None, window, cx));
 
+    click_selector(&mut cx, "row-Test.app");
+    settle(&view, &mut cx);
+    assert!(action_available(&crate::actions::ShowPackageContents, &mut cx), "File menu is enabled for a package");
     let package_row = row_center(&mut cx, "row-Test.app");
     right_click(&mut cx, package_row);
     assert!(last_menu_titles(&mut cx).iter().any(|title| title == "Show Package Contents"));

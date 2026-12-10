@@ -6661,6 +6661,7 @@ impl Render for Pane {
         // The field is inside the list now: while it has focus, the list's actions must be
         // off the focus path so AppKit's menu equivalents let those keys through.
         let cloud = self.cloud_commands(cx);
+        let has_package = self.focused_folder().read(cx).cursor_entry().is_some_and(Entry::is_package);
         let filter_focused = self
             .filtering
             .as_ref()
@@ -6857,7 +6858,7 @@ impl Render for Pane {
                     .on_action(cx.listener(Self::make_alias))
                     .on_action(cx.listener(Self::make_symlink))
                     .on_action(cx.listener(Self::show_original))
-                    .on_action(cx.listener(Self::show_package_contents))
+                    .when(has_package, |list| list.on_action(cx.listener(Self::show_package_contents)))
                     .on_action(cx.listener(Self::move_to_trash))
                     .on_action(cx.listener(Self::delete_permanently))
                     .on_action(cx.listener(Self::copy_files))

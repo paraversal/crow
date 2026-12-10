@@ -105,7 +105,7 @@ impl Entry {
 
     /// Resolve an uncached extension after the initial listing. Run on a worker.
     pub fn resolve_package(&mut self) {
-        if self.is_dir && self.package != Package::Bundle {
+        if self.is_dir && !self.is_symlink && self.package != Package::Bundle {
             self.package = Package::resolve(&self.path, 0);
         }
     }
@@ -252,7 +252,8 @@ fn stat_entry_cached(path: &Path) -> std::io::Result<Option<Entry>> {
         Err(e) => return Err(e),
     };
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let is_dir = meta.is_dir() || (meta.file_type().is_symlink() && path.is_dir());
+    let is_symlink = meta.file_type().is_symlink();
+    let is_dir = meta.is_dir() || (is_symlink && path.is_dir());
     #[cfg(target_os = "macos")]
     let (hidden_flag, added, finder_flags) = bulk::item_attributes(path);
     #[cfg(not(target_os = "macos"))]
@@ -270,11 +271,11 @@ fn stat_entry_cached(path: &Path) -> std::io::Result<Option<Entry>> {
         path: path.to_path_buf(),
         name,
         is_dir,
-        is_symlink: meta.file_type().is_symlink(),
-        is_alias: !meta.file_type().is_symlink() && alias_flag(is_dir, finder_flags),
-        package: if is_dir { Package::cached(path, finder_flags) } else { Package::Ordinary },
+        is_symlink,
+        is_alias: !is_symlink && alias_flag(is_dir, finder_flags),
+        package: if is_dir && !is_symlink { Package::cached(path, finder_flags) } else { Package::Ordinary },
         dataless,
-        icon_kind: IconKind::classify(path, is_dir, meta.file_type().is_symlink(), mode, finder_flags),
+        icon_kind: IconKind::classify(path, is_dir, is_symlink, mode, finder_flags),
         size: if is_dir { 0 } else { meta.len() },
         modified: meta.modified().ok(),
         created: meta.created().ok(),
@@ -487,7 +488,11 @@ mod bulk {
             let is_symlink = self.is_symlink();
             let path = self.path();
             Some(Entry {
-                package: if is_dir { Package::cached(&path, self.finder_flags) } else { Package::Ordinary },
+                package: if is_dir && !is_symlink {
+                    Package::cached(&path, self.finder_flags)
+                } else {
+                    Package::Ordinary
+                },
                 icon_kind: IconKind::classify(&path, is_dir, is_symlink, self.mode, self.finder_flags),
                 hidden,
                 name: self.name.to_string_lossy().into_owned(),
@@ -763,6 +768,23 @@ mod tests {
         assert!(!listed["dangling"].is_dir);
         assert_eq!(listed["ünïcødé 名前.md"].size, 5000);
         assert!(!collect(&dir, false).contains_key(".dot"));
+    }
+
+    #[test]
+    fn a_directory_symlink_is_not_a_package() {
+        let dir = temp_dir("package-link");
+        let link = dir.join("Link.rtfd");
+        std::fs::create_dir(dir.join("ordinary")).unwrap();
+        std::os::unix::fs::symlink("ordinary", &link).unwrap();
+        crate::packages::with_test_types(
+            |extension| extension == "rtfd",
+            || {
+                for entry in [collect(&dir, true)["Link.rtfd"].clone(), stat_entry(&link).unwrap().unwrap()] {
+                    assert!(entry.is_dir && entry.is_symlink);
+                    assert!(!entry.is_package());
+                }
+            },
+        );
     }
 
     #[cfg(target_os = "macos")]

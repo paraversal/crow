@@ -3543,6 +3543,7 @@ impl SearchView {
         let muted = color(theme.role("fg-muted"));
         let border = color(theme.role("border"));
         let count = self.results.len();
+        let has_package = self.results.get(self.cursor).is_some_and(|row| row.is_package);
         let scroll = self.scroll.clone();
         let vim = ui.settings.keymap == KeymapLayer::Vim;
         let has_decorations = !crate::plugins::decoration_ids(cx).is_empty();
@@ -3627,7 +3628,7 @@ impl SearchView {
             .on_action(cx.listener(Self::extend_to_last))
             .on_action(cx.listener(Self::move_to_last))
             .on_action(cx.listener(Self::open))
-            .on_action(cx.listener(Self::show_package_contents))
+            .when(has_package, |list| list.on_action(cx.listener(Self::show_package_contents)))
             .on_action(cx.listener(Self::rename))
             .on_action(cx.listener(Self::reveal))
             .on_action(cx.listener(Self::quick_look))
