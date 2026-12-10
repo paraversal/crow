@@ -467,11 +467,12 @@ fn a_partial_undo_returns_the_steps_it_reversed() {
     // Undo runs newest first: c, then b, then a. The first item's copy changed, so
     // two of three come back and the third is refused.
     replace_trash_copy(&out.record, &f.path("a.txt"));
-    let Err(OpError::PartlyUndone { reversed, error }) = undo(&out.record, &f.trash) else {
+    let Err(OpError::PartlyUndone { reversed, kept, error }) = undo(&out.record, &f.trash) else {
         panic!("expected a partial undo");
     };
+    assert_eq!(kept, 1, "a.txt, the refused step, stays");
     assert!(matches!(*error, OpError::Changed(ref p) if p.to_string_lossy().ends_with("a.txt")), "{error:?}");
-    let whole = OpError::PartlyUndone { reversed: reversed.clone(), error: error.clone() };
+    let whole = OpError::PartlyUndone { reversed: reversed.clone(), kept, error: error.clone() };
     assert_eq!(whole.to_string(), error.to_string(), "the message is the stop's own");
     let originals: Vec<_> = reversed
         .steps
@@ -500,9 +501,10 @@ fn a_partial_undo_stops_at_the_middle_item() {
     let out = f.run(Request::Trash { paths: paths(vec![f.path("a.txt"), f.path("b.txt"), f.path("c.txt")]) });
     ok(&out);
     replace_trash_copy(&out.record, &f.path("b.txt"));
-    let Err(OpError::PartlyUndone { reversed, error }) = undo(&out.record, &f.trash) else {
+    let Err(OpError::PartlyUndone { reversed, kept, error }) = undo(&out.record, &f.trash) else {
         panic!("expected a partial undo");
     };
+    assert_eq!(kept, 2, "a.txt and the refused b.txt stay");
     assert!(matches!(*error, OpError::Changed(ref p) if p.to_string_lossy().ends_with("b.txt")), "{error:?}");
     assert_eq!(reversed.steps.len(), 1, "only the newest step ran before the refusal");
     assert_eq!(f.snapshot().keys().collect::<Vec<_>>(), vec!["c.txt"]);
@@ -518,15 +520,45 @@ fn a_partial_undo_of_a_move_keeps_what_moved_back() {
     ok(&out);
     // Something takes a.txt's old place, so its move back is refused; b's runs first.
     f.file("a.txt", "newcomer");
-    let Err(OpError::PartlyUndone { reversed, error }) = undo(&out.record, &f.trash) else {
+    let Err(OpError::PartlyUndone { reversed, kept, error }) = undo(&out.record, &f.trash) else {
         panic!("expected a partial undo");
     };
+    assert_eq!(kept, 1);
     assert!(matches!(*error, OpError::WouldOverwrite(ref p) if *p == f.path("a.txt")), "{error:?}");
     assert!(matches!(reversed.steps.as_slice(), [Step::Moved { to, .. }] if *to == f.path("b.txt")));
     let snapshot = f.snapshot();
     assert_eq!(snapshot["a.txt"], "newcomer");
     assert_eq!(snapshot["b.txt"], "b");
     assert_eq!(snapshot["dest/a.txt"], "a");
+}
+
+#[test]
+fn a_records_parts_are_labelled_for_their_own_items() {
+    let f = Fixture::new("record-parts");
+    for name in ["a.txt", "b.txt", "c.txt"] {
+        f.file(name, name);
+    }
+    let all = || paths(vec![f.path("a.txt"), f.path("b.txt"), f.path("c.txt")]);
+    let trash = f.run(Request::Trash { paths: all() });
+    ok(&trash);
+    assert_eq!(trash.record.label, "Trash “a.txt”, “b.txt” and 1 more");
+    let tail = trash.record.part(trash.record.steps[1..].to_vec());
+    assert_eq!(tail.label, "Trash “b.txt” and “c.txt”");
+    assert_eq!(tail.steps.len(), 2);
+    assert_eq!(trash.record.part(trash.record.steps[..1].to_vec()).label, "Trash “a.txt”");
+    let restored = undo(&trash.record, &f.trash).unwrap();
+    assert_eq!(restored.part(restored.steps[..1].to_vec()).label, "Undo Trash “c.txt”");
+
+    let dest = f.dir("dest");
+    let moved = f.run(Request::Move { paths: all(), into: dest.clone() });
+    ok(&moved);
+    assert_eq!(moved.record.part(moved.record.steps[2..].to_vec()).label, "Move “c.txt” to dest");
+    let back = undo(&moved.record, &f.trash).unwrap();
+    assert_eq!(back.part(back.steps[..2].to_vec()).label, "Undo Move “b.txt” and “c.txt” to dest");
+
+    let copied = f.run(Request::Copy { paths: all(), into: dest });
+    ok(&copied);
+    assert_eq!(copied.record.part(copied.record.steps[..2].to_vec()).label, "Copy “a.txt” and “b.txt” to dest");
 }
 
 #[test]

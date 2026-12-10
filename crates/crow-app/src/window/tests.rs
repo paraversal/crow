@@ -22864,3 +22864,86 @@ fn item_buttons_name_their_item_for_assistive_tech(cx: &mut TestAppContext) {
     assert_eq!(label("activity-show-0").as_deref(), Some("Show “example.txt” in Trash"));
     assert!(cx.debug_bounds("activity-show-0").is_some(), "the visible text stays short");
 }
+
+/// SF1: an undo that stops partway splits its entry. The entry shrinks to what is
+/// still done and keeps its Undo; what was undone becomes an undone entry at the end,
+/// whose Redo puts exactly that back. Then the rest undoes once the way is clear.
+#[gpui::test]
+fn a_partial_undo_splits_the_entry_and_redo_puts_back_the_undone_part(cx: &mut TestAppContext) {
+    let root = fixture("undo-partial-split");
+    let (view, mut cx) = open(cx, &root);
+    for name in ["a.txt", "b.txt", "c.txt"] {
+        std::fs::write(root.join(name), name).unwrap();
+    }
+    let all: Vec<PathBuf> = ["a.txt", "b.txt", "c.txt"].iter().map(|n| root.join(n)).collect();
+    enqueue_request(&view, &mut cx, crow_fs::ops::Request::Trash { paths: all.into() });
+    assert_eq!(log_labels(&cx), [("Trash “a.txt”, “b.txt” and 1 more".to_owned(), false)]);
+    // Something takes a.txt's place: undo puts back c and b, then stops at a.
+    std::fs::write(root.join("a.txt"), "in the way").unwrap();
+    cx.simulate_keystrokes("cmd-z");
+    settle(&view, &mut cx);
+    assert_eq!(
+        last_message(&cx),
+        Some(("Undid 2 of 3 items of Trash “a.txt”, “b.txt” and 1 more; “a.txt” is in the way".to_owned(), true))
+    );
+    assert!(root.join("b.txt").is_file() && root.join("c.txt").is_file());
+    assert_eq!(
+        log_labels(&cx),
+        [("Trash “a.txt”".to_owned(), false), ("Trash “b.txt” and “c.txt”".to_owned(), true)],
+        "one shrunk entry, one undone entry at the end"
+    );
+    let rows = history(&cx);
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(rows[0].0, "Trash “b.txt” and “c.txt”");
+    assert_eq!(rows[1].0, "Trash “a.txt”");
+    // The shrunk row opens to its one remaining item.
+    cx.simulate_keystrokes("cmd-alt-l");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("down down right");
+    settle_rows(&view, &mut cx);
+    assert_eq!(view.read_with(&cx, |w, _| w.activity_rows.details[&0].items.len()), 1);
+    assert_eq!(row_lines(&view, &cx, 0, 0).name, "a.txt");
+    assert!(cx.debug_bounds("activity-undo-0").is_some(), "the shrunk row keeps its Undo");
+
+    // Redo puts b and c back in the Trash, in their own row.
+    pane(&view, &cx).update(&mut cx, |_, cx| crate::operations::redo(cx, |_, _, _| {}));
+    settle(&view, &mut cx);
+    assert!(!root.join("b.txt").exists() && !root.join("c.txt").exists());
+    assert_eq!(log_labels(&cx), [("Trash “a.txt”".to_owned(), false), ("Trash “b.txt” and “c.txt”".to_owned(), false)]);
+    assert_eq!(last_message(&cx).map(|(text, _)| text), Some("Redo Trash “b.txt” and “c.txt”".to_owned()));
+
+    // With the way clear, the rest of the first entry undoes.
+    std::fs::remove_file(root.join("a.txt")).unwrap();
+    cx.update(|_, cx| crate::operations::undo(Some(0), cx, |_, _, _| {}));
+    settle(&view, &mut cx);
+    assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), "a.txt", "the original is back");
+    assert_eq!(log_labels(&cx), [("Trash “a.txt”".to_owned(), true), ("Trash “b.txt” and “c.txt”".to_owned(), false)]);
+}
+
+/// SF1: a redo that stops partway brings back its row with what it redid; the rest
+/// stays on the redo stack.
+#[gpui::test]
+fn a_partial_redo_returns_what_it_redid_to_its_row(cx: &mut TestAppContext) {
+    let root = fixture("redo-partial");
+    let (view, mut cx) = open(cx, &root);
+    for name in ["b.txt", "c.txt"] {
+        std::fs::write(root.join(name), name).unwrap();
+    }
+    let both: Vec<PathBuf> = ["b.txt", "c.txt"].iter().map(|n| root.join(n)).collect();
+    enqueue_request(&view, &mut cx, crow_fs::ops::Request::Trash { paths: both.into() });
+    cx.simulate_keystrokes("cmd-z");
+    settle(&view, &mut cx);
+    assert_eq!(log_labels(&cx), [("Trash “b.txt” and “c.txt”".to_owned(), true)]);
+    // c.txt goes away outside Crow: the redo trashes b, then finds c gone.
+    std::fs::remove_file(root.join("c.txt")).unwrap();
+    cx.simulate_keystrokes("cmd-shift-z");
+    settle(&view, &mut cx);
+    assert_eq!(
+        last_message(&cx),
+        Some(("Redid 1 of 2 items of Trash “b.txt” and “c.txt”; “c.txt” no longer exists".to_owned(), true))
+    );
+    assert!(!root.join("b.txt").exists());
+    assert_eq!(log_labels(&cx), [("Trash “b.txt”".to_owned(), false)], "the row holds what was redone");
+    let rest = cx.read(|cx| cx.global::<Operations>().redo_stack_for_test());
+    assert_eq!(rest, [("Undo Trash “c.txt”".to_owned(), 0)], "the rest stays on the redo stack");
+}
