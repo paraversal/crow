@@ -13448,6 +13448,29 @@ fn copy_request(paths: &[PathBuf], into: PathBuf) -> Request {
     Request::Copy { paths: Arc::from(paths.to_vec()), into }
 }
 
+#[gpui::test]
+fn copy_reports_skipped_special_files_in_the_status_line(cx: &mut TestAppContext) {
+    use std::ffi::CString;
+    use std::os::unix::{ffi::OsStrExt, net::UnixListener};
+
+    let root = fixture("skips");
+    let pipe = CString::new(root.join("alpha/pipe").as_os_str().as_bytes()).unwrap();
+    // SAFETY: pipe is a valid NUL-terminated path in the test fixture.
+    assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
+    let _socket = UnixListener::bind(root.join("alpha/socket")).unwrap();
+    std::fs::write(root.join("alpha/data"), "data").unwrap();
+    let (view, mut cx) = open(cx, &root);
+    view.update_in(&mut cx, |this, window, cx| {
+        this.run_request(copy_request(&[root.join("alpha")], root.join("beta")), window, cx);
+    });
+    settle(&view, &mut cx);
+
+    assert_eq!(last_message(&cx), Some(("Skipped 1 pipe and 1 socket".into(), false)));
+    assert_eq!(std::fs::read(root.join("beta/alpha/data")).unwrap(), b"data");
+    assert!(!root.join("beta/alpha/pipe").exists());
+    assert!(!root.join("beta/alpha/socket").exists());
+}
+
 fn conflict_at(engine: JobId, attempt: u32, target: PathBuf) -> Conflict {
     Conflict {
         key: ConflictKey { job_id: engine, item_index: 0, attempt },
@@ -14048,6 +14071,8 @@ fn a_cancelled_terminal_keeps_its_committed_prefix_undoable(cx: &mut TestAppCont
         },
         error: None,
         cancelled: true,
+        skipped: Default::default(),
+        kept_source: false,
     });
     cx.cx.update(|cx| crate::operations::test_deliver(JobEvent::Terminal { job_id: engine, outcome }, cx));
     assert!(cx.read(|cx| cx.global::<Operations>().active.is_none()));

@@ -1716,20 +1716,78 @@ fn cancelling_while_a_conflict_waits_leaves_the_target_alone() {
     assert_eq!(f.snapshot()["src/a.txt"], "new");
 }
 
-#[test]
-fn special_files_are_refused_in_planning() {
+fn make_pipe(path: &Path) {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
-    let f = Fixture::new("job-special");
-    let fifo = f.path("src/fifo");
-    std::fs::create_dir_all(fifo.parent().unwrap()).unwrap();
-    let path = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+    let path = CString::new(path.as_os_str().as_bytes()).unwrap();
     // SAFETY: a valid NUL-terminated path and a normal mode.
     assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
-    assert!(matches!(
-        plan(Request::Copy { paths: paths(vec![fifo]), into: f.dir("dest") }),
-        Err(OpError::Unsupported(..))
-    ));
+}
+
+#[test]
+fn copying_a_selection_skips_a_top_level_pipe_before_conflict_resolution() {
+    let f = Fixture::new("top-pipe");
+    let file = f.file("src/file", "data");
+    let pipe = f.path("src/pipe");
+    make_pipe(&pipe);
+    f.file("dest/pipe", "existing data");
+    let out = f.run_with(
+        Request::Copy { paths: paths(vec![pipe, file]), into: f.path("dest") },
+        &HashMap::from([(f.path("dest/pipe"), Resolution::Replace)]),
+    );
+    ok(&out);
+    assert_eq!(out.skipped.to_string(), "1 pipe");
+    assert_eq!(out.record.results(), [f.path("dest/file")]);
+    assert_eq!(std::fs::read(f.path("dest/pipe")).unwrap(), b"existing data");
+    assert!(entries(&f.path(".trash")).is_empty());
+}
+
+#[test]
+fn copying_a_folder_skips_a_pipe_and_socket() {
+    use std::os::unix::{fs::symlink, net::UnixListener};
+
+    let f = Fixture::new("sp");
+    f.file("src/tree/dir/data", "data");
+    make_pipe(&f.path("src/tree/dir/p"));
+    let _socket = UnixListener::bind(f.path("src/tree/s")).unwrap();
+    symlink("dir/p", f.path("src/tree/link")).unwrap();
+    let out = f.run(Request::Copy { paths: paths(vec![f.path("src/tree")]), into: f.dir("dest") });
+    ok(&out);
+    assert_eq!(out.skipped.to_string(), "1 pipe and 1 socket");
+    assert!(!out.kept_source);
+    assert_eq!(entries(&f.path("dest/tree")), ["dir", "link"]);
+    assert_eq!(entries(&f.path("dest/tree/dir")), ["data"]);
+    assert_eq!(std::fs::read(f.path("dest/tree/dir/data")).unwrap(), b"data");
+    assert_eq!(std::fs::read_link(f.path("dest/tree/link")).unwrap(), Path::new("dir/p"));
+    assert_eq!(entries(&f.path("src/tree")), ["dir", "link", "s"]);
+    assert_eq!(entries(&f.path("src/tree/dir")), ["data", "p"]);
+}
+
+#[test]
+fn a_cross_volume_move_with_skipped_special_files_keeps_the_entire_source() {
+    use std::os::unix::{fs::FileTypeExt, net::UnixListener};
+
+    let f = Fixture::new("spmv");
+    f.file("src/tree/data", "data");
+    make_pipe(&f.path("src/tree/p"));
+    let _socket = UnixListener::bind(f.path("src/tree/s")).unwrap();
+    let request = Request::Move { paths: paths(vec![f.path("src/tree")]), into: f.dir("dest") };
+    let out = f.start(request, job_options(TestHooks { force_cross_device: true, ..Default::default() })).terminal();
+    ok(&out);
+    assert_eq!(out.skipped.to_string(), "1 pipe and 1 socket");
+    assert!(out.kept_source);
+    assert_eq!(entries(&f.path("dest/tree")), ["data"]);
+    assert_eq!(std::fs::read(f.path("dest/tree/data")).unwrap(), b"data");
+    assert_eq!(std::fs::read(f.path("src/tree/data")).unwrap(), b"data");
+    assert!(f.path("src/tree/p").symlink_metadata().unwrap().file_type().is_fifo());
+    assert!(f.path("src/tree/s").symlink_metadata().unwrap().file_type().is_socket());
+    assert!(entries(&f.path(".trash")).is_empty(), "the original was not retired");
+    assert!(matches!(&out.record.steps[..], [Step::Created(path, _)] if *path == f.path("dest/tree")));
+
+    undo(&out.record, &f.trash).unwrap();
+    assert!(entries(&f.path("dest")).is_empty());
+    assert_eq!(entries(&f.path("src/tree")), ["data", "p", "s"]);
+    assert_eq!(entries(&f.path(".trash")).len(), 1, "Undo trashes only the destination copy");
 }
 
 #[test]

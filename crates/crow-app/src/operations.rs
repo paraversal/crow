@@ -848,6 +848,8 @@ fn worker_disconnected(id: RequestId, cx: &mut App) {
             Arc::new(std::io::Error::other("the copy worker stopped without reporting")),
         )),
         cancelled: false,
+        skipped: Default::default(),
+        kept_source: false,
     });
     finish_job(id, outcome, cx);
 }
@@ -918,7 +920,7 @@ fn handle_event(id: RequestId, event: JobEvent, cx: &mut App) {
 
 fn finish_job(id: RequestId, outcome: Arc<Outcome>, cx: &mut App) {
     let Some(mut active) = cx.global_mut::<Operations>().active.take_if(|active| active.id == id) else { return };
-    let Outcome { record, error, cancelled } = (*outcome).clone();
+    let Outcome { record, error, cancelled, skipped, kept_source } = (*outcome).clone();
     let record = Arc::new(record);
     let shown = active.started.elapsed() >= Duration::from_secs(1);
     let fraction = fraction_of(&active.progress);
@@ -966,12 +968,21 @@ fn finish_job(id: RequestId, outcome: Arc<Outcome>, cx: &mut App) {
         })
         .detach();
     }
+    let skip_notice = (!skipped.is_empty()).then(|| {
+        let kept = if kept_source { ". Source kept in place" } else { "" };
+        format!("Skipped {skipped}{kept}")
+    });
     match (&error, cancelled) {
         (Some(e), _) => {
             crate::feedback::play(crow_core::motion::Event::Refuse, cx);
-            message(e.to_string(), true, cx);
+            let text = skip_notice.map_or_else(|| e.to_string(), |notice| format!("{e}. {notice}"));
+            message(text, true, cx);
         }
-        (None, true) => message(format!("{label}: cancelled"), false, cx),
+        (None, true) => {
+            let text = skip_notice
+                .map_or_else(|| format!("{label}: cancelled"), |notice| format!("{label}: cancelled. {notice}"));
+            message(text, false, cx);
+        }
         (None, false) => {
             if let Some(event) = event
                 && !record.steps.is_empty()
@@ -979,7 +990,11 @@ fn finish_job(id: RequestId, outcome: Arc<Outcome>, cx: &mut App) {
             {
                 crate::feedback::play(event, cx);
             }
-            clear_message(cx);
+            if let Some(notice) = skip_notice {
+                message(notice, false, cx);
+            } else {
+                clear_message(cx);
+            }
         }
     }
     if let Some(origin) = active.origin.take() {

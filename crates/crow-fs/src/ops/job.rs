@@ -193,6 +193,8 @@ impl Job {
                     Arc::new(io::Error::other("the copy worker is missing")),
                 )),
                 cancelled: false,
+                skipped: SkippedSpecialFiles::default(),
+                kept_source: false,
             });
         };
         match thread.join() {
@@ -204,6 +206,8 @@ impl Job {
                     Arc::new(io::Error::other("the copy worker panicked")),
                 )),
                 cancelled: false,
+                skipped: SkippedSpecialFiles::default(),
+                kept_source: false,
             }),
         }
     }
@@ -399,6 +403,8 @@ struct Runner<'a> {
     external_cancel: Option<&'a AtomicBool>,
     emit: &'a mut dyn FnMut(JobEvent),
     record: Record,
+    skipped: SkippedSpecialFiles,
+    kept_source: bool,
     progress: Progress,
     last_progress: Option<Instant>,
     item_index: usize,
@@ -428,6 +434,8 @@ impl<'a> Runner<'a> {
             external_cancel,
             emit,
             record: Record { label: plan.label.clone(), steps: Vec::new() },
+            skipped: SkippedSpecialFiles::default(),
+            kept_source: false,
             progress: Progress { total_items: plan.items.len(), total_bytes: plan.total_bytes, ..Progress::default() },
             last_progress: None,
             item_index: 0,
@@ -632,6 +640,16 @@ impl<'a> Runner<'a> {
         let moving = matches!(self.request, Request::Move { .. });
         let cross_volume_move = moving && (self.force_cross_device() || !same_volume(source, &item.target));
         let stage_first = !moving || cross_volume_move;
+        if stage_first && item.source_identity.as_ref().is_some_and(|id| id.kind == EntryKind::Other) {
+            let meta = source.symlink_metadata().map_err(io_err(source))?;
+            let skipped = SkippedSpecialFiles::of(meta.file_type());
+            if !skipped.is_empty() {
+                self.skipped.add(skipped);
+                self.kept_source |= moving;
+                return Ok(ItemResult::Skipped);
+            }
+            return failed(OpError::Unsupported(source.clone(), "copying this file type"));
+        }
         let mut attempt = 0u32;
         let decision = self.initial_decision(item, source, &item.target, &mut attempt)?;
         if matches!(decision, Decision::Skip) {
@@ -642,11 +660,11 @@ impl<'a> Runner<'a> {
             let stage =
                 Stage::create(&item.target, self.job_id, self.item_index).map_err(|e| op_io(&item.target, e))?;
             self.checkpoint()?;
-            match copy_tree(source, &stage.item, self.use_clone(), &mut |copied| self.on_bytes(copied)) {
-                Ok(()) => {}
+            let skipped = match copy_tree(source, &stage.item, self.use_clone(), &mut |copied| self.on_bytes(copied)) {
+                Ok(skipped) => skipped,
                 Err(OpError::Cancelled) => return Err(Stop::Cancelled),
                 Err(error) => return Err(Stop::Failed(error)),
-            }
+            };
             self.on_bytes(item.bytes).map_err(|error| match error {
                 OpError::Cancelled => Stop::Cancelled,
                 error => Stop::Failed(error),
@@ -658,11 +676,17 @@ impl<'a> Runner<'a> {
             let commit = self.commit_place(item, &stage.item, None, item.target.clone(), decision, &mut attempt)?;
             return match commit {
                 Commit::Skipped => Ok(ItemResult::Skipped),
-                Commit::Placed { target, step_index } if moving => {
+                Commit::Placed { target, step_index } if moving && skipped.is_empty() => {
                     self.retire_move_source(source, &target, step_index)?;
                     Ok(ItemResult::Done)
                 }
-                Commit::Placed { .. } => Ok(ItemResult::Done),
+                Commit::Placed { .. } => {
+                    // A partial copy cannot replace the original. Its Created step
+                    // already gives Undo the right behavior: trash just the copy.
+                    self.skipped.add(skipped);
+                    self.kept_source |= moving;
+                    Ok(ItemResult::Done)
+                }
             };
         }
 
@@ -1137,10 +1161,10 @@ fn run_job(
     external_cancel: Option<&AtomicBool>,
     emit: &mut dyn FnMut(JobEvent),
 ) -> Arc<Outcome> {
-    let (result, mut record) = {
+    let (result, mut record, skipped, kept_source) = {
         let mut runner = Runner::new(job_id, plan, options, trash, control, external_cancel, emit);
         let result = runner.run();
-        (result, runner.record)
+        (result, runner.record, runner.skipped, runner.kept_source)
     };
     let (error, cancelled) = match result {
         Ok(()) => (None, false),
@@ -1148,7 +1172,7 @@ fn run_job(
         Err(Stop::Failed(error)) => (Some(error), control.is_cancelled()),
     };
     record.name_creation(&plan.request);
-    let outcome = Arc::new(Outcome { record, error, cancelled });
+    let outcome = Arc::new(Outcome { record, error, cancelled, skipped, kept_source });
     control.finish();
     emit(JobEvent::Terminal { job_id, outcome: outcome.clone() });
     outcome
@@ -1201,14 +1225,22 @@ pub(super) fn move_item(
     match renamed {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == io::ErrorKind::CrossesDevices => {
+            let meta = from.symlink_metadata().map_err(io_err(from))?;
+            let skipped = SkippedSpecialFiles::of(meta.file_type());
+            if !skipped.is_empty() {
+                return Err(OpError::WouldSkipSpecialFiles(from.to_path_buf(), skipped));
+            }
             let stage = Stage::create(to, JobId(0), 0).map_err(|e| op_io(to, e))?;
-            copy_tree(from, &stage.item, true, &mut |copied| {
+            let skipped = copy_tree(from, &stage.item, true, &mut |copied| {
                 if cancel.load(Ordering::Relaxed) {
                     return Err(OpError::Cancelled);
                 }
                 on_bytes(copied);
                 Ok(())
             })?;
+            if !skipped.is_empty() {
+                return Err(OpError::WouldSkipSpecialFiles(from.to_path_buf(), skipped));
+            }
             rename_no_clobber(&stage.item, to).map_err(|e| op_io(to, e))?;
             // The copy is in place; a source that cannot be removed is reported
             // as kept, like a cross-volume move in a job.
@@ -1229,14 +1261,14 @@ fn copy_tree(
     dest: &Path,
     clone: bool,
     checkpoint: &mut dyn FnMut(u64) -> Result<(), OpError>,
-) -> Result<(), OpError> {
+) -> Result<SkippedSpecialFiles, OpError> {
     use std::ffi::{CStr, CString, c_char, c_int, c_void};
     use std::os::unix::ffi::OsStrExt;
 
     struct Context<'a> {
         checkpoint: &'a mut dyn FnMut(u64) -> Result<(), OpError>,
         source: PathBuf,
-        failed_path: Option<PathBuf>,
+        skipped: SkippedSpecialFiles,
         finished_files: u64,
         stopped: Option<OpError>,
     }
@@ -1284,7 +1316,6 @@ fn copy_tree(
             } else {
                 io::Error::other("the item could not be copied")
             };
-            ctx.failed_path = Some(path.clone());
             ctx.stopped = Some(OpError::Io(path, Arc::new(error)));
             return libc::COPYFILE_QUIT;
         }
@@ -1306,6 +1337,28 @@ fn copy_tree(
             ctx.stopped = Some(error);
             return libc::COPYFILE_QUIT;
         }
+        if what == libc::COPYFILE_RECURSE_FILE
+            && stage == libc::COPYFILE_START
+            && let Some(path) = callback_path(src)
+        {
+            match path.symlink_metadata() {
+                Ok(meta) => {
+                    let skipped = SkippedSpecialFiles::of(meta.file_type());
+                    if !skipped.is_empty() {
+                        ctx.skipped.add(skipped);
+                        return libc::COPYFILE_SKIP;
+                    }
+                    if !meta.is_file() && !meta.is_symlink() {
+                        ctx.stopped = Some(OpError::Unsupported(path, "copying this file type"));
+                        return libc::COPYFILE_QUIT;
+                    }
+                }
+                Err(error) => {
+                    ctx.stopped = Some(op_io(&path, error));
+                    return libc::COPYFILE_QUIT;
+                }
+            }
+        }
         libc::COPYFILE_CONTINUE
     }
 
@@ -1316,7 +1369,7 @@ fn copy_tree(
     let mut ctx = Box::new(Context {
         checkpoint,
         source: source.to_path_buf(),
-        failed_path: None,
+        skipped: SkippedSpecialFiles::default(),
         finished_files: 0,
         stopped: None,
     });
@@ -1346,13 +1399,7 @@ fn copy_tree(
     if let Some(error) = ctx.stopped.take() {
         return Err(error);
     }
-    if rc == 0 && ctx.failed_path.is_none() {
-        Ok(())
-    } else {
-        // Name the child copyfile failed on, not the tree root.
-        let path = ctx.failed_path.take().unwrap_or_else(|| source.to_path_buf());
-        Err(op_io(&path, os_error.unwrap_or_else(io::Error::last_os_error)))
-    }
+    if rc == 0 { Ok(ctx.skipped) } else { Err(op_io(source, os_error.unwrap_or_else(io::Error::last_os_error))) }
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -1361,13 +1408,14 @@ fn copy_tree(
     dest: &Path,
     _clone: bool,
     checkpoint: &mut dyn FnMut(u64) -> Result<(), OpError>,
-) -> Result<(), OpError> {
+) -> Result<SkippedSpecialFiles, OpError> {
     use std::io::{Read, Write};
 
     fn copy_entry(
         source: &Path,
         dest: &Path,
         copied: &mut u64,
+        skipped: &mut SkippedSpecialFiles,
         checkpoint: &mut dyn FnMut(u64) -> Result<(), OpError>,
     ) -> Result<(), OpError> {
         let meta = source.symlink_metadata().map_err(io_err(source))?;
@@ -1381,13 +1429,18 @@ fn copy_tree(
             std::fs::create_dir(dest).map_err(io_err(dest))?;
             for entry in std::fs::read_dir(source).map_err(io_err(source))? {
                 let entry = entry.map_err(io_err(source))?;
-                copy_entry(&entry.path(), &dest.join(entry.file_name()), copied, checkpoint)?;
+                copy_entry(&entry.path(), &dest.join(entry.file_name()), copied, skipped, checkpoint)?;
             }
             std::fs::set_permissions(dest, meta.permissions()).map_err(io_err(dest))?;
             checkpoint(*copied)?;
             return Ok(());
         }
         if !meta.is_file() {
+            let special = SkippedSpecialFiles::of(meta.file_type());
+            if !special.is_empty() {
+                skipped.add(special);
+                return checkpoint(*copied);
+            }
             return Err(OpError::Unsupported(source.to_path_buf(), "copying this file type"));
         }
         let mut input = std::fs::File::open(source).map_err(io_err(source))?;
@@ -1412,7 +1465,9 @@ fn copy_tree(
     }
 
     let mut copied = 0;
-    copy_entry(source, dest, &mut copied, checkpoint)
+    let mut skipped = SkippedSpecialFiles::default();
+    copy_entry(source, dest, &mut copied, &mut skipped, checkpoint)?;
+    Ok(skipped)
 }
 
 #[cfg(test)]
@@ -1438,7 +1493,7 @@ mod stage_cleanup_tests {
 mod copy_tree_tests {
     use super::*;
 
-    fn os_error(result: Result<(), OpError>) -> i32 {
+    fn os_error(result: Result<SkippedSpecialFiles, OpError>) -> i32 {
         match result {
             Err(OpError::Io(_, error)) => error.raw_os_error().expect("an OS error"),
             other => panic!("expected an I/O error, got {other:?}"),

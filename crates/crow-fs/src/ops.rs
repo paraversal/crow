@@ -21,6 +21,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::io;
+use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -554,6 +555,47 @@ pub struct Outcome {
     pub record: Record,
     pub error: Option<OpError>,
     pub cancelled: bool,
+    pub skipped: SkippedSpecialFiles,
+    /// At least one cross-volume move kept its source because of skips.
+    pub kept_source: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SkippedSpecialFiles {
+    pub pipes: usize,
+    pub sockets: usize,
+}
+
+impl SkippedSpecialFiles {
+    fn of(file_type: std::fs::FileType) -> Self {
+        Self { pipes: usize::from(file_type.is_fifo()), sockets: usize::from(file_type.is_socket()) }
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.pipes == 0 && self.sockets == 0
+    }
+
+    fn add(&mut self, other: Self) {
+        self.pipes += other.pipes;
+        self.sockets += other.sockets;
+    }
+}
+
+impl fmt::Display for SkippedSpecialFiles {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.pipes > 0 {
+            let noun = if self.pipes == 1 { "pipe" } else { "pipes" };
+            write!(f, "{} {noun}", self.pipes)?;
+        }
+        if self.sockets > 0 {
+            if self.pipes > 0 {
+                write!(f, " and ")?;
+            }
+            let noun = if self.sockets == 1 { "socket" } else { "sockets" };
+            write!(f, "{} {noun}", self.sockets)?;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -584,6 +626,8 @@ pub enum OpError {
         target: PathBuf,
         error: Arc<io::Error>,
     },
+    /// An undo must reverse the entire item before retiring its source.
+    WouldSkipSpecialFiles(PathBuf, SkippedSpecialFiles),
     /// This filesystem has no verified primitive for the operation.
     Unsupported(PathBuf, &'static str),
     /// The approved batch no longer matches the disk; nothing changed.
@@ -629,6 +673,9 @@ impl fmt::Display for OpError {
                     name(source),
                     name(target)
                 )
+            }
+            OpError::WouldSkipSpecialFiles(path, skipped) => {
+                write!(f, "“{}” was left in place because copying it would skip {skipped}", name(path))
             }
             OpError::Unsupported(p, what) => write!(f, "“{}”: {what} isn't supported on this volume", name(p)),
             OpError::BatchChanged(p) => {
@@ -812,16 +859,23 @@ fn copy_name_avoiding(dir: &Path, name: &OsStr, is_dir: bool, reserved: &HashMap
 /// Bytes under `path` (for progress), not following links. Cancellation is
 /// checked inside the traversal, so planning a huge folder is interruptible.
 fn tree_size(path: &Path, cancel: &AtomicBool) -> Result<u64, OpError> {
+    fn file_size(path: &Path, meta: &std::fs::Metadata) -> Result<u64, OpError> {
+        let file_type = meta.file_type();
+        if file_type.is_file() || file_type.is_symlink() {
+            Ok(meta.len())
+        } else if !SkippedSpecialFiles::of(file_type).is_empty() {
+            Ok(0)
+        } else {
+            Err(OpError::Unsupported(path.to_path_buf(), "copying this file type"))
+        }
+    }
+
     if cancel.load(Ordering::Relaxed) {
         return Err(OpError::Cancelled);
     }
     let meta = path.symlink_metadata().map_err(io_err(path))?;
     if !meta.is_dir() {
-        let file_type = meta.file_type();
-        if !file_type.is_file() && !file_type.is_symlink() {
-            return Err(OpError::Unsupported(path.to_path_buf(), "copying this file type"));
-        }
-        return Ok(meta.len());
+        return file_size(path, &meta);
     }
     let mut total = 0;
     // A worklist, not recursion: a tree thousands of folders deep must not
@@ -838,11 +892,7 @@ fn tree_size(path: &Path, cancel: &AtomicBool) -> Result<u64, OpError> {
             if meta.is_dir() {
                 folders.push(child);
             } else {
-                let file_type = meta.file_type();
-                if !file_type.is_file() && !file_type.is_symlink() {
-                    return Err(OpError::Unsupported(child, "copying this file type"));
-                }
-                total += meta.len();
+                total += file_size(&child, &meta)?;
             }
         }
     }
