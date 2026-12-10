@@ -3,9 +3,11 @@
 //! maps each id to a command, an icon and a label. The toolbar's other buttons are not
 //! items yet; a customizable toolbar can take them in as more variants.
 
-/// The folder menu's commands that can sit on the toolbar, by the id the palette and
-/// `settings.toml` use. Their order is the order of the menu.
-pub const PINNABLE: &[&str] = &["new-folder", "new-file", "paste", "copy-path", "show-in-finder", "open-terminal"];
+/// The commands that can sit on the toolbar, by the id the palette and `settings.toml` use:
+/// the folder menu's, in its order, then Share…, which acts on the selection as Finder's
+/// toolbar button does rather than on the folder.
+pub const PINNABLE: &[&str] =
+    &["new-folder", "new-file", "paste", "copy-path", "show-in-finder", "open-terminal", "share"];
 
 /// One thing on the toolbar's folder group.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

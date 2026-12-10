@@ -38,6 +38,7 @@ const ITEMS: &[Slot] = &[
     Some(CommandId::Paste),
     None,
     Some(CommandId::CopyPath),
+    Some(CommandId::Share),
     Some(CommandId::ShowInFinder),
     Some(CommandId::OpenTerminal),
     Some(CommandId::ShowSpaceUsed),
@@ -167,6 +168,7 @@ pub fn enabled(id: CommandId, state: MenuState) -> bool {
         CommandId::DownloadNow => state.can_download,
         CommandId::RemoveDownload => state.can_remove_download,
         CommandId::KeepDownloaded => state.can_keep,
+        CommandId::Share => state.selected >= 1,
         CommandId::Compress | CommandId::MakeAlias | CommandId::MakeSymlink => state.selected >= 1 && !state.read_only,
         _ => true,
     }
@@ -376,6 +378,7 @@ pub fn pinnable() -> Vec<Pin> {
         "copy-path" => (Glyph::CopyPath, "toolbar-pin-copy-path"),
         "show-in-finder" => (Glyph::Reveal, "toolbar-pin-show-in-finder"),
         "open-terminal" => (Glyph::Terminal, "toolbar-pin-open-terminal"),
+        "share" => (Glyph::Share, "toolbar-pin-share"),
         other => unreachable!("{other} is not a pinnable id"),
     };
     crow_core::toolbar::PINNABLE
@@ -483,6 +486,7 @@ const SEARCH: &[TitledSlot] = &[
     Some((CommandId::Copy, None)),
     Some((CommandId::Cut, None)),
     Some((CommandId::CopyPath, None)),
+    Some((CommandId::Share, None)),
     None,
     Some((CommandId::MoveToTrash, None)),
 ];

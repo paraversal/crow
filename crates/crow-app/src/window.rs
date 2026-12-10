@@ -1471,7 +1471,14 @@ impl CrowWindow {
                     crow_core::toolbar::ToolbarItem::Pinned(id) => {
                         let Some(pin) = pins.iter().find(|pin| pin.id == id).copied() else { continue };
                         let label = crate::context_menu::title(crate::context_menu::command(pin.command));
-                        let enabled = has_folder && crate::context_menu::enabled(pin.command, state);
+                        // Share… acts on the selection, as Finder's toolbar button does; every
+                        // other pin on the folder.
+                        let enabled = has_folder
+                            && if pin.command == palette::CommandId::Share {
+                                self.pane().read(cx).selected_count(cx) > 0
+                            } else {
+                                crate::context_menu::enabled(pin.command, state)
+                            };
                         group.child(
                             nav_button(
                                 pin.selector,
@@ -1482,9 +1489,9 @@ impl CrowWindow {
                                 crate::context_menu::command(pin.command).action,
                                 cx,
                             )
-                            .on_click(cx.listener(move |this, _, window, cx| {
+                            .on_click(cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
                                 if enabled {
-                                    this.run_pinned(pin.command, window, cx);
+                                    this.run_pinned(pin.command, click_anchor(event), window, cx);
                                 }
                             }))
                             .on_mouse_down(
@@ -2281,8 +2288,20 @@ impl CrowWindow {
     }
 
     /// A pinned button: run its command as the folder menu's line does.
-    fn run_pinned(&mut self, command: palette::CommandId, window: &mut Window, cx: &mut Context<Self>) {
-        self.run_folder_command(command, window, cx);
+    /// A pinned button: Share… shares the selection, its popover at the button; the rest
+    /// act on the folder.
+    fn run_pinned(
+        &mut self,
+        command: palette::CommandId,
+        anchor: gpui::Bounds<gpui::Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if command == palette::CommandId::Share {
+            self.pane().update(cx, |pane, cx| pane.share_at(Some(anchor), window, cx));
+        } else {
+            self.run_folder_command(command, window, cx);
+        }
     }
 
     /// Right-click on a pinned toolbar button: the one line, Unpin.
@@ -4739,6 +4758,15 @@ pub(crate) mod saved_query_form;
 pub(crate) mod shelf;
 pub(crate) mod side_panes;
 mod tag_picker;
+
+/// A toolbar button's click as a small square to point a popover at: the button itself
+/// when it was pressed from the keyboard, the pointer otherwise.
+fn click_anchor(event: &gpui::ClickEvent) -> gpui::Bounds<gpui::Pixels> {
+    match event {
+        gpui::ClickEvent::Keyboard(event) => event.bounds,
+        _ => gpui::Bounds::centered_at(event.position(), gpui::size(px(24.), px(24.))),
+    }
+}
 
 #[cfg(test)]
 mod tests;

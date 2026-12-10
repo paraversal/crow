@@ -31,7 +31,7 @@ enter = "rename"
 folder_target = "shown"
 
 # Buttons pinned to the toolbar beside the folder menu button, by command id:
-# "new-folder", "new-file", "paste", "copy-path", "show-in-finder", "open-terminal".
+# "new-folder", "new-file", "paste", "copy-path", "show-in-finder", "open-terminal", "share".
 # The folder menu's Pin to Toolbar submenu edits this list; narrow windows fold
 # the buttons into the menu.
 toolbar_pins = []

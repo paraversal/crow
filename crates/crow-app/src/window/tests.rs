@@ -7106,7 +7106,7 @@ fn search_result_menu_lists_its_items_and_runs_them(cx: &mut TestAppContext) {
         .collect();
     assert_eq!(
         titles,
-        ["Open", "Reveal in Folder", "Quick Look", "Show Info", "Copy", "Cut", "Copy Path", "Move to Trash"]
+        ["Open", "Reveal in Folder", "Quick Look", "Show Info", "Copy", "Cut", "Copy Path", "Share…", "Move to Trash"]
     );
     let copy_path = entries
         .iter()
@@ -11599,7 +11599,9 @@ fn the_toolbar_folder_menu_pins_commands_as_buttons(cx: &mut TestAppContext) {
     assert_eq!(titles[0], "New Folder", "{titles:?}");
     assert_eq!(
         titles.last().map(String::as_str),
-        Some("Pin to Toolbar ▸ New Folder | New File | Paste | Copy Path | Show in Finder | Open Terminal Here"),
+        Some(
+            "Pin to Toolbar ▸ New Folder | New File | Paste | Copy Path | Show in Finder | Open Terminal Here | Share…"
+        ),
         "{titles:?}"
     );
 
@@ -23521,4 +23523,116 @@ fn opening_an_alias_crow_cannot_resolve_goes_to_the_system(cx: &mut TestAppConte
     assert_eq!(opened_paths(&mut cx), [root.join("gone alias")]);
     assert_eq!(pane(&view, &cx).read_with(&cx, |p, cx| p.current_dir(cx)), root.to_path_buf());
     assert_eq!(status_message(&cx), None);
+}
+
+// ----- Share… (M11 D1) -----
+
+#[gpui::test]
+fn share_from_the_palette_points_at_the_cursor_row(cx: &mut TestAppContext) {
+    use crate::effects::Call;
+    let root = fixture("share-palette");
+    let (view, mut cx) = open(cx, &root);
+    settle(&view, &mut cx);
+    cx.simulate_keystrokes("down down");
+    assert_eq!(selected_names(&view, &cx), ["notes.txt"]);
+    // The popover points at the row's icon: a row-high square at the row's left inset.
+    let row = cx.debug_bounds("row-notes.txt").expect("the row");
+    let anchor = pane(&view, &cx).read_with(&cx, |p, cx| p.cursor_anchor(cx)).expect("an anchor");
+    assert_eq!((anchor.top(), anchor.size.height), (row.top(), row.size.height), "{anchor:?} vs {row:?}");
+    assert_eq!(anchor.size.width, anchor.size.height, "the icon, not the whole row: {anchor:?}");
+    assert!(anchor.left() >= row.left() && anchor.right() <= row.right(), "{anchor:?} vs {row:?}");
+
+    effect_calls(&mut cx);
+    cx.simulate_keystrokes("cmd-k");
+    cx.simulate_input(">share");
+    cx.simulate_keystrokes("enter");
+    settle(&view, &mut cx);
+    let calls = effect_calls(&mut cx);
+    assert!(calls.contains(&Call::Share(vec![root.join("notes.txt")])), "{calls:?}");
+}
+
+#[gpui::test]
+fn share_from_the_context_menu_shares_the_whole_selection(cx: &mut TestAppContext) {
+    use crate::effects::Call;
+    let root = fixture("share-menu");
+    let (view, mut cx) = open(cx, &root);
+    settle(&view, &mut cx);
+    cx.simulate_keystrokes("down shift-down");
+    assert_eq!(selected_names(&view, &cx), ["beta", "notes.txt"]);
+    let notes = row_center(&mut cx, "row-notes.txt");
+    right_click(&mut cx, notes);
+    let titles = last_menu_titles(&mut cx);
+    let copy_path = titles.iter().position(|t| t == "Copy Path").expect("Copy Path");
+    assert_eq!(titles[copy_path + 1], "Share…", "after Copy Path: {titles:?}");
+    choose(&view, &mut cx, CommandId::Share);
+    let calls = effect_calls(&mut cx);
+    assert!(calls.contains(&Call::Share(vec![root.join("beta"), root.join("notes.txt")])), "folders too: {calls:?}");
+}
+
+#[gpui::test]
+fn share_with_nothing_selected_says_so(cx: &mut TestAppContext) {
+    use crate::effects::Call;
+    let root = fixture("share-nothing");
+    let (view, mut cx) = open(cx, &root);
+    settle(&view, &mut cx);
+    let empty = below_rows(&mut cx, "row-notes.txt");
+    cx.simulate_click(empty, gpui::Modifiers::default());
+    assert!(selected_names(&view, &cx).is_empty());
+    effect_calls(&mut cx);
+    pane(&view, &cx).update_in(&mut cx, |p, window, cx| p.run_command(CommandId::Share, window, cx));
+    let message = cx.read(|cx| cx.global::<Operations>().message.clone().map(|(text, _)| text.to_string()));
+    assert_eq!(message.as_deref(), Some("Select the items to share"));
+    assert!(!effect_calls(&mut cx).iter().any(|call| matches!(call, Call::Share(_))));
+}
+
+#[gpui::test]
+fn the_share_pin_shares_the_selection_not_the_folder(cx: &mut TestAppContext) {
+    use crate::effects::Call;
+    let root = fixture("share-pin");
+    let (view, mut cx) = open(cx, &root);
+    cx.simulate_resize(size(px(1200.), px(760.)));
+    write_config(&view, &mut cx, "settings.toml", "toolbar_pins = [\"share\"]\n");
+    settle(&view, &mut cx);
+    assert!(cx.debug_bounds("toolbar-pin-share").is_some(), "the pin is drawn");
+    let found = violations(&view, &mut cx);
+    assert!(found.is_empty(), "the pin has a role and a label: {found:?}");
+    cx.simulate_keystrokes("down down");
+    assert_eq!(selected_names(&view, &cx), ["notes.txt"]);
+    effect_calls(&mut cx);
+    let button = cx.debug_bounds("toolbar-pin-share").expect("pinned button").center();
+    cx.simulate_click(button, gpui::Modifiers::default());
+    cx.run_until_parked();
+    let calls = effect_calls(&mut cx);
+    assert!(calls.contains(&Call::Share(vec![root.join("notes.txt")])), "{calls:?}");
+
+    // Nothing selected: the pin is disabled and a click does nothing.
+    let empty = below_rows(&mut cx, "row-notes.txt");
+    cx.simulate_click(empty, gpui::Modifiers::default());
+    settle(&view, &mut cx);
+    let button = cx.debug_bounds("toolbar-pin-share").expect("pinned button").center();
+    cx.simulate_click(button, gpui::Modifiers::default());
+    cx.run_until_parked();
+    assert!(!effect_calls(&mut cx).iter().any(|call| matches!(call, Call::Share(_))));
+}
+
+#[gpui::test]
+fn share_from_a_search_result_menu_shares_the_result(cx: &mut TestAppContext) {
+    use crate::effects::Call;
+    let root = fixture("search-share");
+    let (view, mut cx) = open(cx, &root);
+    cx.simulate_keystrokes("cmd-f");
+    cx.simulate_input("notes");
+    wait_for_search(&view, &mut cx);
+    let search = view.read_with(&cx, |w, _| w.search.clone()).expect("search open");
+    let path = search.read_with(&cx, |s, _| s.result_paths()[0].clone());
+    let at = row_center(&mut cx, "search-row-0");
+    right_click(&mut cx, at);
+    cx.run_until_parked();
+    effect_calls(&mut cx);
+    let ix = crate::context_menu::search_slots(false)
+        .position(|slot| slot.is_some_and(|(id, _)| id == CommandId::Share))
+        .expect("Share… is in the menu");
+    search.update_in(&mut cx, |search, window, cx| search.choose_menu_item(Some(ix), window, cx));
+    cx.run_until_parked();
+    assert!(effect_calls(&mut cx).contains(&Call::Share(vec![path])));
 }

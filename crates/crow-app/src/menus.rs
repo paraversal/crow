@@ -322,6 +322,7 @@ mod tests {
                 "Make Symbolic Link",
                 "Show Original",
                 "Quick Look",
+                "Share…",
                 "Move to Trash",
                 "Delete Permanently…",
                 "Empty Trash…",

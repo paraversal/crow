@@ -16,6 +16,7 @@ mod input_diag;
 mod metadata;
 mod names;
 mod quick_look;
+mod share;
 mod sound;
 mod spotlight;
 mod system_colors;
@@ -41,6 +42,7 @@ pub use metadata::{
 };
 pub use names::{display_component_paths, display_components, display_name_at, localized_display_name_at};
 pub use quick_look::{QuickLookKey, set_quick_look_key_handler, toggle_quick_look, update_quick_look};
+pub use share::{ShareAnchor, show_share_picker};
 pub use sound::{Sound, beep, play, preload, set_volume, stop, ui_sounds_enabled};
 pub use spotlight::{SpotlightHit, SpotlightPredicate, spotlight_expression, spotlight_names};
 pub use system_colors::{SystemColorWatcher, accent_color, unfocused_selection_color, watch_system_colors};

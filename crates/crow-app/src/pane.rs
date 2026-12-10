@@ -38,7 +38,7 @@ use crate::actions::{
     DownloadNow, Duplicate, EnterRow, ExtendDown, ExtendToFirst, ExtendToLast, ExtendUp, FilterFocusField,
     FilterFocusResults, KeepDownloaded, MakeAlias, MakeSymlink, MoveDown, MoveLeft, MoveRight, MoveToFirst, MoveToLast,
     MoveToTrash, MoveUp, NewFile, NewFolder, OpenSelection, OpenTerminal, PasteFiles, PasteMoveFiles, QuickLook,
-    RemoveDownload, Rename, SelectAll, ShowInFinder, ShowOriginal, ShowPackageContents, StartFilter,
+    RemoveDownload, Rename, SelectAll, Share, ShowInFinder, ShowOriginal, ShowPackageContents, StartFilter,
 };
 use crate::chrome::with_tooltip;
 use crate::cloud_status::{self, CloudSource, CloudStatusService};
@@ -1865,6 +1865,7 @@ impl Pane {
             CommandId::Paste => self.paste_files(&PasteFiles, window, cx),
             CommandId::PasteMove => self.paste_move_files(&PasteMoveFiles, window, cx),
             CommandId::CopyPath => self.copy_path(&CopyPath, window, cx),
+            CommandId::Share => self.share(&Share, window, cx),
             CommandId::ShowInFinder => self.show_in_finder(&ShowInFinder, window, cx),
             CommandId::OpenTerminal => self.open_terminal(&OpenTerminal, window, cx),
             CommandId::ShowSpaceUsed => self.show_space_used(cx),
@@ -3959,6 +3960,65 @@ impl Pane {
         let what = if paths.len() == 1 { "path".to_owned() } else { format!("{} paths", paths.len()) };
         crate::operations::message(format!("Copied {what}"), false, cx);
         cx.notify();
+    }
+
+    /// Share… the selection, the picker pointing at the cursor row.
+    fn share(&mut self, _: &Share, window: &mut Window, cx: &mut Context<Self>) {
+        self.share_at(None, window, cx);
+    }
+
+    /// Share… the selection, the picker pointing at `anchor` (a toolbar button), else at
+    /// the cursor row, else at the list.
+    pub fn share_at(&mut self, anchor: Option<Bounds<Pixels>>, window: &mut Window, cx: &mut Context<Self>) {
+        let paths = self.selected_paths(cx);
+        if paths.is_empty() {
+            crate::operations::message("Select the items to share", false, cx);
+            return;
+        }
+        let anchor = anchor.or_else(|| self.cursor_anchor(cx)).unwrap_or_else(|| self.list_anchor(cx));
+        if !crate::effects::effects(cx).share(window, paths, anchor) {
+            crate::operations::message("Share isn't available here", false, cx);
+        }
+    }
+
+    /// The cursor row's rectangle in the window, clipped to the list, for a popover to
+    /// point at. `None` when the row is scrolled out of sight or not laid out yet.
+    pub fn cursor_anchor(&self, cx: &App) -> Option<Bounds<Pixels>> {
+        let folder = self.focused_folder().read(cx);
+        let ix = folder.cursor_ix()?;
+        let (clip, row) = if self.mode == ViewMode::Icons {
+            let bounds = self.icon_bounds.get()?;
+            let rect = self.grid?.tile_rect(ix)?;
+            let offset = f32::from(self.icon_scroll.0.borrow().base_handle.offset().y);
+            let row = Bounds::new(
+                point(bounds.left() + px(rect.x), bounds.top() + px(rect.y) + px(offset)),
+                size(px(rect.width), px(rect.height)),
+            );
+            (bounds, row)
+        } else {
+            let strip = self.row_strip(self.focused, cx)?;
+            let top =
+                strip.bounds.top() + px(strip.offset + strip.space.top_inset + ix as f32 * strip.space.row_height);
+            // The row's icon, where Finder points its popover.
+            let row = Bounds::new(
+                point(strip.bounds.left() + px(strip.space.side_inset), top),
+                size(px(strip.space.row_height), px(strip.space.row_height)),
+            );
+            (strip.bounds, row)
+        };
+        let clipped = row.intersect(&clip);
+        (clipped.size.height > px(0.)).then_some(clipped)
+    }
+
+    /// The list's top-left corner, as a row-sized square: where a popover points when the
+    /// cursor row is out of sight.
+    fn list_anchor(&self, cx: &App) -> Bounds<Pixels> {
+        let origin = match self.mode {
+            ViewMode::Icons => self.icon_bounds.get().map(|bounds| bounds.origin),
+            _ => self.row_strip(self.focused, cx).map(|strip| strip.bounds.origin),
+        }
+        .unwrap_or_default();
+        Bounds::new(origin + point(px(LIST_SIDE_INSET), px(0.)), size(px(ROW_HEIGHT), px(ROW_HEIGHT)))
     }
 
     fn show_in_finder(&mut self, _: &ShowInFinder, _: &mut Window, cx: &mut Context<Self>) {
@@ -6866,6 +6926,7 @@ impl Render for Pane {
                     .on_action(cx.listener(Self::paste_files))
                     .on_action(cx.listener(Self::paste_move_files))
                     .on_action(cx.listener(Self::copy_path))
+                    .on_action(cx.listener(Self::share))
                     .on_action(cx.listener(Self::show_in_finder))
                     .on_action(cx.listener(Self::open_terminal))
                     .when(cloud.download_now, |list| list.on_action(cx.listener(Self::download_now)))

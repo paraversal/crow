@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use crow_macos::{ComboDrag, ContextMenuEntry, QuickLookKey, Sound, SpotlightHit};
-use gpui::{App, Global, Window};
+use gpui::{App, Bounds, Global, Pixels, Window};
 
 /// One method per escaping effect. `Send + Sync` so background tasks (opening a
 /// config file, ejecting a disk, Spotlight) can hold the same seam.
@@ -27,6 +27,9 @@ pub trait Effects: Send + Sync {
     fn open_folder_in_finder(&self, path: &Path) -> bool;
     /// Show `paths` selected in Finder windows.
     fn reveal_in_finder(&self, paths: &[PathBuf]);
+    /// Share… `paths`: the system's share picker, pointing at `anchor` (window coordinates).
+    /// False when it could not open.
+    fn share(&self, window: &mut Window, paths: Vec<PathBuf>, anchor: Bounds<Pixels>) -> bool;
     /// Open `path` in the terminal app `app` (`open -a`); the folder is its document.
     fn open_terminal(&self, app: &str, path: &Path) -> Result<(), String>;
 
@@ -122,6 +125,16 @@ impl Effects for SystemEffects {
 
     fn reveal_in_finder(&self, paths: &[PathBuf]) {
         crow_macos::reveal_in_finder(paths);
+    }
+
+    fn share(&self, window: &mut Window, paths: Vec<PathBuf>, anchor: Bounds<Pixels>) -> bool {
+        let anchor = crow_macos::ShareAnchor {
+            x: f32::from(anchor.left()),
+            y: f32::from(anchor.top()),
+            width: f32::from(anchor.size.width),
+            height: f32::from(anchor.size.height),
+        };
+        crow_macos::show_share_picker(window, paths, anchor)
     }
 
     fn open_terminal(&self, app: &str, path: &Path) -> Result<(), String> {
@@ -308,6 +321,7 @@ pub enum Call {
     OpenInDefaultApp(PathBuf),
     OpenFolderInFinder(PathBuf),
     RevealInFinder(Vec<PathBuf>),
+    Share(Vec<PathBuf>),
     OpenTerminal(String, PathBuf),
     ToggleQuickLook(PathBuf),
     UpdateQuickLook(PathBuf),
@@ -535,6 +549,11 @@ impl Effects for RecordingEffects {
 
     fn reveal_in_finder(&self, paths: &[PathBuf]) {
         self.record(Call::RevealInFinder(paths.to_vec()));
+    }
+
+    fn share(&self, _window: &mut Window, paths: Vec<PathBuf>, _anchor: Bounds<Pixels>) -> bool {
+        self.record(Call::Share(paths));
+        true
     }
 
     fn open_terminal(&self, app: &str, path: &Path) -> Result<(), String> {

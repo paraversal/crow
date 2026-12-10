@@ -2820,6 +2820,35 @@ impl SearchView {
         cx.notify();
     }
 
+    /// Share… the selected results, or the cursor's row, the picker at the cursor row's icon.
+    fn share(&mut self, _: &crate::actions::Share, window: &mut Window, cx: &mut Context<Self>) {
+        let mut paths = self.selected_paths();
+        if paths.is_empty()
+            && let Some(row) = self.results.get(self.cursor)
+        {
+            paths.push(row.path.clone());
+        }
+        if paths.is_empty() {
+            return;
+        }
+        let anchor = self.cursor_anchor().unwrap_or_default();
+        if !crate::effects::effects(cx).share(window, paths, anchor) {
+            crate::operations::message("Share isn't available here", false, cx);
+        }
+    }
+
+    /// The cursor row's icon in the window, for a popover to point at; `None` when the row
+    /// is out of sight.
+    fn cursor_anchor(&self) -> Option<Bounds<Pixels>> {
+        let bounds = self.list_bounds.get()?;
+        let offset = f32::from(self.scroll.0.borrow().base_handle.offset().y);
+        let top = bounds.top() + px(offset + self.cursor as f32 * ROW_HEIGHT);
+        let row =
+            Bounds::new(gpui::point(bounds.left() + px(RESULT_INSET), top), gpui::size(px(ROW_HEIGHT), px(ROW_HEIGHT)));
+        let clipped = row.intersect(&bounds);
+        (clipped.size.height > px(0.)).then_some(clipped)
+    }
+
     fn move_to_trash(&mut self, _: &MoveToTrash, _: &mut Window, cx: &mut Context<Self>) {
         self.trash_selected(false, cx);
     }
@@ -2841,6 +2870,7 @@ impl SearchView {
             CommandId::Copy => self.copy_selected(false, cx),
             CommandId::Cut => self.copy_selected(true, cx),
             CommandId::CopyPath => self.copy_path(&CopyPath, window, cx),
+            CommandId::Share => self.share(&crate::actions::Share, window, cx),
             CommandId::MoveToTrash => self.trash_selected(false, cx),
             CommandId::DeletePermanently => self.trash_selected(true, cx),
             CommandId::SelectAll => self.select_all(&SelectAll, window, cx),
@@ -3636,6 +3666,7 @@ impl SearchView {
             .on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::cut))
             .on_action(cx.listener(Self::copy_path))
+            .on_action(cx.listener(Self::share))
             .on_action(cx.listener(Self::move_to_trash))
             .on_action(cx.listener(Self::delete_permanently))
             .on_action(cx.listener(Self::close_action))

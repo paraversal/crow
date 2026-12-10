@@ -119,6 +119,8 @@ actions!(
         PasteFiles,
         PasteMoveFiles,
         CopyPath,
+        /// Share… the selection: AirDrop, Mail, Messages and the system's other services.
+        Share,
         ShowInFinder,
         /// iCloud: ask the system to fetch the selected items (folders: every file below).
         DownloadNow,
