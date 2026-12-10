@@ -2218,6 +2218,47 @@ mod tests {
         assert_eq!(surfaces.pending_hooks(), 2, "only the open surface's two hooks remain");
     }
 
+    /// APPS-11: when one hook plugin takes an event and another is busy, the event
+    /// stays queued for the busy one only, and the next flush delivers it there
+    /// without sending it to the first plugin twice.
+    #[test]
+    fn a_busy_hook_plugin_gets_the_event_on_retry_and_the_others_not_twice() {
+        let config = tempfile::tempdir().expect("temp config");
+        let (service, _events) =
+            crow_plugin::PluginService::start(config.path().to_path_buf(), crow_plugin::Limits::default())
+                .expect("plugin service");
+        let handle = service.handle();
+        let (took, busy) = (descriptor(ExtensionKind::Hook, "took"), descriptor(ExtensionKind::Hook, "busy"));
+        let mut surfaces = PluginSurfaces::default();
+        surfaces.publish_inventory(&running(5, vec![took.clone(), busy.clone()]));
+        // The busy hook's lane is full.
+        let scope = ScopeKey::Folder(PathBuf::from("/tmp"));
+        for id in 1..=MAX_PASSIVE_PER_EXTENSION as u64 {
+            surfaces.track_ticket_for_test(
+                busy.id.clone(),
+                stamp(5, id),
+                Arc::new(AtomicBool::new(false)),
+                scope.clone(),
+            );
+        }
+        let now = Instant::now();
+        surfaces.notify_operation_done(now);
+        assert!(surfaces.flush_hooks(Some(&handle), now + HOOK_DEBOUNCE));
+        assert_eq!(surfaces.counters().submitted_hooks, 1, "only the free hook took it");
+        assert_eq!(surfaces.pending_hooks(), 1, "the event waits for the busy hook");
+
+        // The busy lane frees up; the retry goes to it alone.
+        for id in 1..=MAX_PASSIVE_PER_EXTENSION as u64 {
+            surfaces.finish(&busy.id, stamp(5, id), RequestResult::Values(ContributionValues::Column(vec![])), now);
+        }
+        let later = now + HOOK_DEBOUNCE * 2;
+        assert!(surfaces.flush_hooks(Some(&handle), later));
+        assert_eq!(surfaces.counters().submitted_hooks, 2, "the busy hook got it once, the other not again");
+        assert_eq!(surfaces.pending_hooks(), 0);
+        assert!(!surfaces.flush_hooks(Some(&handle), later + HOOK_DEBOUNCE), "nothing is left to send");
+        drop(service);
+    }
+
     #[test]
     fn cache_eviction_runs_in_batches_and_keeps_the_newest_rows() {
         let extension = descriptor(ExtensionKind::Column, "lines").id;

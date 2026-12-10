@@ -1005,6 +1005,41 @@ fn settle_palette(view: &Entity<CrowWindow>, cx: &mut VisualTestContext) {
     panic!("the palette never finished listing");
 }
 
+/// A test context [`wait_until`] can park between checks.
+trait Park {
+    fn park(&mut self);
+}
+
+impl Park for TestAppContext {
+    fn park(&mut self) {
+        self.run_until_parked();
+    }
+}
+
+impl Park for VisualTestContext {
+    fn park(&mut self) {
+        self.run_until_parked();
+    }
+}
+
+/// How long [`wait_until`] waits, in wall time, before it fails the test.
+const WAIT_BUDGET: Duration = Duration::from_secs(10);
+
+/// Poll until `done` holds, or panic with "timed out waiting for {what}". Each round
+/// parks the executors, checks, then gives real background threads 5 ms. `done` may
+/// move the test clock or poll a service itself before it checks.
+fn wait_until<C: Park>(cx: &mut C, what: &str, mut done: impl FnMut(&mut C) -> bool) {
+    let deadline = Instant::now() + WAIT_BUDGET;
+    loop {
+        cx.park();
+        if done(cx) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 fn pane(view: &Entity<CrowWindow>, cx: &VisualTestContext) -> Entity<Pane> {
     view.read_with(cx, |w, _| w.pane().clone())
 }
@@ -1569,16 +1604,7 @@ fn sidebar_context_menu_adds_a_recent_folder(cx: &mut TestAppContext) {
     );
     pane(&view, &cx).update(&mut cx, |p, cx| p.navigate(root.join("beta"), cx));
     settle(&view, &mut cx);
-    let mut recent = None;
-    for _ in 0..400 {
-        cx.run_until_parked();
-        recent = sidebar_paths(&cx).iter().position(|p| *p == root.join("beta"));
-        if recent.is_some() {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
-    recent.expect("beta is in Recent");
+    wait_until(&mut cx, "beta in Recent", |cx| sidebar_paths(cx).contains(&root.join("beta")));
     let sidebar = view.read_with(&cx, |w, _| w.sidebar.clone());
     let recent = sidebar
         .read_with(&cx, |sidebar, cx| sidebar.index_of_path(&root.join("beta"), cx))
@@ -1925,13 +1951,9 @@ fn symlinked_twin_says_alias(cx: &mut TestAppContext) {
     std::os::unix::fs::symlink(root.join("real/git"), root.join("link/git")).expect("create symlink");
     let (view, mut cx) = open(cx, &root);
     write_config(&view, &mut cx, "sidebar.toml", &favorites_toml(&[&root.join("real/git"), &root.join("link/git")]));
-    for _ in 0..400 {
-        cx.run_until_parked();
-        if cx.update(|_, cx| cx.global::<Ui>().aliases.contains(&root.join("link/git"))) {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
+    wait_until(&mut cx, "link/git to be known as an alias", |cx| {
+        cx.update(|_, cx| cx.global::<Ui>().aliases.contains(&root.join("link/git")))
+    });
     let looks = row_looks(&view, &mut cx);
     assert_eq!(looks[0].hint.as_deref(), Some("real"));
     assert_eq!(looks[1].hint.as_deref(), Some("link · alias"));
@@ -2581,14 +2603,9 @@ fn dropping_on_a_favorite_in_full_motion_pulses_it(cx: &mut TestAppContext) {
     write_config(&view, &mut cx, "sidebar.toml", &favorites_toml(&[&root.join("beta")]));
     let sidebar = view.read_with(&cx, |window, _| window.sidebar.clone());
     drop_on(&mut cx, "sidebar-1", vec![root.join("notes.txt")]);
-    for _ in 0..200 {
-        if sidebar.read_with(&cx, |sidebar, _| sidebar.receiving(&root.join("beta"))) {
-            break;
-        }
-        cx.run_until_parked();
-        std::thread::sleep(std::time::Duration::from_millis(2));
-    }
-    assert!(sidebar.read_with(&cx, |sidebar, _| sidebar.receiving(&root.join("beta"))), "the favorite pulses");
+    wait_until(&mut cx, "the favorite to pulse", |cx| {
+        sidebar.read_with(cx, |sidebar, _| sidebar.receiving(&root.join("beta")))
+    });
     settle(&view, &mut cx);
     assert!(root.join("beta/notes.txt").exists());
 }
@@ -2643,7 +2660,9 @@ fn dropping_between_favorites_adds_a_favorite_there(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_eq!(sidebar.read_with(&cx, |s, _| s.insert_slot()), Some((0, 1)), "between alpha and beta");
     assert_eq!(sidebar.read_with(&cx, |s, _| s.drop_target()), None, "no row is the target");
-    assert!(sidebar_looks(&view, &mut cx).iter().all(|look| !look.drop));
+    let looks = sidebar_looks(&view, &mut cx);
+    assert!(!looks.is_empty(), "the sidebar draws rows");
+    assert!(looks.iter().all(|look| !look.drop));
     cx.simulate_event(gpui::FileDropEvent::Submit {
         position: edge,
         modifiers: Default::default(),
@@ -2711,15 +2730,8 @@ fn recent_leaves_out_favorites_reached_through_a_symlink(cx: &mut TestAppContext
         pane(&view, &cx).update(&mut cx, |p, cx| p.navigate(root.join(dir), cx));
         settle(&view, &mut cx);
     }
-    let mut paths = Vec::new();
-    for _ in 0..400 {
-        cx.run_until_parked();
-        paths = sidebar_paths(&cx);
-        if paths.iter().any(|p| p.ends_with("beta")) {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
+    wait_until(&mut cx, "beta in Recent", |cx| sidebar_paths(cx).iter().any(|p| p.ends_with("beta")));
+    let paths = sidebar_paths(&cx);
     assert!(!paths.contains(&root.join("link/alpha")), "alpha is a favorite, by either path: {paths:?}");
     let betas = paths.iter().filter(|p| p.ends_with("beta")).count();
     assert_eq!(betas, 1, "one beta, though it was visited by two paths: {paths:?}");
@@ -3024,15 +3036,11 @@ fn a_watch_update_mid_marquee_cancels_and_restores_the_start(cx: &mut TestAppCon
     pane(&view, &cx).update(&mut cx, |pane, cx| {
         pane.test_folder().update(cx, |folder, _| folder.queue_changes(vec![deleted.clone()]));
     });
-    for _ in 0..20 {
+    wait_until(&mut cx, "the reorder to end the drag", |cx| {
         cx.executor().advance_clock(std::time::Duration::from_millis(120));
         cx.run_until_parked();
-        if !pane(&view, &cx).read_with(&cx, |pane, _| pane.marquee_active()) {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
-    assert!(!pane(&view, &cx).read_with(&cx, |pane, _| pane.marquee_active()), "the reorder ends the drag");
+        !pane(&view, cx).read_with(cx, |pane, _| pane.marquee_active())
+    });
     assert_eq!(
         pane(&view, &cx).read_with(&cx, |pane, cx| pane.selected_names(cx)),
         vec!["f0.txt"],
@@ -5156,17 +5164,11 @@ fn a_folder_row_in_a_repository_can_review_its_git_changes_from_its_context_menu
     let (view, mut cx) = open(cx, &root);
     cx.update(|_, cx| crate::git::set_enabled_for_test(cx, true));
     let dir = root.to_path_buf();
-    let mut ready = false;
-    for _ in 0..300 {
+    wait_until(&mut cx, "the repository scan", |cx| {
         cx.update(|_, cx| crate::git::poll(cx));
-        settle(&view, &mut cx);
-        ready = cx.update(|_, cx| crate::git::snapshot_for_folder(cx, &dir).is_some());
-        if ready {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    assert!(ready, "the repository was scanned");
+        settle(&view, cx);
+        cx.update(|_, cx| crate::git::snapshot_for_folder(cx, &dir).is_some())
+    });
     let git_line = |calls: &[Call]| {
         calls.iter().find_map(|call| {
             match call {
@@ -5492,16 +5494,10 @@ fn key_uses(cx: &VisualTestContext, key: &str) -> u32 {
 /// Wait for the background save and the count it wrote to `usage.json`.
 fn saved_uses(cx: &mut VisualTestContext, key: &str, expected: u32) -> u32 {
     let path = cx.read(|cx| cx.global::<Ui>().state_dir.join(crow_core::USAGE_FILE));
-    let mut saved = 0;
-    for _ in 0..200 {
-        cx.run_until_parked();
-        saved = crow_core::Usage::load(&path).count(key);
-        if saved == expected {
-            return saved;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
-    saved
+    wait_until(cx, &format!("{key} to be saved with {expected} uses"), |_| {
+        crow_core::Usage::load(&path).count(key) == expected
+    });
+    expected
 }
 
 #[gpui::test]
@@ -7202,30 +7198,17 @@ fn shipped_fixture_command_runs_through_the_real_service(cx: &mut TestAppContext
         crate::plugins::start_for_tests(cx, config);
     });
     let id = PluginId::parse("example.p1b-fixture").expect("fixture id");
-    for _ in 0..400 {
+    wait_until(&mut cx, "the shipped fixture to reach Running", |cx| {
         cx.cx.update(crate::plugins::poll);
         cx.run_until_parked();
-        let running = cx.read(|cx| {
+        cx.read(|cx| {
             cx.global::<crate::plugins::Plugins>()
                 .inventory
                 .plugins
                 .iter()
                 .any(|plugin| plugin.id.as_ref() == Some(&id) && plugin.state == crow_plugin::PluginState::Running)
-        });
-        if running {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-    assert!(
-        cx.read(|cx| cx
-            .global::<crate::plugins::Plugins>()
-            .inventory
-            .plugins
-            .iter()
-            .any(|plugin| { plugin.id.as_ref() == Some(&id) && plugin.state == crow_plugin::PluginState::Running })),
-        "the shipped fixture reaches Running"
-    );
+        })
+    });
 
     let run = |cx: &mut VisualTestContext, saved_context: &crate::plugins::FileCommandContext| {
         effect_calls(cx);
@@ -7267,16 +7250,12 @@ fn shipped_fixture_command_runs_through_the_real_service(cx: &mut TestAppContext
         view.update_in(cx, |view, window, cx| view.run_plugin_command(&action, window, cx));
         cx.run_until_parked();
         assert!(cx.update(|window, _| window.is_window_active()), "the test window stays active");
-        for _ in 0..400 {
+        wait_until(cx, "the command to write notes.txt", |cx| {
             cx.cx.update(crate::plugins::poll);
             cx.run_until_parked();
-            if cx.read(|cx| crate::effects::recording(cx).and_then(|recorder| recorder.text())).as_deref()
+            cx.read(|cx| crate::effects::recording(cx).and_then(|recorder| recorder.text())).as_deref()
                 == Some("notes.txt")
-            {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
+        });
         // A duplicate activation would land right behind the first write.
         for _ in 0..30 {
             cx.cx.update(crate::plugins::poll);
@@ -8464,6 +8443,7 @@ fn palette_typed_query_finds_files_here(cx: &mut TestAppContext) {
             Some(file_rows)
         })
         .expect("the palette listing");
+    assert!(!folders_first.is_empty(), "folders are listed above the header: {rows:?}");
     assert!(folders_first.iter().all(|is_file| !is_file), "every row above the header is a folder: {rows:?}");
 
     let visible_folder = rows.iter().position(|row| row.ends_with("/Backups")).expect("a visible folder match");
@@ -8534,15 +8514,8 @@ fn palette_recent_commands_survive_relaunch(cx: &mut TestAppContext) {
     let key = crate::palette::CommandId::ViewAsColumns.key();
     let state = cx.update(|_, cx| cx.global::<Ui>().state_dir.clone());
     let file = state.join("palette-commands.json");
-    let mut saved = String::new();
-    for _ in 0..200 {
-        cx.run_until_parked();
-        if let Ok(text) = std::fs::read_to_string(&file) {
-            saved = text;
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
+    wait_until(&mut cx, "palette-commands.json", |_| file.exists());
+    let saved = std::fs::read_to_string(&file).unwrap();
     assert!(saved.contains(key), "saved with its stable key: {saved:?}");
 
     // Forget it in memory, then reload the state file as a relaunch would.
@@ -8567,15 +8540,8 @@ fn palette_recent_commands_setting_false_hides_and_stops_recording(cx: &mut Test
     settle(&view, &mut cx);
     let state = cx.update(|_, cx| cx.global::<Ui>().state_dir.clone());
     let file = state.join("palette-commands.json");
-    let mut before = String::new();
-    for _ in 0..200 {
-        cx.run_until_parked();
-        if let Ok(text) = std::fs::read_to_string(&file) {
-            before = text;
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
+    wait_until(&mut cx, "palette-commands.json", |_| file.exists());
+    let before = std::fs::read_to_string(&file).unwrap();
     assert!(!before.is_empty(), "one command is remembered");
 
     write_config(&view, &mut cx, "settings.toml", "palette_recent_commands = false\n");
@@ -9285,7 +9251,10 @@ fn typing_selects_by_name_and_space_continues_a_name(cx: &mut TestAppContext) {
     let (view, mut cx) = open(cx, &root);
     cx.simulate_keystrokes("b e");
     assert_eq!(selected(&view, &cx).as_deref(), Some("beta"));
-    std::thread::sleep(crow_core::TypeSelect::TIMEOUT + std::time::Duration::from_millis(50));
+    // The run's own timer ends it, on the test clock.
+    cx.executor().advance_clock(crow_core::TypeSelect::TIMEOUT + Duration::from_millis(10));
+    cx.run_until_parked();
+    assert_eq!(bar_state(&view, &mut cx).type_select, None, "the first run is over");
     cx.simulate_keystrokes("m y space f");
     assert_eq!(selected(&view, &cx).as_deref(), Some("my file.txt"), "Space mid-name is part of the name");
 }
@@ -10049,15 +10018,13 @@ fn filter_follows_live_changes(cx: &mut TestAppContext) {
     cx.simulate_input("al");
     settle(&view, &mut cx);
     std::fs::write(root.join("alpine.txt"), "").expect("create fixture");
-    for _ in 0..40 {
+    wait_until(&mut cx, "alpine.txt in the filtered rows", |cx| {
         std::thread::sleep(std::time::Duration::from_millis(50));
         // The folder's watcher polls every 100 ms on the test clock.
         cx.executor().advance_clock(std::time::Duration::from_millis(150));
         cx.run_until_parked();
-        if rows(&view, &cx).iter().any(|(name, _)| name == "alpine.txt") {
-            break;
-        }
-    }
+        rows(&view, cx).iter().any(|(name, _)| name == "alpine.txt")
+    });
     assert_eq!(rows(&view, &cx).iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), ["alpha", "alpine.txt"]);
     let matches = pane(&view, &cx).read_with(&cx, |p, cx| p.row_matches(cx));
     assert_eq!(matches, [Some(0..2), Some(0..2)], "both rows carry the live match range");
@@ -11609,15 +11576,10 @@ fn the_toolbar_folder_menu_pins_commands_as_buttons(cx: &mut TestAppContext) {
     assert!(cx.debug_bounds("toolbar-pin-new-folder").is_some(), "the pinned button is drawn");
     let found = violations(&view, &mut cx);
     assert!(found.is_empty(), "every pinned button has a role and a label: {found:?}");
-    for _ in 0..40 {
-        cx.run_until_parked();
-        if std::fs::read_to_string(config_dir(&cx).join("settings.toml"))
+    wait_until(&mut cx, "the pin in settings.toml", |cx| {
+        std::fs::read_to_string(config_dir(cx).join("settings.toml"))
             .is_ok_and(|text| text.contains("toolbar_pins = [\"new-folder\"]"))
-        {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
+    });
     let saved = std::fs::read_to_string(config_dir(&cx).join("settings.toml")).unwrap();
     assert!(saved.contains("toolbar_pins = [\"new-folder\"]"), "{saved}");
     assert!(saved.contains("# Buttons pinned to the toolbar"), "the comments survive the edit");
@@ -11966,7 +11928,9 @@ fn undoing_an_older_rename_keeps_later_entries_undoable(cx: &mut TestAppContext)
     cx.update(|_, cx| crate::operations::undo(Some(1), cx, |_, _, _| {}));
     settle(&view, &mut cx);
     assert!(!root.join("alpha/untitled").exists(), "the later entry still undoes, at the new path");
-    assert!(log_labels(&cx).iter().all(|(_, undone)| *undone));
+    let labels = log_labels(&cx);
+    assert!(!labels.is_empty(), "the log has entries");
+    assert!(labels.iter().all(|(_, undone)| *undone), "{labels:?}");
 }
 
 #[gpui::test]
@@ -12149,17 +12113,39 @@ fn watcher_add_and_delete_are_retried_after_a_sort_change(cx: &mut TestAppContex
     folder.update(&mut cx, |f, cx| {
         f.set_sort(crow_fs::Sort { ascending: false, ..Default::default() }, cx);
     });
-    let mut names = Vec::new();
-    for _ in 0..100 {
+    wait_until(&mut cx, "the retried add and delete in the new order", |cx| {
         cx.executor().advance_clock(Duration::from_millis(100));
         cx.run_until_parked();
-        names = folder.read_with(&cx, |f, _| f.names());
-        if names == ["beta", "alpha", "z.txt", "a.txt"] {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    assert_eq!(names, ["beta", "alpha", "z.txt", "a.txt"]);
+        folder.read_with(cx, |f, _| f.names()) == ["beta", "alpha", "z.txt", "a.txt"]
+    });
+}
+
+/// APPC-7: a watcher batch whose listing was replaced while it merged is redone as a
+/// new background batch, never merged again on the main thread.
+#[gpui::test]
+fn a_watcher_batch_over_a_replaced_listing_is_redone_in_the_background(cx: &mut TestAppContext) {
+    let root = fixture("swap-during-apply");
+    let (view, mut cx) = open(cx, &root);
+    let folder = pane(&view, &cx).read_with(&cx, |p, _| p.test_folder());
+    folder.update(&mut cx, |f, _| f.stop_watcher_for_test());
+    let added = root.join("z.txt");
+    std::fs::write(&added, b"new").unwrap();
+    folder.update(&mut cx, |f, _| {
+        f.set_apply_delay(Duration::from_millis(300));
+        f.queue_changes(vec![added.clone()]);
+    });
+    cx.executor().advance_clock(Duration::from_millis(150));
+    cx.run_until_parked();
+    assert_eq!(folder.read_with(&cx, |f, _| f.apply_batches()), 1, "the first batch is in flight");
+    folder.update(&mut cx, |f, _| f.swap_entries_for_test());
+    let has_added =
+        |cx: &mut VisualTestContext| folder.read_with(cx, |f, _| f.entries().iter().any(|e| e.path == added));
+    wait_until(&mut cx, "the redone batch to add z.txt", |cx| {
+        cx.executor().advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
+        has_added(cx)
+    });
+    assert_eq!(folder.read_with(&cx, |f, _| f.apply_batches()), 2, "the paths went through a second background batch");
 }
 
 #[gpui::test]
@@ -12172,27 +12158,18 @@ fn reconcile_after_a_sort_change_removes_a_deleted_addition(cx: &mut TestAppCont
     std::fs::write(&transient, b"new").unwrap();
     folder.update(&mut cx, |f, _| f.queue_changes(vec![transient.clone()]));
     cx.executor().advance_clock(Duration::from_millis(150));
-    for _ in 0..100 {
-        cx.run_until_parked();
-        if folder.read_with(&cx, |f, _| f.entries().iter().any(|e| e.path == transient)) {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    assert!(folder.read_with(&cx, |f, _| f.entries().iter().any(|e| e.path == transient)));
+    wait_until(&mut cx, "the addition to be listed", |cx| {
+        folder.read_with(cx, |f, _| f.entries().iter().any(|e| e.path == transient))
+    });
     std::fs::remove_file(&transient).unwrap();
     folder.update(&mut cx, |f, cx| {
         f.set_sort(crow_fs::Sort { ascending: false, ..Default::default() }, cx);
     });
-    for _ in 0..100 {
+    wait_until(&mut cx, "the deleted addition to go", |cx| {
         cx.executor().advance_clock(Duration::from_millis(100));
         cx.run_until_parked();
-        if !folder.read_with(&cx, |f, _| f.entries().iter().any(|e| e.path == transient)) {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    assert!(!folder.read_with(&cx, |f, _| f.entries().iter().any(|e| e.path == transient)));
+        !folder.read_with(cx, |f, _| f.entries().iter().any(|e| e.path == transient))
+    });
 }
 
 #[gpui::test]
@@ -12485,16 +12462,11 @@ fn cloud_placeholder_turns_into_downloading_then_ready(cx: &mut TestAppContext) 
     pane(&view, &cx).update(&mut cx, |pane, cx| pane.reveal(note.clone(), cx));
     settle(&view, &mut cx);
     wait_for_cloud(&mut cx, &note, CloudStatus::NotDownloaded);
-    for _ in 0..400 {
-        cx.run_until_parked();
-        let ready = view.read_with(&cx, |w, cx| {
+    wait_until(&mut cx, "a not-downloaded preview", |cx| {
+        view.read_with(cx, |w, cx| {
             w.pane().read(cx).preview(cx).is_some_and(|preview| preview.cloud == Some(CloudStatus::NotDownloaded))
-        });
-        if ready {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
+        })
+    });
     let blocked = view.read_with(&cx, |w, cx| w.pane().read(cx).preview(cx).cloned()).expect("preview");
     assert!(blocked.blocked, "not downloaded shows a metadata-only placeholder");
     assert!(blocked.content.is_none());
@@ -12504,16 +12476,12 @@ fn cloud_placeholder_turns_into_downloading_then_ready(cx: &mut TestAppContext) 
     cx.update(|_, cx| crate::cloud_status::set_test_status(cx, note.clone(), CloudStatus::Downloading));
     refresh_cloud(&mut cx);
     wait_for_cloud(&mut cx, &note, CloudStatus::Downloading);
-    let mut downloading = None;
-    for _ in 0..400 {
-        cx.run_until_parked();
-        downloading = view.read_with(&cx, |w, cx| w.pane().read(cx).preview(cx).cloned());
-        if downloading.as_ref().is_some_and(|preview| preview.cloud == Some(CloudStatus::Downloading)) {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    let downloading = downloading.expect("preview");
+    wait_until(&mut cx, "a downloading preview", |cx| {
+        view.read_with(cx, |w, cx| {
+            w.pane().read(cx).preview(cx).is_some_and(|preview| preview.cloud == Some(CloudStatus::Downloading))
+        })
+    });
+    let downloading = view.read_with(&cx, |w, cx| w.pane().read(cx).preview(cx).cloned()).expect("preview");
     assert!(downloading.blocked);
     assert_eq!(downloading.cloud, Some(CloudStatus::Downloading));
     assert!(cx.debug_bounds("cloud-badge-downloading").is_some());
@@ -12946,14 +12914,9 @@ fn info_shows_the_cloud_status_and_speaks_it(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("cmd-i");
     settle(&view, &mut cx);
     wait_for_cloud(&mut cx, &note, CloudStatus::NotDownloaded);
-    for _ in 0..400 {
-        cx.run_until_parked();
-        let label = view.read_with(&cx, |w, cx| w.info.read(cx).label(cx));
-        if label.contains("not downloaded from iCloud") {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    wait_until(&mut cx, "Info to say not downloaded", |cx| {
+        view.read_with(cx, |w, cx| w.info.read(cx).label(cx)).contains("not downloaded from iCloud")
+    });
     let label = view.read_with(&cx, |w, cx| w.info.read(cx).label(cx));
     assert!(label.contains("not downloaded from iCloud"), "{label}");
 
@@ -12963,14 +12926,9 @@ fn info_shows_the_cloud_status_and_speaks_it(cx: &mut TestAppContext) {
         service.update(cx, |service, cx| service.force_refresh(cx));
     });
     wait_for_cloud(&mut cx, &note, CloudStatus::Downloading);
-    for _ in 0..400 {
-        cx.run_until_parked();
-        let label = view.read_with(&cx, |w, cx| w.info.read(cx).label(cx));
-        if label.contains("downloading from iCloud") {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    wait_until(&mut cx, "Info to say downloading", |cx| {
+        view.read_with(cx, |w, cx| w.info.read(cx).label(cx)).contains("downloading from iCloud")
+    });
     let label = view.read_with(&cx, |w, cx| w.info.read(cx).label(cx));
     assert!(label.contains("downloading from iCloud"), "{label}");
 }
@@ -13490,6 +13448,54 @@ fn copy_request(paths: &[PathBuf], into: PathBuf) -> Request {
     Request::Copy { paths: Arc::from(paths.to_vec()), into }
 }
 
+#[gpui::test]
+fn copy_reports_skipped_special_files_in_the_status_line(cx: &mut TestAppContext) {
+    use std::ffi::CString;
+    use std::os::unix::{ffi::OsStrExt, net::UnixListener};
+
+    let root = fixture("skips");
+    let pipe = CString::new(root.join("alpha/pipe").as_os_str().as_bytes()).unwrap();
+    // SAFETY: pipe is a valid NUL-terminated path in the test fixture.
+    assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
+    let _socket = UnixListener::bind(root.join("alpha/socket")).unwrap();
+    std::fs::write(root.join("alpha/data"), "data").unwrap();
+    let (view, mut cx) = open(cx, &root);
+    view.update_in(&mut cx, |this, window, cx| {
+        this.run_request(copy_request(&[root.join("alpha")], root.join("beta")), window, cx);
+    });
+    settle(&view, &mut cx);
+
+    assert_eq!(last_message(&cx), Some(("Skipped 1 pipe and 1 socket".into(), false)));
+    assert_eq!(std::fs::read(root.join("beta/alpha/data")).unwrap(), b"data");
+    assert!(!root.join("beta/alpha/pipe").exists());
+    assert!(!root.join("beta/alpha/socket").exists());
+}
+
+#[gpui::test]
+fn a_queued_copy_cannot_clear_the_previous_jobs_skip_notice(cx: &mut TestAppContext) {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let root = fixture("queued-special-skip");
+    let pipe = CString::new(root.join("alpha/pipe").as_os_str().as_bytes()).unwrap();
+    // SAFETY: pipe is a valid NUL-terminated path in the test fixture.
+    assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
+    let (view, mut cx) = open(cx, &root);
+    cx.update(|_, cx| cx.global_mut::<Operations>().test_hold_planning = true);
+    for source in [root.join("alpha"), root.join("notes.txt")] {
+        view.update_in(&mut cx, |this, window, cx| {
+            this.run_request(copy_request(&[source], root.join("beta")), window, cx);
+        });
+    }
+    assert_eq!(cx.read(|cx| cx.global::<Operations>().queue.len()), 1);
+    cx.update(|_, cx| crate::operations::release_planning(cx));
+    settle(&view, &mut cx);
+
+    assert_eq!(last_message(&cx), Some(("Skipped 1 pipe".into(), false)));
+    assert!(root.join("beta/alpha").exists());
+    assert!(root.join("beta/notes.txt").exists());
+}
+
 fn conflict_at(engine: JobId, attempt: u32, target: PathBuf) -> Conflict {
     Conflict {
         key: ConflictKey { job_id: engine, item_index: 0, attempt },
@@ -13919,14 +13925,13 @@ fn a_confirmed_close_rejects_new_work_until_planning_stops(app: &mut TestAppCont
         assert!(ops.has_active(), "repeated Cancel still waits for the planning worker");
     });
     cx.cx.update(crate::operations::release_planning);
-    for _ in 0..20 {
+    wait_until(app, "the window to close", |app| {
         if app.update(|cx| cx.windows().is_empty()) {
-            break;
+            return true;
         }
-        cx.executor().advance_clock(Duration::from_millis(30));
-        app.run_until_parked();
-    }
-    assert!(app.update(|cx| cx.windows().is_empty()));
+        app.executor().advance_clock(Duration::from_millis(30));
+        false
+    });
     assert!(app.read(|cx| !cx.global::<Operations>().stopping), "a later window can start new work");
     assert!(!root.join("beta/notes.txt").exists() && !root.join("alpha/notes.txt").exists());
 }
@@ -14091,6 +14096,8 @@ fn a_cancelled_terminal_keeps_its_committed_prefix_undoable(cx: &mut TestAppCont
         },
         error: None,
         cancelled: true,
+        skipped: Default::default(),
+        kept_source: false,
     });
     cx.cx.update(|cx| crate::operations::test_deliver(JobEvent::Terminal { job_id: engine, outcome }, cx));
     assert!(cx.read(|cx| cx.global::<Operations>().active.is_none()));
@@ -14453,7 +14460,9 @@ fn sidebar_drop_highlight_is_steady_while_the_pointer_stays_on_a_row(cx: &mut Te
     cx.simulate_event(gpui::FileDropEvent::Exited);
     cx.run_until_parked();
     assert_eq!(target(&cx), None, "leaving the window clears it");
-    assert!(sidebar_looks(&view, &mut cx).iter().all(|look| !look.drop), "…and every row's drop mark goes");
+    let looks = sidebar_looks(&view, &mut cx);
+    assert!(!looks.is_empty(), "the sidebar draws rows");
+    assert!(looks.iter().all(|look| !look.drop), "…and every row's drop mark goes");
 }
 
 #[gpui::test]
@@ -16901,7 +16910,7 @@ fn settings_shortcut_captures_the_invoking_browser_folder(cx: &mut TestAppContex
 #[gpui::test]
 fn settings_default_view_reaches_two_browser_windows(cx: &mut TestAppContext) {
     let tree = fuzz_tree("settings-two-windows", 4);
-    let (first, fcx) = open(cx, &tree.path);
+    let (first, mut fcx) = open(cx, &tree.path);
     let second_dir = tree.path.join("second");
     std::fs::create_dir_all(&second_dir).unwrap();
     let second: WindowHandle<CrowWindow> = fcx
@@ -16919,15 +16928,10 @@ fn settings_default_view_reaches_two_browser_windows(cx: &mut TestAppContext) {
     assert_eq!(pane(&second_view, &scx).read_with(&scx, |pane, _| pane.mode()), ViewMode::List);
 
     fcx.cx.update(|cx| crate::ui::save_defaults_change(crow_core::DefaultsChange::View(ViewMode::Gallery), None, cx));
-    for _ in 0..400 {
-        fcx.cx.run_until_parked();
-        if pane(&first, &fcx).read_with(&fcx, |pane, _| pane.mode()) == ViewMode::Gallery
+    wait_until(&mut fcx, "gallery in both windows", |fcx| {
+        pane(&first, fcx).read_with(fcx, |pane, _| pane.mode()) == ViewMode::Gallery
             && pane(&second_view, &scx).read_with(&scx, |pane, _| pane.mode()) == ViewMode::Gallery
-        {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
+    });
     assert_eq!(pane(&first, &fcx).read_with(&fcx, |pane, _| pane.mode()), ViewMode::Gallery);
     assert_eq!(
         pane(&second_view, &scx).read_with(&scx, |pane, _| pane.mode()),
@@ -16936,15 +16940,10 @@ fn settings_default_view_reaches_two_browser_windows(cx: &mut TestAppContext) {
     );
 
     fcx.cx.update(|cx| crate::ui::save_defaults_change(crow_core::DefaultsChange::View(ViewMode::Columns), None, cx));
-    for _ in 0..400 {
-        fcx.cx.run_until_parked();
-        if pane(&first, &fcx).read_with(&fcx, |pane, _| pane.mode()) == ViewMode::Columns
+    wait_until(&mut fcx, "columns in both windows", |fcx| {
+        pane(&first, fcx).read_with(fcx, |pane, _| pane.mode()) == ViewMode::Columns
             && pane(&second_view, &scx).read_with(&scx, |pane, _| pane.mode()) == ViewMode::Columns
-        {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
+    });
     assert_eq!(pane(&first, &fcx).read_with(&fcx, |pane, _| pane.mode()), ViewMode::Columns);
     assert_eq!(
         pane(&second_view, &scx).read_with(&scx, |pane, _| pane.mode()),
@@ -16986,13 +16985,9 @@ fn settings_keyboard_search_categories_and_edits(cx: &mut TestAppContext) {
     // Vim motions is a switch: Space flips it.
     scx.simulate_keystrokes("space");
     let config = scx.read_global::<crate::ui::Ui, _>(|ui, _| ui.config_dir.clone());
-    for _ in 0..100 {
-        scx.run_until_parked();
-        if std::fs::read_to_string(config.join("settings.toml")).is_ok_and(|text| text.contains("keymap = \"vim\"")) {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    wait_until(&mut scx, "keymap = vim in settings.toml", |_| {
+        std::fs::read_to_string(config.join("settings.toml")).is_ok_and(|text| text.contains("keymap = \"vim\""))
+    });
     assert!(
         std::fs::read_to_string(config.join("settings.toml")).unwrap().contains("keymap = \"vim\""),
         "a result edits the same file the category page would"
@@ -18287,28 +18282,16 @@ fn watcher_batches_apply_one_at_a_time(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_eq!(cx.update(|cx| folder.read(cx).apply_batches()), 1, "a second batch waits for the first");
     // The stat and merge run on the background executor; give them real time too.
-    let mut batches = 0;
-    for _ in 0..100 {
+    wait_until(cx, "the queued paths to run as the next batch", |cx| {
         cx.executor().advance_clock(Duration::from_millis(400));
         cx.run_until_parked();
-        batches = cx.update(|cx| folder.read(cx).apply_batches());
-        if batches == 2 {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    assert_eq!(batches, 2, "the queued paths run as the next batch");
+        cx.update(|cx| folder.read(cx).apply_batches()) == 2
+    });
     // The rows are flattened on the background executor; wait for them to land.
-    let mut names = Vec::new();
-    for _ in 0..100 {
-        cx.run_until_parked();
-        names = cx.update(|cx| folder.read(cx).names());
-        if names.contains(&"a.txt".to_owned()) && names.contains(&"b.txt".to_owned()) {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    assert!(names.contains(&"a.txt".to_owned()) && names.contains(&"b.txt".to_owned()), "{names:?}");
+    wait_until(cx, "a.txt and b.txt in the rows", |cx| {
+        let names = cx.update(|cx| folder.read(cx).names());
+        names.contains(&"a.txt".to_owned()) && names.contains(&"b.txt".to_owned())
+    });
 }
 
 /// H4 #15: FSEvents can coalesce away the delete that follows a rename, leaving
@@ -18718,14 +18701,9 @@ fn tag_destination_searches_spotlight_and_survives_history(cx: &mut TestAppConte
         view.update(cx, |this, cx| this.confirm_saved_query_form(window, cx));
     })
     .expect("save the form");
-    for _ in 0..200 {
-        cx.run_until_parked();
-        let path = config_dir(&cx).join("saved-queries.toml");
-        if std::fs::read_to_string(&path).is_ok_and(|text| text.contains("[[query]]")) {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
+    wait_until(&mut cx, "the query in saved-queries.toml", |cx| {
+        std::fs::read_to_string(config_dir(cx).join("saved-queries.toml")).is_ok_and(|text| text.contains("[[query]]"))
+    });
     let text = std::fs::read_to_string(config_dir(&cx).join("saved-queries.toml")).unwrap();
     assert!(text.contains("tags = [\"Work\"]"), "{text}");
 
@@ -18882,14 +18860,9 @@ fn save_search_writes_the_record_and_keeps_the_live_search(cx: &mut TestAppConte
         view.update(cx, |this, cx| this.confirm_saved_query_form(window, cx));
     })
     .expect("save the form");
-    for _ in 0..200 {
-        cx.run_until_parked();
-        let path = config_dir(&cx).join("saved-queries.toml");
-        if std::fs::read_to_string(&path).is_ok_and(|text| text.contains("[[query]]")) {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
+    wait_until(&mut cx, "the query in saved-queries.toml", |cx| {
+        std::fs::read_to_string(config_dir(cx).join("saved-queries.toml")).is_ok_and(|text| text.contains("[[query]]"))
+    });
     let text = std::fs::read_to_string(config_dir(&cx).join("saved-queries.toml")).unwrap();
     assert!(text.contains("name = \"notes\""), "{text}");
     assert!(text.contains("kind = \"") || text.contains("modified_within_days"), "{text}");
@@ -19963,15 +19936,12 @@ fn sidebar_projects_row_accepts_drops_and_opens_from_another_folder(cx: &mut Tes
     write_config(&view, &mut cx, "sidebar.toml", &config);
     let sidebar = view.read_with(&cx, |w, _| w.sidebar.clone());
     let mut project = None;
-    for _ in 0..300 {
+    wait_until(&mut cx, "the Projects row", |cx| {
         cx.update(|_, cx| crate::git::poll(cx));
-        settle(&view, &mut cx);
-        project = sidebar.read_with(&cx, |sidebar, cx| sidebar.index_of_path(&repo, cx));
-        if project.is_some() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
+        settle(&view, cx);
+        project = sidebar.read_with(cx, |sidebar, cx| sidebar.index_of_path(&repo, cx));
+        project.is_some()
+    });
     let selector = format!("sidebar-{}", project.expect("Projects row"));
     let at = cx.update(|window, _| window.debug_bounds(&selector)).expect("Projects row bounds").center();
     finder_drop(&view, &mut cx, at, source.join("notes.txt"));
@@ -20021,15 +19991,12 @@ fn project_root_commands_are_reachable_from_menu_palette_and_project_rows(cx: &m
     write_config(&view, &mut cx, "sidebar.toml", &config);
     let sidebar = view.read_with(&cx, |w, _| w.sidebar.clone());
     let mut project = None;
-    for _ in 0..300 {
+    wait_until(&mut cx, "the Projects row", |cx| {
         cx.update(|_, cx| crate::git::poll(cx));
-        settle(&view, &mut cx);
-        project = sidebar.read_with(&cx, |sidebar, cx| sidebar.index_of_path(&repo, cx));
-        if project.is_some() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
+        settle(&view, cx);
+        project = sidebar.read_with(cx, |sidebar, cx| sidebar.index_of_path(&repo, cx));
+        project.is_some()
+    });
     let row = project.expect("Projects row");
     let at = cx.update(|window, _| window.debug_bounds(&format!("sidebar-{row}"))).expect("row").center();
     cx.simulate_mouse_down(at, gpui::MouseButton::Right, gpui::Modifiers::default());
@@ -20452,14 +20419,9 @@ fn an_unreadable_folder_shows_a_lock_state_in_every_view(cx: &mut TestAppContext
     for mode in [ViewMode::List, ViewMode::Columns, ViewMode::Icons, ViewMode::Gallery] {
         pane(&view, &cx).update(&mut cx, |pane, cx| pane.set_mode(mode, cx));
         // The listing fails on a background thread; wait for the lock state, not a fixed time.
-        for _ in 0..400 {
-            cx.run_until_parked();
-            if cx.debug_bounds("folder-unreadable").is_some() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-        assert!(cx.debug_bounds("folder-unreadable").is_some(), "{mode:?} shows the lock state");
+        wait_until(&mut cx, &format!("{mode:?} to show the lock state"), |cx| {
+            cx.debug_bounds("folder-unreadable").is_some()
+        });
         assert!(cx.debug_bounds("folder-retry").is_some(), "{mode:?} offers Retry");
         assert!(
             cx.debug_bounds("folder-full-disk-access").is_none(),
@@ -20544,12 +20506,18 @@ fn the_save_search_form_is_labelled_for_assistive_tech(cx: &mut TestAppContext) 
         .expect("the form is an interactive element");
     assert_eq!(form.role, Some(Role::Dialog));
     assert_eq!(form.label.as_deref(), Some("Save Search"));
-    for element in &elements {
+    let form_elements: Vec<_> = elements
+        .iter()
+        .filter(|element| {
+            let selector = element.selector.as_deref().unwrap_or_default();
+            selector.starts_with("saved-") || selector.starts_with("sheet-")
+        })
+        .collect();
+    assert!(form_elements.len() > 1, "the form's fields and buttons are recorded, not just the form");
+    for element in form_elements {
         let selector = element.selector.as_deref().unwrap_or_default();
-        if selector.starts_with("saved-") || selector.starts_with("sheet-") {
-            assert!(element.role.is_some(), "{selector} has a role");
-            assert!(element.label.as_deref().is_some_and(|label| !label.is_empty()), "{selector} has a label");
-        }
+        assert!(element.role.is_some(), "{selector} has a role");
+        assert!(element.label.as_deref().is_some_and(|label| !label.is_empty()), "{selector} has a label");
     }
     assert!(elements.iter().any(|element| element.role == Some(Role::CheckBox)), "the form has check boxes");
 }
@@ -22814,4 +22782,285 @@ fn the_activity_cursor_stays_in_view(cx: &mut TestAppContext) {
     }
     let line = cx.debug_bounds("activity-line-19").unwrap();
     assert!(line.top() >= body.top() && line.bottom() <= body.bottom(), "back at the top: {line:?} in {body:?}");
+}
+
+/// E10: an open row's buttons check the disk again when pressed. An item deleted
+/// outside Crow after its row opened is not acted on; its state line takes the
+/// buttons' place.
+#[gpui::test]
+fn quick_look_and_reveal_on_an_open_row_check_the_disk_again(cx: &mut TestAppContext) {
+    use crate::effects::Call;
+    let root = fixture("activity-open-recheck");
+    let (view, mut cx) = open(cx, &root);
+    trash_named(&view, &mut cx, &root, "a.txt", "a");
+    trash_named(&view, &mut cx, &root, "b.txt", "b");
+    let copy = |cx: &VisualTestContext, row: usize| {
+        cx.read(|cx| cx.global::<Operations>().log[row].record.items()[0].now.clone().unwrap())
+    };
+    cx.simulate_keystrokes("cmd-alt-l");
+    cx.run_until_parked();
+    // Rows: 1 (b.txt), 0 (a.txt). Open both.
+    cx.simulate_keystrokes("down right down down right");
+    settle_rows(&view, &mut cx);
+    cx.run_until_parked();
+    assert_eq!(rows_state(&view, &cx), (vec![0, 1], Some(ActivityCursor::Row(0))));
+    assert!(cx.debug_bounds("activity-ql-0").is_some() && cx.debug_bounds("activity-ql-65536").is_some());
+
+    // a.txt's Trash copy is deleted outside Crow; Space and ⌘R on its row do nothing.
+    std::fs::remove_file(copy(&cx, 0)).unwrap();
+    let dir = pane(&view, &cx).read_with(&cx, |p, cx| p.current_dir(cx));
+    effect_calls(&mut cx);
+    cx.simulate_keystrokes("space");
+    pump(&mut cx);
+    let calls = effect_calls(&mut cx);
+    assert!(!calls.iter().any(|c| matches!(c, Call::ToggleQuickLook(_))), "{calls:?}");
+    assert!(calls.contains(&Call::Beep), "{calls:?}");
+    assert!(cx.debug_bounds("activity-ql-0").is_none(), "the buttons go");
+    assert!(cx.debug_bounds("activity-state-0-0").is_some(), "the state line takes their place");
+    assert_eq!(row_lines(&view, &cx, 0, 0).state.as_deref(), Some("No longer there"));
+    cx.simulate_keystrokes("cmd-r");
+    pump(&mut cx);
+    assert_eq!(pane(&view, &cx).read_with(&cx, |p, cx| p.current_dir(cx)), dir, "⌘R goes nowhere");
+
+    // b.txt's copy is swapped for another file; a click on its Quick Look refuses too.
+    let b = copy(&cx, 1);
+    std::fs::remove_file(&b).unwrap();
+    std::fs::write(&b, "someone else's").unwrap();
+    let button = cx.debug_bounds("activity-ql-65536").expect("b's Quick Look");
+    cx.simulate_click(button.center(), gpui::Modifiers::default());
+    pump(&mut cx);
+    let calls = effect_calls(&mut cx);
+    assert!(!calls.iter().any(|c| matches!(c, Call::ToggleQuickLook(_))), "{calls:?}");
+    assert_eq!(row_lines(&view, &cx, 1, 0).state.as_deref(), Some("Changed outside Crow"));
+    assert!(cx.debug_bounds("activity-state-1-0").is_some());
+}
+
+/// E10: a press on an item that is still the recorded one acts after the check.
+#[gpui::test]
+fn an_open_rows_quick_look_button_acts_when_the_item_is_still_there(cx: &mut TestAppContext) {
+    use crate::effects::Call;
+    let root = fixture("activity-open-recheck-ok");
+    let (view, mut cx) = open(cx, &root);
+    trash_named(&view, &mut cx, &root, "a.txt", "a");
+    cx.simulate_keystrokes("cmd-alt-l");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("down right");
+    settle_rows(&view, &mut cx);
+    cx.run_until_parked();
+    effect_calls(&mut cx);
+    let button = cx.debug_bounds("activity-ql-0").expect("Quick Look");
+    cx.simulate_click(button.center(), gpui::Modifiers::default());
+    pump(&mut cx);
+    let copy = cx.read(|cx| cx.global::<Operations>().log[0].record.items()[0].now.clone().unwrap());
+    assert!(effect_calls(&mut cx).contains(&Call::ToggleQuickLook(copy)));
+    assert_eq!(rows_state(&view, &cx).1, Some(ActivityCursor::Item(0, 0)), "the click put the cursor on the item");
+}
+
+/// E11: a click on a row's line or an item moves the Activity cursor there, and the
+/// arrows go on from it.
+#[gpui::test]
+fn clicking_a_history_line_moves_the_activity_cursor(cx: &mut TestAppContext) {
+    let root = fixture("activity-click-line");
+    let (view, mut cx) = open(cx, &root);
+    for name in ["a.txt", "b.txt", "c.txt"] {
+        trash_named(&view, &mut cx, &root, name, "x");
+    }
+    cx.simulate_keystrokes("cmd-alt-l");
+    cx.run_until_parked();
+    // Rows newest first: 2, 1, 0. A click on row 1's label line.
+    let label = cx.debug_bounds("activity-label-end-1").expect("row 1's label");
+    let line = cx.debug_bounds("activity-line-1").expect("row 1's line");
+    cx.simulate_click(gpui::point(label.left() - px(4.), line.center().y), gpui::Modifiers::default());
+    cx.run_until_parked();
+    assert_eq!(rows_state(&view, &cx), (vec![], Some(ActivityCursor::Row(1))), "the cursor is on the row, closed");
+    cx.simulate_keystrokes("down");
+    assert_eq!(rows_state(&view, &cx).1, Some(ActivityCursor::Row(0)), "↓ goes on from the clicked row");
+    cx.simulate_keystrokes("up up");
+    assert_eq!(rows_state(&view, &cx).1, Some(ActivityCursor::Row(2)));
+    // An item's line in an open row.
+    cx.simulate_keystrokes("right");
+    settle_rows(&view, &mut cx);
+    cx.run_until_parked();
+    let line = cx.debug_bounds("activity-line-0").expect("row 0's line");
+    cx.simulate_click(gpui::point(line.center().x, line.center().y), gpui::Modifiers::default());
+    cx.run_until_parked();
+    assert_eq!(rows_state(&view, &cx).1, Some(ActivityCursor::Row(0)));
+    let item = cx.debug_bounds("activity-item-2-0").expect("row 2's item");
+    cx.simulate_click(gpui::point(item.left() + px(48.), item.top() + px(6.)), gpui::Modifiers::default());
+    cx.run_until_parked();
+    assert_eq!(rows_state(&view, &cx), (vec![2], Some(ActivityCursor::Item(2, 0))), "the cursor is on the item");
+    cx.simulate_keystrokes("up");
+    assert_eq!(rows_state(&view, &cx).1, Some(ActivityCursor::Row(2)), "↑ goes on from the clicked item");
+}
+
+/// E13: an item's buttons say which item they act on.
+#[gpui::test]
+fn item_buttons_name_their_item_for_assistive_tech(cx: &mut TestAppContext) {
+    let root = fixture("activity-item-labels");
+    let (view, mut cx) = open(cx, &root);
+    trash_named(&view, &mut cx, &root, "example.txt", "x");
+    cx.simulate_keystrokes("cmd-alt-l");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("down right");
+    settle_rows(&view, &mut cx);
+    cx.run_until_parked();
+    let elements = cx.update(|window, _| window.debug_interactive_elements().expect("recorded").to_vec());
+    let label = |selector: &str| {
+        let element = elements.iter().find(|e| e.selector.as_deref() == Some(selector)).expect(selector);
+        assert_eq!(element.role, Some(Role::Button), "{selector}");
+        element.label.as_deref().map(str::to_owned)
+    };
+    assert_eq!(label("activity-ql-0").as_deref(), Some("Quick Look “example.txt”"));
+    assert_eq!(label("activity-show-0").as_deref(), Some("Show “example.txt” in Trash"));
+    assert!(cx.debug_bounds("activity-show-0").is_some(), "the visible text stays short");
+}
+
+/// SF1: an undo that stops partway splits its entry. The entry shrinks to what is
+/// still done and keeps its Undo; what was undone becomes an undone entry at the end,
+/// whose Redo puts exactly that back. Then the rest undoes once the way is clear.
+#[gpui::test]
+fn a_partial_undo_splits_the_entry_and_redo_puts_back_the_undone_part(cx: &mut TestAppContext) {
+    let root = fixture("undo-partial-split");
+    let (view, mut cx) = open(cx, &root);
+    let all: Vec<PathBuf> = ["alpha/a.txt", "beta/b.txt", "beta/c.txt"].iter().map(|n| root.join(n)).collect();
+    for path in &all {
+        std::fs::write(path, path.file_name().unwrap().to_str().unwrap()).unwrap();
+    }
+    enqueue_request(&view, &mut cx, crow_fs::ops::Request::Trash { paths: all.into() });
+    assert_eq!(log_labels(&cx), [("Trash “a.txt”, “b.txt” and 1 more".to_owned(), false)]);
+    cx.simulate_keystrokes("cmd-alt-l");
+    cx.simulate_keystrokes("down right");
+    settle_rows(&view, &mut cx);
+    cx.simulate_keystrokes("down down down");
+    assert_eq!(rows_state(&view, &cx).1, Some(ActivityCursor::Item(0, 2)));
+    // Something takes a.txt's place: undo puts back c and b, then stops at a.
+    std::fs::write(root.join("alpha/a.txt"), "in the way").unwrap();
+    cx.simulate_keystrokes("cmd-z");
+    settle(&view, &mut cx);
+    assert_eq!(
+        last_message(&cx),
+        Some(("Undid 2 of 3 items of Trash “a.txt”, “b.txt” and 1 more; “a.txt” is in the way".to_owned(), true))
+    );
+    assert!(root.join("beta/b.txt").is_file() && root.join("beta/c.txt").is_file());
+    assert_eq!(
+        log_labels(&cx),
+        [("Trash “a.txt”".to_owned(), false), ("Trash “b.txt” and “c.txt”".to_owned(), true)],
+        "one shrunk entry, one undone entry at the end"
+    );
+    let rows = history(&cx);
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(rows[0].0, "Trash “b.txt” and “c.txt”");
+    assert_eq!(rows[1].0, "Trash “a.txt”");
+    assert!(rows[0].1.starts_with("beta · "), "{rows:?}");
+    assert!(rows[1].1.starts_with("alpha · "), "{rows:?}");
+    assert_eq!(rows_state(&view, &cx), (vec![0], Some(ActivityCursor::Row(0))));
+    // The already-open shrunk row now shows just its one remaining item.
+    settle_rows(&view, &mut cx);
+    assert_eq!(view.read_with(&cx, |w, _| w.activity_rows.details[&0].items.len()), 1);
+    assert_eq!(row_lines(&view, &cx, 0, 0).name, "a.txt");
+    assert!(cx.debug_bounds("activity-undo-0").is_some(), "the shrunk row keeps its Undo");
+
+    // Redo puts b and c back in the Trash, in their own row.
+    pane(&view, &cx).update(&mut cx, |_, cx| crate::operations::redo(cx, |_, _, _| {}));
+    settle(&view, &mut cx);
+    assert!(!root.join("beta/b.txt").exists() && !root.join("beta/c.txt").exists());
+    assert_eq!(log_labels(&cx), [("Trash “a.txt”".to_owned(), false), ("Trash “b.txt” and “c.txt”".to_owned(), false)]);
+    assert_eq!(last_message(&cx).map(|(text, _)| text), Some("Redo Trash “b.txt” and “c.txt”".to_owned()));
+
+    // With the way clear, the rest of the first entry undoes.
+    std::fs::remove_file(root.join("alpha/a.txt")).unwrap();
+    cx.update(|_, cx| crate::operations::undo(Some(0), cx, |_, _, _| {}));
+    settle(&view, &mut cx);
+    assert_eq!(std::fs::read_to_string(root.join("alpha/a.txt")).unwrap(), "a.txt", "the original is back");
+    assert_eq!(log_labels(&cx), [("Trash “a.txt”".to_owned(), true), ("Trash “b.txt” and “c.txt”".to_owned(), false)]);
+}
+
+/// SF1: a redo that stops partway brings back its row with what it redid; the rest
+/// stays on the redo stack.
+#[gpui::test]
+fn a_partial_redo_returns_what_it_redid_to_its_row(cx: &mut TestAppContext) {
+    let root = fixture("redo-partial");
+    let (view, mut cx) = open(cx, &root);
+    for name in ["b.txt", "c.txt", "d.txt"] {
+        std::fs::write(root.join(name), name).unwrap();
+    }
+    let files: Vec<PathBuf> = ["b.txt", "c.txt", "d.txt"].iter().map(|n| root.join(n)).collect();
+    enqueue_request(&view, &mut cx, crow_fs::ops::Request::Trash { paths: files.into() });
+    cx.simulate_keystrokes("cmd-z");
+    settle(&view, &mut cx);
+    assert_eq!(log_labels(&cx), [("Trash “b.txt”, “c.txt” and 1 more".to_owned(), true)]);
+    // Clear the way for the next part one file at a time, keeping inode identity.
+    for name in ["c.txt", "d.txt"] {
+        std::fs::rename(root.join(name), root.join("alpha").join(name)).unwrap();
+    }
+    // Redo trashes b, then finds c missing.
+    cx.simulate_keystrokes("cmd-shift-z");
+    settle(&view, &mut cx);
+    assert_eq!(
+        last_message(&cx),
+        Some(("Redid 1 of 3 items of Trash “b.txt”, “c.txt” and 1 more; “c.txt” no longer exists".to_owned(), true))
+    );
+    assert!(!root.join("b.txt").exists());
+    assert_eq!(log_labels(&cx), [("Trash “b.txt”".to_owned(), false)], "the row holds what was redone");
+    let rest = cx.read(|cx| cx.global::<Operations>().redo_stack_for_test());
+    assert_eq!(rest, [("Undo Trash “c.txt” and “d.txt”".to_owned(), 0)], "the rest stays on the redo stack");
+
+    std::fs::rename(root.join("alpha/c.txt"), root.join("c.txt")).unwrap();
+    cx.simulate_keystrokes("cmd-shift-z");
+    settle(&view, &mut cx);
+    assert_eq!(log_labels(&cx), [("Trash “b.txt” and “c.txt”".to_owned(), false)]);
+    assert_eq!(cx.read(|cx| cx.global::<Operations>().redo_stack_for_test()), [("Undo Trash “d.txt”".to_owned(), 0)]);
+
+    std::fs::rename(root.join("alpha/d.txt"), root.join("d.txt")).unwrap();
+    cx.simulate_keystrokes("cmd-shift-z");
+    settle(&view, &mut cx);
+    assert_eq!(log_labels(&cx), [("Trash “b.txt”, “c.txt” and 1 more".to_owned(), false)]);
+    assert_eq!(cx.read(|cx| cx.global::<Operations>().undo_stack.clone()), [0]);
+    assert!(cx.read(|cx| cx.global::<Operations>().redo_stack_for_test().is_empty()));
+    cx.simulate_keystrokes("cmd-z");
+    settle(&view, &mut cx);
+    for name in ["b.txt", "c.txt", "d.txt"] {
+        assert_eq!(std::fs::read_to_string(root.join(name)).unwrap(), name);
+    }
+}
+
+/// E12: the palette's Quick Look acts where the keys were when it opened: on the
+/// Activity cursor when Activity had them, on the pane's selection otherwise.
+#[gpui::test]
+fn the_palettes_quick_look_follows_the_focus_it_opened_from(cx: &mut TestAppContext) {
+    use crate::effects::Call;
+    let root = fixture("palette-quick-look-activity");
+    let (view, mut cx) = open(cx, &root);
+    trash_named(&view, &mut cx, &root, "a.txt", "a");
+    let copy = cx.read(|cx| cx.global::<Operations>().log[0].record.items()[0].now.clone().unwrap());
+    click_selector(&mut cx, "row-notes.txt");
+    cx.simulate_keystrokes("cmd-alt-l");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("down");
+    assert_eq!(rows_state(&view, &cx).1, Some(ActivityCursor::Row(0)));
+    effect_calls(&mut cx);
+    cx.simulate_keystrokes("cmd-k");
+    cx.simulate_input(">quick look");
+    settle(&view, &mut cx);
+    cx.simulate_keystrokes("enter");
+    pump(&mut cx);
+    let calls = effect_calls(&mut cx);
+    assert!(calls.contains(&Call::ToggleQuickLook(copy.clone())), "the Activity item: {calls:?}");
+    assert!(!calls.contains(&Call::ToggleQuickLook(root.join("notes.txt"))), "{calls:?}");
+    assert!(view.read_with(&cx, |w, cx| w.activity_open(cx)));
+
+    // The retiring palette still covers the pane until its fade redraws.
+    finish_motion(&view, &mut cx);
+    click_selector(&mut cx, "row-name-notes.txt");
+    cx.run_until_parked();
+    assert!(!cx.update(|window, cx| view.read(cx).activity_owns_focus(window, cx)));
+    effect_calls(&mut cx);
+    cx.simulate_keystrokes("cmd-k");
+    cx.simulate_input(">quick look");
+    settle(&view, &mut cx);
+    cx.simulate_keystrokes("enter");
+    pump(&mut cx);
+    let calls = effect_calls(&mut cx);
+    assert!(calls.contains(&Call::ToggleQuickLook(root.join("notes.txt"))), "the pane's selection: {calls:?}");
+    assert!(!calls.contains(&Call::ToggleQuickLook(copy)), "{calls:?}");
 }

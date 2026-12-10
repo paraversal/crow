@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::ProtocolObject;
 use objc2_app_kit::{NSPasteboard, NSPasteboardTypeFileURL, NSPasteboardWriting};
-use objc2_foundation::{NSArray, NSFileManager, NSURL};
+use objc2_foundation::{NSArray, NSFileManager, NSString, NSURL};
 
 use crate::{main_thread, ns_url};
 
@@ -67,17 +67,49 @@ pub fn read_file_urls() -> Vec<PathBuf> {
         .iter()
         // SAFETY: NSPasteboardTypeFileURL is a valid, static pasteboard type.
         .filter_map(|item| item.stringForType(unsafe { NSPasteboardTypeFileURL }))
-        .filter_map(|s| NSURL::URLWithString(&s))
-        // A file-reference URL (file:///.file/id=...) names the item by id; resolve it
-        // to the real path, and ignore anything that is not a file URL.
-        .filter(|url| url.isFileURL())
-        .filter_map(|url| url.filePathURL().and_then(|resolved| resolved.path()))
-        .map(|p| PathBuf::from(p.to_string()))
+        .filter_map(|s| path_from_url_string(&s))
         .collect()
+}
+
+/// The path a pasteboard file URL string names. A file-reference URL
+/// (file:///.file/id=...) names the item by id; it is resolved to the real path,
+/// and anything that is not a file URL is ignored.
+fn path_from_url_string(url: &NSString) -> Option<PathBuf> {
+    let url = NSURL::URLWithString(url)?;
+    if !url.isFileURL() {
+        return None;
+    }
+    let path = url.filePathURL()?.path()?;
+    Some(PathBuf::from(path.to_string()))
 }
 
 /// The pasteboard's change count: it changes whenever anything is copied anywhere.
 pub fn pasteboard_change_count() -> Option<isize> {
     main_thread()?;
     Some(NSPasteboard::generalPasteboard().changeCount())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// MAC-8: a file-reference URL on the pasteboard resolves to the item's real path.
+    #[test]
+    fn pasteboard_url_strings_resolve_file_references() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let file = dir.path().join("note one.txt");
+        std::fs::write(&file, "x").unwrap();
+        let real = file.canonicalize().unwrap();
+        let url = NSURL::fileURLWithPath(&NSString::from_str(real.to_str().unwrap()));
+
+        let plain = url.absoluteString().expect("file URL string");
+        assert_eq!(path_from_url_string(&plain), Some(real.clone()));
+
+        let reference = url.fileReferenceURL().expect("a file-reference URL").absoluteString().expect("its string");
+        assert!(reference.to_string().contains("/.file/id="), "{reference}");
+        assert_eq!(path_from_url_string(&reference), Some(real), "resolved, not /.file/id=…");
+
+        assert_eq!(path_from_url_string(&NSString::from_str("https://example.com/a.txt")), None);
+        assert_eq!(path_from_url_string(&NSString::from_str("not a url")), None);
+    }
 }

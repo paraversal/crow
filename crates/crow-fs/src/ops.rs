@@ -13,7 +13,7 @@
 //! - "Replace" stages the new bytes before moving the approved target to the Trash,
 //!   so a failed copy cannot destroy the old item.
 //! - A cancelled or failed copy leaves no partial item behind; the source is untouched.
-//! - A move across volumes deletes the source only after the copy is complete.
+//! - A move across volumes retires a fully copied source through the Trash.
 //! - Undo refuses to overwrite anything that appeared in the meantime.
 
 use crate::listing::{is_package_ext, is_package_ext_bytes};
@@ -21,6 +21,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::io;
+use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -278,6 +279,14 @@ pub struct Record {
 }
 
 impl Record {
+    /// A part of this record (`steps` taken from it, or from its reversal when its
+    /// label starts with "Undo "), labelled for the items those steps hold: the same
+    /// verb and target, the items named again. A partly undone History entry splits
+    /// into two of these.
+    pub fn part(&self, steps: Vec<Step>) -> Record {
+        Record { label: part_label(&self.label, &steps, false), steps }
+    }
+
     pub fn is_undoable(&self) -> bool {
         !self.steps.is_empty() && !self.steps.iter().any(|s| matches!(s, Step::Deleted(_)))
     }
@@ -546,6 +555,47 @@ pub struct Outcome {
     pub record: Record,
     pub error: Option<OpError>,
     pub cancelled: bool,
+    pub skipped: SkippedSpecialFiles,
+    /// At least one cross-volume move kept its source because of skips.
+    pub kept_source: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SkippedSpecialFiles {
+    pub pipes: usize,
+    pub sockets: usize,
+}
+
+impl SkippedSpecialFiles {
+    fn of(file_type: std::fs::FileType) -> Self {
+        Self { pipes: usize::from(file_type.is_fifo()), sockets: usize::from(file_type.is_socket()) }
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.pipes == 0 && self.sockets == 0
+    }
+
+    fn add(&mut self, other: Self) {
+        self.pipes += other.pipes;
+        self.sockets += other.sockets;
+    }
+}
+
+impl fmt::Display for SkippedSpecialFiles {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.pipes > 0 {
+            let noun = if self.pipes == 1 { "pipe" } else { "pipes" };
+            write!(f, "{} {noun}", self.pipes)?;
+        }
+        if self.sockets > 0 {
+            if self.pipes > 0 {
+                write!(f, " and ")?;
+            }
+            let noun = if self.sockets == 1 { "socket" } else { "sockets" };
+            write!(f, "{} {noun}", self.sockets)?;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -570,12 +620,16 @@ pub enum OpError {
         trashed: PathBuf,
         error: Arc<io::Error>,
     },
-    /// A cross-volume move put the destination in place but could not remove the source.
+    /// A cross-volume move put the destination in place but could not trash the source.
     SourceKept {
         source: PathBuf,
         target: PathBuf,
         error: Arc<io::Error>,
     },
+    /// An undo or redo copied into its private stage but could not trash its source.
+    CannotTrashSource(PathBuf, Arc<io::Error>),
+    /// An undo must reverse the entire item before retiring its source.
+    WouldSkipSpecialFiles(PathBuf, SkippedSpecialFiles),
     /// This filesystem has no verified primitive for the operation.
     Unsupported(PathBuf, &'static str),
     /// The approved batch no longer matches the disk; nothing changed.
@@ -583,6 +637,16 @@ pub enum OpError {
     /// A batch could not restore everything. These are the exact locations.
     BatchRecovery {
         items: Vec<RecoveryItem>,
+    },
+    /// Undo (or redo) stopped partway. `reversed` holds the steps it did reverse, in
+    /// the order it ran them (the record's last steps first); `error` is why it stopped.
+    /// The record's first `kept` steps were left as they are (the refused one is the
+    /// last of them); the rest were reversed, or skipped as already gone. Only
+    /// returned when at least one step was reversed.
+    PartlyUndone {
+        reversed: Record,
+        kept: usize,
+        error: Box<OpError>,
     },
     Io(PathBuf, Arc<io::Error>),
 }
@@ -607,10 +671,16 @@ impl fmt::Display for OpError {
             OpError::SourceKept { source, target, error } => {
                 write!(
                     f,
-                    "“{}” was copied to “{}”, but the original couldn't be removed: {error}",
+                    "“{}” was copied to “{}”, but the original couldn't be sent to the Trash: {error}",
                     name(source),
                     name(target)
                 )
+            }
+            OpError::CannotTrashSource(path, error) => {
+                write!(f, "“{}” was left in place because it couldn't be sent to the Trash: {error}", name(path))
+            }
+            OpError::WouldSkipSpecialFiles(path, skipped) => {
+                write!(f, "“{}” was left in place because copying it would skip {skipped}", name(path))
             }
             OpError::Unsupported(p, what) => write!(f, "“{}”: {what} isn't supported on this volume", name(p)),
             OpError::BatchChanged(p) => {
@@ -629,6 +699,7 @@ impl fmt::Display for OpError {
                 }
                 Ok(())
             }
+            OpError::PartlyUndone { error, .. } => error.fmt(f),
             OpError::Io(p, e) => write!(f, "“{}”: {e}", name(p)),
         }
     }
@@ -793,16 +864,23 @@ fn copy_name_avoiding(dir: &Path, name: &OsStr, is_dir: bool, reserved: &HashMap
 /// Bytes under `path` (for progress), not following links. Cancellation is
 /// checked inside the traversal, so planning a huge folder is interruptible.
 fn tree_size(path: &Path, cancel: &AtomicBool) -> Result<u64, OpError> {
+    fn file_size(path: &Path, meta: &std::fs::Metadata) -> Result<u64, OpError> {
+        let file_type = meta.file_type();
+        if file_type.is_file() || file_type.is_symlink() {
+            Ok(meta.len())
+        } else if !SkippedSpecialFiles::of(file_type).is_empty() {
+            Ok(0)
+        } else {
+            Err(OpError::Unsupported(path.to_path_buf(), "copying this file type"))
+        }
+    }
+
     if cancel.load(Ordering::Relaxed) {
         return Err(OpError::Cancelled);
     }
     let meta = path.symlink_metadata().map_err(io_err(path))?;
     if !meta.is_dir() {
-        let file_type = meta.file_type();
-        if !file_type.is_file() && !file_type.is_symlink() {
-            return Err(OpError::Unsupported(path.to_path_buf(), "copying this file type"));
-        }
-        return Ok(meta.len());
+        return file_size(path, &meta);
     }
     let mut total = 0;
     // A worklist, not recursion: a tree thousands of folders deep must not
@@ -819,11 +897,7 @@ fn tree_size(path: &Path, cancel: &AtomicBool) -> Result<u64, OpError> {
             if meta.is_dir() {
                 folders.push(child);
             } else {
-                let file_type = meta.file_type();
-                if !file_type.is_file() && !file_type.is_symlink() {
-                    return Err(OpError::Unsupported(child, "copying this file type"));
-                }
-                total += meta.len();
+                total += file_size(&child, &meta)?;
             }
         }
     }
@@ -915,6 +989,56 @@ fn named(paths: &[PathBuf]) -> String {
         [a] => quoted(a),
         [a, b] => format!("{} and {}", quoted(a), quoted(b)),
         [a, b, rest @ ..] => format!("{}, {} and {} more", quoted(a), quoted(b), rest.len()),
+    }
+}
+
+/// [`Record::part`]'s label. `inverse`: the steps are a reversal of the labelled
+/// operation (a move's `to` is where the item came from).
+fn part_label(label: &str, steps: &[Step], inverse: bool) -> String {
+    if let Some(inner) = label.strip_prefix("Undo ") {
+        return format!("Undo {}", part_label(inner, steps, !inverse));
+    }
+    // A Trash step next to other steps is a replaced target, not one of the items.
+    let others = steps.iter().any(|s| !matches!(s, Step::Trashed { .. }));
+    let mut items = Vec::new();
+    let mut targets = Vec::new();
+    for step in steps {
+        match step {
+            Step::Trashed { original, .. } if !others || inverse => items.push(original.clone()),
+            Step::Trashed { .. } => {}
+            Step::Restored { original, .. } | Step::Created(original, _) | Step::Deleted(original) => {
+                items.push(original.clone())
+            }
+            Step::Moved { from, to, .. } => {
+                let (item, target) = if inverse { (to, from) } else { (from, to) };
+                items.push(item.clone());
+                targets.push(target.clone());
+            }
+            Step::BatchRenamed { moves } => {
+                return format!("Rename {} item{}", moves.len(), if moves.len() == 1 { "" } else { "s" });
+            }
+        }
+    }
+    if inverse {
+        // A reversal runs newest first; name the items in the order the operation did.
+        items.reverse();
+    }
+    let folder = |paths: &[PathBuf]| paths.first().and_then(|p| p.parent()).map(short_name);
+    match label.split(' ').next() {
+        Some("Trash") => format!("Trash {}", named(&items)),
+        Some("Duplicate") => format!("Duplicate {}", named(&items)),
+        Some("Delete") => format!("Delete {} permanently", named(&items)),
+        // A copy's items are the copies, which sit in the target.
+        Some("Copy") => match folder(&items) {
+            Some(into) => format!("Copy {} to {into}", named(&items)),
+            None => label.to_owned(),
+        },
+        Some("Move") => match folder(&targets) {
+            Some(into) => format!("Move {} to {into}", named(&items)),
+            None => label.to_owned(),
+        },
+        // New File, New Folder and Rename are one step: never split.
+        _ => label.to_owned(),
     }
 }
 
@@ -1178,77 +1302,21 @@ fn verify(path: &Path, expected: &Option<FileIdentity>, how: Match) -> Result<()
 
 /// Reverse `record`, newest step first. Returns the record of the reversal (undoing
 /// that redoes the original). Stops at the first step it can't reverse safely;
-/// the steps reversed before that stay reversed.
+/// the steps reversed before that stay reversed and come back in
+/// [`OpError::PartlyUndone`], so the caller can keep them redoable.
 pub fn undo(record: &Record, trash: &dyn Trash) -> Result<Record, OpError> {
     if !record.is_undoable() {
         return Err(OpError::NotUndoable);
     }
-    let never = AtomicBool::new(false);
     let mut reversed = Record { label: format!("Undo {}", record.label), steps: Vec::new() };
     let mut missing = None;
-    for step in record.steps.iter().rev() {
-        match step {
-            Step::Created(path, expected) => {
-                // Undoing a creation moves it to the Trash rather than deleting it.
-                // An item already gone is skipped, but an undo that changes nothing fails.
-                if !exists(path) {
-                    missing.get_or_insert_with(|| path.clone());
-                    continue;
-                }
-                // The user's own edits are fine; a different object under the name is not.
-                verify(path, expected, Match::Object)?;
-                let trashed = trash.trash(path).map_err(io_err(path))?;
-                let identity = identity(&trashed).ok();
-                reversed.steps.push(Step::Trashed { original: path.clone(), trashed, identity });
-            }
-            Step::Moved { from, to, identity: expected } => {
-                if exists(from) && !same_file(from, to) {
-                    return Err(OpError::WouldOverwrite(from.clone()));
-                }
-                verify(to, expected, Match::Object)?;
-                if same_file(from, to) {
-                    std::fs::rename(to, from).map_err(io_err(to))?;
-                } else {
-                    job::move_item(to, from, &never, &mut |_| {})?;
-                }
-                let identity = identity(from).ok();
-                reversed.steps.push(Step::Moved { from: to.clone(), to: from.clone(), identity });
-            }
-            Step::BatchRenamed { moves } => {
-                let inverse: Vec<BatchRenameEntry> = moves
-                    .iter()
-                    .map(|entry| BatchRenameEntry {
-                        source: entry.target.clone(),
-                        target: entry.source.clone(),
-                        identity: entry.identity.clone(),
-                    })
-                    .collect();
-                let undone = execute_batch(&inverse, &|| false, &mut |_| {}, &BatchHooks::default())?;
-                reversed.steps.push(Step::BatchRenamed { moves: undone });
-            }
-            Step::Trashed { original, trashed, identity: expected } => {
-                if exists(original) {
-                    return Err(OpError::WouldOverwrite(original.clone()));
-                }
-                // Nothing edits a file in the Trash, so its content indicators must still match.
-                verify(trashed, expected, Match::AfterRename)?;
-                job::move_item(trashed, original, &never, &mut |_| {})?;
-                let identity = identity(original).ok();
-                reversed.steps.push(Step::Restored { original: original.clone(), trashed: trashed.clone(), identity });
-            }
-            Step::Restored { original, identity: expected, .. } => {
-                // The redo of a restore: trash the item again through the Trash, so
-                // it gets a fresh entry (Put Back keeps working) at whatever name is free.
-                if !exists(original) {
-                    return Err(OpError::NotFound(original.clone()));
-                }
-                verify(original, expected, Match::Object)?;
-                let trashed = trash.trash(original).map_err(io_err(original))?;
-                let identity = identity(&trashed).ok();
-                reversed.steps.push(Step::Trashed { original: original.clone(), trashed, identity });
-            }
-            Step::Deleted(path) => return Err(OpError::NotFound(path.clone())),
-        }
+    if let Err((error, kept)) = undo_steps(record, trash, &mut reversed, &mut missing) {
+        // Steps run newest first, so what was not reversed is a prefix of the record.
+        return Err(if reversed.steps.is_empty() {
+            error
+        } else {
+            OpError::PartlyUndone { reversed, kept, error: Box::new(error) }
+        });
     }
     if reversed.steps.is_empty()
         && let Some(path) = missing
@@ -1256,6 +1324,92 @@ pub fn undo(record: &Record, trash: &dyn Trash) -> Result<Record, OpError> {
         return Err(OpError::NotFound(path));
     }
     Ok(reversed)
+}
+
+/// Reverse `record`'s steps newest first into `reversed`, stopping at the first
+/// refusal. The error comes with how many leading steps were left in place.
+fn undo_steps(
+    record: &Record,
+    trash: &dyn Trash,
+    reversed: &mut Record,
+    missing: &mut Option<PathBuf>,
+) -> Result<(), (OpError, usize)> {
+    for (at, step) in record.steps.iter().enumerate().rev() {
+        undo_step(step, trash, reversed, missing).map_err(|error| (error, at + 1))?;
+    }
+    Ok(())
+}
+
+/// Reverse one step into `reversed`.
+fn undo_step(
+    step: &Step,
+    trash: &dyn Trash,
+    reversed: &mut Record,
+    missing: &mut Option<PathBuf>,
+) -> Result<(), OpError> {
+    match step {
+        Step::Created(path, expected) => {
+            // Undoing a creation moves it to the Trash rather than deleting it.
+            // An item already gone is skipped, but an undo that changes nothing fails.
+            if !exists(path) {
+                missing.get_or_insert_with(|| path.clone());
+                return Ok(());
+            }
+            // The user's own edits are fine; a different object under the name is not.
+            verify(path, expected, Match::Object)?;
+            let trashed = trash.trash(path).map_err(io_err(path))?;
+            let identity = identity(&trashed).ok();
+            reversed.steps.push(Step::Trashed { original: path.clone(), trashed, identity });
+        }
+        Step::Moved { from, to, identity: expected } => {
+            if exists(from) && !same_file(from, to) {
+                return Err(OpError::WouldOverwrite(from.clone()));
+            }
+            verify(to, expected, Match::Object)?;
+            if same_file(from, to) {
+                std::fs::rename(to, from).map_err(io_err(to))?;
+            } else {
+                job::move_item(to, from, Some(trash))?;
+            }
+            let identity = identity(from).ok();
+            reversed.steps.push(Step::Moved { from: to.clone(), to: from.clone(), identity });
+        }
+        Step::BatchRenamed { moves } => {
+            let inverse: Vec<BatchRenameEntry> = moves
+                .iter()
+                .map(|entry| BatchRenameEntry {
+                    source: entry.target.clone(),
+                    target: entry.source.clone(),
+                    identity: entry.identity.clone(),
+                })
+                .collect();
+            let undone = execute_batch(&inverse, &|| false, &mut |_| {}, &BatchHooks::default())?;
+            reversed.steps.push(Step::BatchRenamed { moves: undone });
+        }
+        Step::Trashed { original, trashed, identity: expected } => {
+            if exists(original) {
+                return Err(OpError::WouldOverwrite(original.clone()));
+            }
+            // Nothing edits a file in the Trash, so its content indicators must still match.
+            verify(trashed, expected, Match::AfterRename)?;
+            job::move_item(trashed, original, None)?;
+            let identity = identity(original).ok();
+            reversed.steps.push(Step::Restored { original: original.clone(), trashed: trashed.clone(), identity });
+        }
+        Step::Restored { original, identity: expected, .. } => {
+            // The redo of a restore: trash the item again through the Trash, so
+            // it gets a fresh entry (Put Back keeps working) at whatever name is free.
+            if !exists(original) {
+                return Err(OpError::NotFound(original.clone()));
+            }
+            verify(original, expected, Match::Object)?;
+            let trashed = trash.trash(original).map_err(io_err(original))?;
+            let identity = identity(&trashed).ok();
+            reversed.steps.push(Step::Trashed { original: original.clone(), trashed, identity });
+        }
+        Step::Deleted(path) => return Err(OpError::NotFound(path.clone())),
+    }
+    Ok(())
 }
 
 #[cfg(test)]

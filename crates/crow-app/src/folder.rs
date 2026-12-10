@@ -2808,6 +2808,13 @@ impl Folder {
         self.apply_batches
     }
 
+    /// Replace the listing with an equal copy, as a load or size re-sort landing
+    /// mid-batch does (tests).
+    #[cfg(test)]
+    pub(crate) fn swap_entries_for_test(&mut self) {
+        self.entries = Arc::new(self.entries.as_ref().clone());
+    }
+
     /// Hold re-sorts in flight for `delay` (tests reproduce a stale sort landing late).
     #[cfg(test)]
     pub(crate) fn set_sort_delay(&mut self, delay: Duration) {

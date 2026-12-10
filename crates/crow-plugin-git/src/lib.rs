@@ -103,6 +103,12 @@ impl HeadInfo {
 }
 
 pub fn head_info(repo: &gix::Repository) -> gix::Result<HeadInfo> {
+    head_info_cancellable(repo, &AtomicBool::new(false))
+}
+
+/// [`head_info`] whose ahead/behind walk stops as soon as `cancel` is set (a closed
+/// folder or a disabled plugin), with an error rather than a partial count.
+pub fn head_info_cancellable(repo: &gix::Repository, cancel: &AtomicBool) -> gix::Result<HeadInfo> {
     if repo.is_bare() {
         return Ok(HeadInfo { state: HeadState::Bare, upstream: None });
     }
@@ -119,7 +125,7 @@ pub fn head_info(repo: &gix::Repository) -> gix::Result<HeadInfo> {
         return Ok(HeadInfo { state: HeadState::Detached { short_id: String::new() }, upstream: None });
     };
     let branch = name.shorten().to_string();
-    let upstream = calculate_ahead_behind(repo, name, head.id().map(|id| id.detach()))?;
+    let upstream = calculate_ahead_behind(repo, name, head.id().map(|id| id.detach()), cancel)?;
     Ok(HeadInfo { state: HeadState::Branch { name: branch }, upstream })
 }
 
@@ -127,6 +133,7 @@ fn calculate_ahead_behind(
     repo: &gix::Repository,
     branch: &gix::refs::FullNameRef,
     head: Option<gix::hash::ObjectId>,
+    cancel: &AtomicBool,
 ) -> gix::Result<Option<AheadBehind>> {
     let Some(head) = head else { return Ok(None) };
     let Some(upstream) = repo.branch_remote_tracking_ref_name(branch, gix::remote::Direction::Fetch) else {
@@ -144,19 +151,36 @@ fn calculate_ahead_behind(
         return Ok(None);
     };
     let Some(base) = repo.merge_base(head, upstream_id).ok().flatten().map(|id| id.detach()) else { return Ok(None) };
-    let (Some(ahead), Some(behind)) = (count_commits(repo, head, base), count_commits(repo, upstream_id, base)) else {
-        return Ok(None);
-    };
+    let ahead = count_commits(repo, head, base, cancel);
+    let behind = ahead.and_then(|_| count_commits(repo, upstream_id, base, cancel));
+    if cancel.load(Ordering::Relaxed) {
+        return Err(gix::error::message("status cancelled").into());
+    }
+    let (Some(ahead), Some(behind)) = (ahead, behind) else { return Ok(None) };
     Ok(Some(AheadBehind { ahead, behind }))
 }
 
 /// A badge never needs more than this many commits: a branch that far from its
 /// upstream reads as "a lot", and the walk stays cheap on huge divergences.
+#[cfg(not(test))]
 const MAX_COUNTED_COMMITS: u32 = 10_000;
+/// Lowered so a test repository can pass the cap in a few commits.
+#[cfg(test)]
+const MAX_COUNTED_COMMITS: u32 = 5;
 
-fn count_commits(repo: &gix::Repository, tip: gix::hash::ObjectId, base: gix::hash::ObjectId) -> Option<u32> {
+/// Commits reachable from `tip` but not `base`, up to the cap. `None` when the walk
+/// can't run or `cancel` was set during it.
+fn count_commits(
+    repo: &gix::Repository,
+    tip: gix::hash::ObjectId,
+    base: gix::hash::ObjectId,
+    cancel: &AtomicBool,
+) -> Option<u32> {
     let mut count = 0u32;
     for item in repo.rev_walk([tip]).with_hidden([base]).all().ok()? {
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
         if item.is_ok() {
             count += 1;
             if count >= MAX_COUNTED_COMMITS {
@@ -370,7 +394,7 @@ pub fn status_snapshot_gated(
     };
     check_cancel()?;
     let identity = RepositoryIdentity::from_repo(repo)?;
-    let head = head_info(repo)?;
+    let head = head_info_cancellable(repo, cancel)?;
     let index = repo.index_or_empty()?;
     let mut entries: BTreeMap<PathBuf, EntryStatus> = BTreeMap::new();
 
@@ -979,7 +1003,7 @@ pub fn discover(
             && let Ok(repo) = gix::open(&dir)
             && let Ok(identity) = RepositoryIdentity::from_repo(&repo)
             && seen.insert(identity.worktree.clone())
-            && let Ok(head) = head_info(&repo)
+            && let Ok(head) = head_info_cancellable(&repo, cancel)
         {
             let found = DiscoveredRepository { identity, head };
             on_repository(found.clone());
@@ -1025,6 +1049,61 @@ pub fn is_pruned_package(name: &OsStr) -> bool {
 mod tests {
     use super::*;
     use std::os::unix::ffi::OsStrExt;
+
+    /// A repository whose `main` is `ahead` commits past its upstream `origin/main`.
+    fn repo_ahead_by(ahead: usize) -> tempfile::TempDir {
+        let dir = tempfile::TempDir::new().unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(["-c", "user.name=Crow", "-c", "user.email=crow@example.invalid", "-c", "commit.gpgsign=false"])
+                .args(args)
+                .current_dir(dir.path())
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "base"]);
+        git(&["remote", "add", "origin", "."]);
+        git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        git(&["config", "branch.main.remote", "origin"]);
+        git(&["config", "branch.main.merge", "refs/heads/main"]);
+        for n in 0..ahead {
+            git(&["commit", "-q", "--allow-empty", "-m", &format!("local {n}")]);
+        }
+        dir
+    }
+
+    #[test]
+    fn ahead_behind_stops_counting_at_the_cap() {
+        let dir = repo_ahead_by(MAX_COUNTED_COMMITS as usize + 3);
+        let repo = gix::open(dir.path()).unwrap();
+        assert_eq!(head_info(&repo).unwrap().upstream, Some(AheadBehind { ahead: MAX_COUNTED_COMMITS, behind: 0 }));
+        let below = repo_ahead_by(2);
+        assert_eq!(
+            head_info(&gix::open(below.path()).unwrap()).unwrap().upstream,
+            Some(AheadBehind { ahead: 2, behind: 0 })
+        );
+    }
+
+    #[test]
+    fn a_set_cancel_flag_stops_the_ahead_behind_walk() {
+        let dir = repo_ahead_by(3);
+        let repo = gix::open(dir.path()).unwrap();
+        let cancel = AtomicBool::new(true);
+        let head = repo.head_id().unwrap().detach();
+        assert_eq!(count_commits(&repo, head, head, &cancel), Some(0), "an empty walk has nothing to stop");
+        let base = repo.rev_parse_single("HEAD~3").unwrap().detach();
+        assert_eq!(count_commits(&repo, head, base, &cancel), None, "the walk stops at its first commit");
+        assert!(head_info_cancellable(&repo, &cancel).is_err(), "a cancelled head read is an error, not a count");
+        assert!(status_snapshot(&repo, &cancel).is_err());
+        assert_eq!(
+            head_info_cancellable(&repo, &AtomicBool::new(false)).unwrap().upstream,
+            Some(AheadBehind { ahead: 3, behind: 0 })
+        );
+    }
 
     #[test]
     fn repository_relative_paths_keep_raw_bytes() {

@@ -325,6 +325,28 @@ impl Places {
         };
         Self { from, into }
     }
+
+    fn for_part(&self, record: &Record) -> Self {
+        let mut seen = HashSet::new();
+        let items = record.items();
+        let mut from = Vec::new();
+        for item in items.iter().filter(|item| !item.replaced) {
+            let parent = (!item.was_in_trash).then_some(item.was.as_deref()).flatten().and_then(Path::parent);
+            if let Some(parent) = parent {
+                if seen.insert(parent) {
+                    from.push(parent.to_path_buf());
+                }
+            } else {
+                // A copy records its destination only. The original source is
+                // certain if the entire operation came from just one folder.
+                return Self {
+                    from: if self.from.len() == 1 { self.from.clone() } else { Vec::new() },
+                    into: self.into.clone(),
+                };
+            }
+        }
+        Self { from, into: self.into.clone() }
+    }
 }
 
 /// What a confirmed stop should do after the terminal cleanup.
@@ -396,6 +418,9 @@ pub struct Operations {
     /// Bumped by every message, so an old timer cannot clear a newer one and the
     /// bar can fade in a new one.
     pub message_generation: u64,
+    /// Skips in completed jobs, reported together once the transfer queue drains.
+    skipped_copies: ops::SkippedSpecialFiles,
+    kept_move_source: bool,
     /// The error text a click on the bar's error pill dismissed. The same text stays
     /// hidden until a new message arrives; a different error shows as usual.
     pub dismissed_error: Option<SharedString>,
@@ -420,6 +445,12 @@ pub struct Operations {
 }
 
 impl Operations {
+    /// The redo stack, oldest first: each reversal's label and its log row (tests).
+    #[cfg(test)]
+    pub fn redo_stack_for_test(&self) -> Vec<(String, usize)> {
+        self.redo_stack.iter().map(|(record, row)| (record.label.clone(), *row)).collect()
+    }
+
     /// The fuzz tree every path must stay under; production has no jail.
     pub fn jail(&self) -> Option<&std::path::Path> {
         #[cfg(any(test, feature = "fuzz"))]
@@ -572,6 +603,8 @@ pub fn init(cx: &mut App, trash: Arc<dyn Trash>) {
         clipboard: None,
         message: None,
         message_generation: 0,
+        skipped_copies: Default::default(),
+        kept_move_source: false,
         dismissed_error: None,
         batch_cursor: None,
         progress_done: None,
@@ -673,7 +706,19 @@ fn start_next(cx: &mut App) {
         if ops.stopping || ops.active.is_some() || ops.maintenance.is_some() {
             return;
         }
-        let Some(queued) = ops.queue.pop_front() else { return };
+        let Some(queued) = ops.queue.pop_front() else {
+            if !ops.skipped_copies.is_empty() {
+                let skipped = std::mem::take(&mut ops.skipped_copies);
+                let kept = if std::mem::take(&mut ops.kept_move_source) { ". Source kept in place" } else { "" };
+                let notice = format!("Skipped {skipped}{kept}");
+                let (text, error) = match &ops.message {
+                    Some((previous, error)) => (format!("{previous}. {notice}"), *error),
+                    None => (notice, false),
+                };
+                message(text, error, cx);
+            }
+            return;
+        };
         let mut active = ActiveJob::new(queued);
         active.phase = JobPhase::Planning;
         let id = active.id;
@@ -842,6 +887,8 @@ fn worker_disconnected(id: RequestId, cx: &mut App) {
             Arc::new(std::io::Error::other("the copy worker stopped without reporting")),
         )),
         cancelled: false,
+        skipped: Default::default(),
+        kept_source: false,
     });
     finish_job(id, outcome, cx);
 }
@@ -912,7 +959,7 @@ fn handle_event(id: RequestId, event: JobEvent, cx: &mut App) {
 
 fn finish_job(id: RequestId, outcome: Arc<Outcome>, cx: &mut App) {
     let Some(mut active) = cx.global_mut::<Operations>().active.take_if(|active| active.id == id) else { return };
-    let Outcome { record, error, cancelled } = (*outcome).clone();
+    let Outcome { record, error, cancelled, skipped, kept_source } = (*outcome).clone();
     let record = Arc::new(record);
     let shown = active.started.elapsed() >= Duration::from_secs(1);
     let fraction = fraction_of(&active.progress);
@@ -927,6 +974,9 @@ fn finish_job(id: RequestId, outcome: Arc<Outcome>, cx: &mut App) {
     }
     let fade = {
         let ops = cx.global_mut::<Operations>();
+        ops.skipped_copies.pipes += skipped.pipes;
+        ops.skipped_copies.sockets += skipped.sockets;
+        ops.kept_move_source |= kept_source;
         tracing::info!(request = %id.0, steps = record.steps.len(), cancelled, "request finished");
         ops.log.push(LogEntry {
             record: record.clone(),
@@ -1374,6 +1424,15 @@ pub fn undo(index: Option<usize>, cx: &mut App, on_done: impl FnOnce(Vec<PathBuf
                     crate::ui::refresh_volumes(cx);
                     on_done(restored, renamed, cx);
                 }
+                Err(ops::OpError::PartlyUndone { reversed, kept, error }) => {
+                    let text = split_partly_undone(ops, index, reversed.clone(), kept, &error);
+                    let restored = reversed.results();
+                    let renamed = reversed.rename_map();
+                    message(text, true, cx);
+                    crate::plugins::notify_operation_done(cx);
+                    crate::ui::refresh_volumes(cx);
+                    on_done(restored, renamed, cx);
+                }
                 Err(e) => {
                     message(e.to_string(), true, cx);
                     crate::plugins::notify_operation_done(cx);
@@ -1411,21 +1470,41 @@ pub fn redo(cx: &mut App, on_done: impl FnOnce(Vec<PathBuf>, RenameMap, &mut App
                     let renamed = redone.rename_map();
                     ops.redo_stack.pop();
                     // The original row comes back as not undone, now holding what the redo did.
-                    if let Some(entry) = ops.log.get_mut(original) {
-                        entry.record = Arc::new(Record { label: label.clone(), steps: redone.steps });
-                        entry.undone = false;
-                    }
-                    let at = ops.undo_stack.partition_point(|&i| i < original);
-                    ops.undo_stack.insert(at, original);
+                    redo_into_row(ops, original, Record { label: label.clone(), steps: redone.steps }, false);
                     message(format!("Redo {label}"), false, cx);
                     crate::feedback::play(crow_core::motion::Event::Undo, cx);
                     crate::plugins::notify_operation_done(cx);
                     crate::ui::refresh_volumes(cx);
                     on_done(results, renamed, cx);
                 }
+                Err(ops::OpError::PartlyUndone { reversed: redone, kept, error }) => {
+                    // The redone part goes back to its row; the rest stays on the redo stack.
+                    let reversal = ops.redo_stack.pop().map_or_else(|| Arc::new(redone.clone()), |(r, _)| r);
+                    let rest = reversal.part(reversal.steps[..kept.min(reversal.steps.len())].to_vec());
+                    let done = reversal.steps.len() - rest.steps.len();
+                    let label = reversal.label.strip_prefix("Undo ").unwrap_or(&reversal.label).to_owned();
+                    let text = format!(
+                        "Redid {done} of {} items of {}; {}",
+                        reversal.steps.len(),
+                        crate::style::display_text(&label),
+                        stop_reason(&error, reversal.steps.get(kept.saturating_sub(1)), true),
+                    );
+                    let results = redone.results();
+                    let renamed = redone.rename_map();
+                    let redone_label = part_of_redo(&reversal, &redone);
+                    redo_into_row(ops, original, Record { label: redone_label, steps: redone.steps }, true);
+                    ops.redo_stack.push((Arc::new(rest), original));
+                    message(text, true, cx);
+                    crate::plugins::notify_operation_done(cx);
+                    crate::ui::refresh_volumes(cx);
+                    on_done(results, renamed, cx);
+                }
                 Err(e) => {
-                    // A redo that failed would fail again: drop it instead of leaving it on top.
-                    ops.redo_stack.pop();
+                    // A source that the Trash refused stayed in place. Keep that
+                    // redo available so it can be retried if the Trash is writable again.
+                    if !matches!(e, ops::OpError::CannotTrashSource(..)) {
+                        ops.redo_stack.pop();
+                    }
                     message(e.to_string(), true, cx);
                     crate::plugins::notify_operation_done(cx);
                 }
@@ -1435,6 +1514,99 @@ pub fn redo(cx: &mut App, on_done: impl FnOnce(Vec<PathBuf>, RenameMap, &mut App
         });
     })
     .detach();
+}
+
+/// A partial undo of log entry `index`: the entry shrinks to the steps left in
+/// place and keeps its row and Undo; the part that was undone becomes a new undone
+/// entry at the end of the log, whose Redo puts exactly those steps back. Returns
+/// the status line.
+fn split_partly_undone(
+    ops: &mut Operations,
+    index: usize,
+    reversed: Record,
+    kept: usize,
+    error: &ops::OpError,
+) -> String {
+    let Some(entry) = ops.log.get(index) else { return error.to_string() };
+    let places = entry.places.clone();
+    let record = entry.record.clone();
+    let kept = kept.min(record.steps.len());
+    let text = format!(
+        "Undid {} of {} items of {}; {}",
+        record.steps.len() - kept,
+        record.steps.len(),
+        crate::style::display_text(&record.label),
+        stop_reason(error, record.steps.get(kept.saturating_sub(1)), false),
+    );
+    let stays = record.part(record.steps[..kept].to_vec());
+    let undone = record.part(record.steps[kept..].to_vec());
+    let reversed = Record { label: format!("Undo {}", undone.label), steps: reversed.steps };
+    // Later entries that name paths this undo moved back follow them.
+    for later in ops.log.iter_mut().skip(index + 1).filter(|entry| !entry.undone) {
+        if let Ok(updated) = later.record.forwarded([&reversed]) {
+            later.record = Arc::new(updated);
+        }
+    }
+    ops.log[index].places = places.for_part(&stays);
+    ops.log[index].record = Arc::new(stays);
+    let undone_places = places.for_part(&undone);
+    ops.log.push(LogEntry {
+        record: Arc::new(undone),
+        at: SystemTime::now(),
+        error: None,
+        cancelled: false,
+        undone: true,
+        places: undone_places,
+    });
+    ops.redo_stack.push((Arc::new(reversed), ops.log.len() - 1));
+    text
+}
+
+/// Why an undo or redo stopped, naming the item `step` (the refused one) by the
+/// name it had: "“a.png” changed outside Crow".
+fn stop_reason(error: &ops::OpError, step: Option<&ops::Step>, reversal: bool) -> String {
+    let path = step.and_then(|step| match step {
+        ops::Step::Trashed { original, .. } | ops::Step::Restored { original, .. } => Some(original),
+        ops::Step::Created(path, _) | ops::Step::Deleted(path) => Some(path),
+        ops::Step::Moved { from, to, .. } => Some(if reversal { to } else { from }),
+        ops::Step::BatchRenamed { .. } => None,
+    });
+    let name = path.and_then(|p| p.file_name()).map(|n| crate::style::display_text(&n.to_string_lossy()).into_owned());
+    match (error, name) {
+        (ops::OpError::Changed(_), Some(name)) => format!("“{name}” changed outside Crow"),
+        (ops::OpError::WouldOverwrite(_), Some(name)) => format!("“{name}” is in the way"),
+        (ops::OpError::NotFound(_), Some(name)) => format!("“{name}” no longer exists"),
+        (error, _) => error.to_string(),
+    }
+}
+
+/// The label of what a partial redo put back, in the original operation's words.
+fn part_of_redo(reversal: &Record, redone: &Record) -> String {
+    // `redone` reverses part of `reversal`: label it as that part of the operation.
+    let label = reversal.label.strip_prefix("Undo ").unwrap_or(&reversal.label);
+    Record { label: label.to_owned(), steps: Vec::new() }.part(redone.steps.clone()).label
+}
+
+/// A redo lands in its original row: the row comes back as not undone holding what
+/// the redo did. A row an earlier partial redo already brought back gains the steps.
+fn redo_into_row(ops: &mut Operations, original: usize, redone: Record, partial: bool) {
+    let Some(entry) = ops.log.get_mut(original) else { return };
+    let merging = !entry.undone;
+    if entry.undone {
+        entry.record = Arc::new(redone);
+        entry.undone = false;
+    } else {
+        let mut steps = entry.record.steps.clone();
+        steps.extend(redone.steps);
+        entry.record = Arc::new(entry.record.part(steps));
+    }
+    if partial || merging {
+        entry.places = entry.places.for_part(&entry.record);
+    }
+    if !ops.undo_stack.contains(&original) {
+        let at = ops.undo_stack.partition_point(|&i| i < original);
+        ops.undo_stack.insert(at, original);
+    }
 }
 
 /// Record a finished non-undoable maintenance action (Empty Trash) in Activity.
