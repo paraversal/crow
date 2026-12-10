@@ -11,10 +11,10 @@ use crow_search::FuzzyMatcher;
 use gpui::{Action, SharedString};
 
 use crate::actions::{
-    Acknowledgements, AddToShelf, AddToSidebar, CalculateFolderSizes, ChooseTags, ClearShelf, CloseTab, CopyFiles,
-    CopyPath, CopyShelfHere, CutFiles, CycleRightSidebar, DeletePermanently, DownloadNow, Duplicate, EditPath,
-    EditSavedSearch, EditSettings, Eject, EmptyTrash, ExtendToFirst, ExtendToLast, GoBack, GoForward, GoToFolder,
-    IconCaptionLines, IconCaptionOff, IconSizeCompact, IconSizeLarge, IconSizeStandard, KeepDownloaded,
+    Acknowledgements, AddToShelf, AddToSidebar, CalculateFolderSizes, ChooseTags, ClearShelf, CloseTab, Compress,
+    CopyFiles, CopyPath, CopyShelfHere, CutFiles, CycleRightSidebar, DeletePermanently, DownloadNow, Duplicate,
+    EditPath, EditSavedSearch, EditSettings, Eject, EmptyTrash, ExtendToFirst, ExtendToLast, GoBack, GoForward,
+    GoToFolder, IconCaptionLines, IconCaptionOff, IconSizeCompact, IconSizeLarge, IconSizeStandard, KeepDownloaded,
     MoveFavoriteDown, MoveFavoriteUp, MoveShelfHere, MoveToTrash, NewFile, NewFolder, NewTab, NewWindow, OpenParent,
     OpenSelection, OpenSettings, OpenTerminal, PasteFiles, PasteMoveFiles, QuickLook, Quit, Redo, RemoveDownload,
     RemoveFromSidebar, RemoveSavedSearch, Rename, ResetFolderView, SaveSearch, SearchEverything, SearchHome,
@@ -108,6 +108,7 @@ pub enum CommandId {
     NewFolder,
     NewFile,
     Duplicate,
+    Compress,
     MoveToTrash,
     DeletePermanently,
     EmptyTrash,
@@ -236,6 +237,7 @@ impl CommandId {
             CommandId::NewFolder => "new-folder",
             CommandId::NewFile => "new-file",
             CommandId::Duplicate => "duplicate",
+            CommandId::Compress => "compress",
             CommandId::MoveToTrash => "move-to-trash",
             CommandId::DeletePermanently => "delete-permanently",
             CommandId::EmptyTrash => "empty-trash",
@@ -363,6 +365,14 @@ pub const COMMANDS: &[Command] = &[
         action: &Duplicate,
         scope: KeyScope::List,
         menu: Some(MenuSlot { menu: MenuName::File, section: 1, title: "Duplicate" }),
+        palette: true,
+    },
+    Command {
+        id: CommandId::Compress,
+        label: "Compress",
+        action: &Compress,
+        scope: KeyScope::List,
+        menu: Some(MenuSlot { menu: MenuName::File, section: 1, title: "Compress" }),
         palette: true,
     },
     Command {

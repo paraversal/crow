@@ -34,11 +34,11 @@ use gpui::{
 };
 
 use crate::actions::{
-    BeginJump, BeginMark, ChooseTags, ClearFilter, CopyFiles, CopyPath, CutFiles, DeletePermanently, DownloadNow,
-    Duplicate, EnterRow, ExtendDown, ExtendToFirst, ExtendToLast, ExtendUp, FilterFocusField, FilterFocusResults,
-    KeepDownloaded, MoveDown, MoveLeft, MoveRight, MoveToFirst, MoveToLast, MoveToTrash, MoveUp, NewFile, NewFolder,
-    OpenSelection, OpenTerminal, PasteFiles, PasteMoveFiles, QuickLook, RemoveDownload, Rename, SelectAll,
-    ShowInFinder, StartFilter,
+    BeginJump, BeginMark, ChooseTags, ClearFilter, Compress, CopyFiles, CopyPath, CutFiles, DeletePermanently,
+    DownloadNow, Duplicate, EnterRow, ExtendDown, ExtendToFirst, ExtendToLast, ExtendUp, FilterFocusField,
+    FilterFocusResults, KeepDownloaded, MoveDown, MoveLeft, MoveRight, MoveToFirst, MoveToLast, MoveToTrash, MoveUp,
+    NewFile, NewFolder, OpenSelection, OpenTerminal, PasteFiles, PasteMoveFiles, QuickLook, RemoveDownload, Rename,
+    SelectAll, ShowInFinder, StartFilter,
 };
 use crate::chrome::with_tooltip;
 use crate::cloud_status::{self, CloudSource, CloudStatusService};
@@ -1851,6 +1851,7 @@ impl Pane {
             CommandId::NewFolder => self.new_folder(&NewFolder, window, cx),
             CommandId::NewFile => self.new_file(&NewFile, window, cx),
             CommandId::Duplicate => self.duplicate(&Duplicate, window, cx),
+            CommandId::Compress => self.compress(&Compress, window, cx),
             CommandId::MoveToTrash => self.move_to_trash(&MoveToTrash, window, cx),
             CommandId::DeletePermanently => self.delete_permanently(&DeletePermanently, window, cx),
             CommandId::Copy => self.copy_files(&CopyFiles, window, cx),
@@ -3102,6 +3103,22 @@ impl Pane {
         }
     }
 
+    /// Compress the selection into a ZIP beside it (beside the first item for a
+    /// mixed selection from search results). The menus disable it with nothing
+    /// selected or on a read-only volume; a key or the palette says why instead.
+    fn compress(&mut self, _: &Compress, _: &mut Window, cx: &mut Context<Self>) {
+        let paths = self.selected_paths(cx);
+        let Some(first) = paths.first() else {
+            crate::operations::message("Select the items to compress", false, cx);
+            return;
+        };
+        if let Some(volume) = first.parent().and_then(|folder| read_only_volume(folder, cx)) {
+            crate::operations::message(format!("“{volume}” is read-only"), true, cx);
+            return;
+        }
+        cx.emit(PaneEvent::Run(Request::Compress { paths: paths.into() }));
+    }
+
     fn move_to_trash(&mut self, _: &MoveToTrash, _: &mut Window, cx: &mut Context<Self>) {
         let paths = self.selected_paths(cx);
         if !paths.is_empty() {
@@ -3352,6 +3369,11 @@ impl Pane {
             can_remove_download: cloud.remove_download,
             can_keep: cloud.keep_downloaded,
             kept: cloud.kept,
+            read_only: folder
+                .selected_paths()
+                .first()
+                .and_then(|path| path.parent())
+                .is_some_and(|parent| read_only_volume(parent, cx).is_some()),
             ..self.folder_menu_state(true, cx)
         }
     }
@@ -3414,8 +3436,12 @@ impl Pane {
             (ViewMode::Columns, false) => KeyScope::Columns,
             (ViewMode::Columns, true) => KeyScope::ColumnsFiltered,
         };
-        let mut entries = crate::context_menu::entries(kind, state, scope, cx);
         let selected = self.focused_folder().read(cx).selected_entries();
+        let names: Vec<String> = selected
+            .iter()
+            .filter_map(|(path, _)| path.file_name().map(|name| name.to_string_lossy().into_owned()))
+            .collect();
+        let mut entries = crate::context_menu::entries(kind, state, scope, &names, cx);
         let plugins = crate::plugins::context_menu_commands(cx, selected.as_slice());
         self.context_menu_plugins = plugins.iter().map(|(_, action)| action.clone()).collect();
         // One folder row inside a Git repository: review its changes from here too.
@@ -6728,6 +6754,7 @@ impl Render for Pane {
                     .on_action(cx.listener(Self::new_folder))
                     .on_action(cx.listener(Self::new_file))
                     .on_action(cx.listener(Self::duplicate))
+                    .on_action(cx.listener(Self::compress))
                     .on_action(cx.listener(Self::move_to_trash))
                     .on_action(cx.listener(Self::delete_permanently))
                     .on_action(cx.listener(Self::copy_files))
@@ -7060,6 +7087,20 @@ impl Pane {
     pub fn selected_names(&self, cx: &gpui::App) -> Vec<String> {
         self.focused_folder().read(cx).selected_names()
     }
+}
+
+/// The name of the read-only volume `folder` is on, from the volume list the sidebar
+/// already holds (no disk access). The root volume is left out: macOS mounts the sealed
+/// system volume read-only, but the user's folders under it are on the writable data
+/// volume.
+fn read_only_volume(folder: &Path, cx: &gpui::App) -> Option<String> {
+    cx.global::<Ui>()
+        .volumes
+        .iter()
+        .filter(|volume| volume.path != Path::new("/") && folder.starts_with(&volume.path))
+        .max_by_key(|volume| volume.path.as_os_str().len())
+        .filter(|volume| volume.read_only)
+        .map(|volume| volume.name.clone())
 }
 
 #[cfg(test)]

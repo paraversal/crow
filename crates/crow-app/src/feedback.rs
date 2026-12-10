@@ -59,7 +59,7 @@ pub fn event_for(request: &Request) -> Option<Event> {
         Request::Trash { .. } => Some(Event::Trash),
         Request::Move { .. } => Some(Event::Move),
         Request::NewFolder { .. } | Request::NewFile { .. } => Some(Event::NewFolder),
-        Request::Copy { .. } | Request::Duplicate { .. } => Some(Event::CopyDone),
+        Request::Copy { .. } | Request::Duplicate { .. } | Request::Compress { .. } => Some(Event::CopyDone),
         _ => None,
     }
 }
