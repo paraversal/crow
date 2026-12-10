@@ -24,6 +24,9 @@ pub const INVENTORY_TAG_CAP: usize = 256;
 pub struct TagIndex {
     pub pinned: Vec<String>,
     pub used: Vec<String>,
+    /// Tags Crow added this session, shown before Spotlight indexes them (and kept
+    /// when a discovery replaces `used`).
+    pub added: Vec<String>,
     pub partial: bool,
     pub error: Option<SharedString>,
 }
@@ -33,7 +36,7 @@ impl TagIndex {
     pub fn all(&self) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
         let mut seen: Vec<String> = Vec::new();
-        for tag in self.pinned.iter().chain(self.used.iter()) {
+        for tag in self.pinned.iter().chain(self.used.iter()).chain(self.added.iter()) {
             let key = normalize_tag(tag);
             if !seen.contains(&key) {
                 seen.push(key);
@@ -44,7 +47,20 @@ impl TagIndex {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.pinned.is_empty() && self.used.is_empty()
+        self.pinned.is_empty() && self.used.is_empty() && self.added.is_empty()
+    }
+
+    /// Remember tags Crow just added so the sidebar lists them at once.
+    pub fn note_added(&mut self, names: impl IntoIterator<Item = String>) -> bool {
+        let mut changed = false;
+        for name in names {
+            let key = normalize_tag(&name);
+            if !self.all().iter().any(|tag| normalize_tag(tag) == key) {
+                self.added.push(name);
+                changed = true;
+            }
+        }
+        changed
     }
 
     pub fn set_pinned(&mut self, tags: Vec<String>) {
@@ -195,6 +211,48 @@ pub fn refresh_if_stale(cx: &mut App) {
         });
     })
     .detach();
+}
+
+/// A Finder tag colour (1–7) drawn in the theme: the named colours favourites use
+/// (red is `base08`, …), gray the muted text colour. `None` for no colour.
+pub fn tag_rgb(color: u8, theme: &crow_theme::Theme) -> Option<crow_theme::Rgb> {
+    use crow_fs::tags::{BLUE, GRAY, GREEN, ORANGE, PURPLE, RED, YELLOW};
+    let slot = match color {
+        RED => "base08",
+        ORANGE => "base09",
+        YELLOW => "base0A",
+        GREEN => "base0B",
+        BLUE => "base0D",
+        PURPLE => "base0E",
+        GRAY => return Some(theme.role("fg-muted")),
+        _ => return None,
+    };
+    theme.slot(slot)
+}
+
+/// The tags Tags… offers besides the selection's own: the sidebar's (pinned and
+/// used), then the seven colour tags, each with the colour Crow knows for it.
+pub fn known_tags(index: &TagIndex) -> Vec<crow_fs::tags::Tag> {
+    let names = crow_fs::tags::label_names();
+    let colors = crow_fs::tags::COLOR_ROW.iter().map(|color| names[usize::from(*color)].clone());
+    index
+        .all()
+        .into_iter()
+        .chain(colors)
+        .map(|name| {
+            let color = crow_fs::tags::color_for(&name);
+            crow_fs::tags::Tag::new(name, color)
+        })
+        .collect()
+}
+
+/// Tags… or the colour row added `tags`: list new ones in the sidebar now, and
+/// remember their colours for the next add.
+pub fn note_added(tags: &[crow_fs::tags::Tag], cx: &mut App) {
+    crow_fs::tags::remember_colors(tags);
+    if cx.global_mut::<Ui>().tags.note_added(tags.iter().map(|tag| tag.name.clone())) {
+        cx.refresh_windows();
+    }
 }
 
 #[cfg(test)]

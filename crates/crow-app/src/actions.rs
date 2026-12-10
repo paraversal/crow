@@ -107,6 +107,8 @@ actions!(
         MakeAlias,
         /// A symbolic link beside each selected item, holding its absolute path.
         MakeSymlink,
+        /// The Tags… sheet: add and remove Finder tags on the selection.
+        EditTags,
         /// ⌘R on an alias or symbolic link: its original, selected in its folder.
         ShowOriginal,
         ShowPackageContents,

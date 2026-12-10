@@ -2501,7 +2501,7 @@ impl SearchView {
         self.user_moved = true;
     }
 
-    fn selected_paths(&self) -> Vec<PathBuf> {
+    pub(crate) fn selected_paths(&self) -> Vec<PathBuf> {
         self.results.iter().filter(|row| self.selection.contains(&row.path)).map(|row| row.path.clone()).collect()
     }
 

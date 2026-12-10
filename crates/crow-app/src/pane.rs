@@ -35,7 +35,7 @@ use gpui::{
 
 use crate::actions::{
     BeginJump, BeginMark, ChooseTags, ClearFilter, Compress, CopyFiles, CopyPath, CutFiles, DeletePermanently,
-    DownloadNow, Duplicate, EnterRow, ExtendDown, ExtendToFirst, ExtendToLast, ExtendUp, FilterFocusField,
+    DownloadNow, Duplicate, EditTags, EnterRow, ExtendDown, ExtendToFirst, ExtendToLast, ExtendUp, FilterFocusField,
     FilterFocusResults, KeepDownloaded, MakeAlias, MakeSymlink, MoveDown, MoveLeft, MoveRight, MoveToFirst, MoveToLast,
     MoveToTrash, MoveUp, NewFile, NewFolder, OpenSelection, OpenTerminal, OpenWith, PasteFiles, PasteMoveFiles,
     QuickLook, RemoveDownload, Rename, SelectAll, Share, ShowInFinder, ShowOriginal, ShowPackageContents, StartFilter,
@@ -138,6 +138,8 @@ pub enum PaneEvent {
     SaveSearch,
     /// The focused folder filter wants its tag picker opened.
     ChooseTags,
+    /// Tags…: edit the Finder tags of `paths`.
+    EditTags(Vec<PathBuf>),
     /// Open With ▸ Other… or Open With…: choose an app for `paths`, `suggested` first.
     ChooseApp {
         paths: Vec<PathBuf>,
@@ -1869,6 +1871,7 @@ impl Pane {
             CommandId::NewFile => self.new_file(&NewFile, window, cx),
             CommandId::Duplicate => self.duplicate(&Duplicate, window, cx),
             CommandId::Compress => self.compress(&Compress, window, cx),
+            CommandId::EditTags => self.edit_tags(&EditTags, window, cx),
             CommandId::MakeAlias => self.make_alias(&MakeAlias, window, cx),
             CommandId::MakeSymlink => self.make_symlink(&MakeSymlink, window, cx),
             CommandId::ShowOriginal => self.show_original(&ShowOriginal, window, cx),
@@ -3149,6 +3152,16 @@ impl Pane {
             return;
         }
         cx.emit(PaneEvent::Run(Request::Compress { paths: paths.into() }));
+    }
+
+    /// Tags…: the sheet for the selection's Finder tags.
+    fn edit_tags(&mut self, _: &EditTags, _: &mut Window, cx: &mut Context<Self>) {
+        let paths = self.selected_paths(cx);
+        if paths.is_empty() {
+            crate::operations::message("Select the items to tag", false, cx);
+            return;
+        }
+        cx.emit(PaneEvent::EditTags(paths));
     }
 
     fn make_alias(&mut self, _: &MakeAlias, _: &mut Window, cx: &mut Context<Self>) {
@@ -7062,6 +7075,7 @@ impl Render for Pane {
                     .on_action(cx.listener(Self::new_file))
                     .on_action(cx.listener(Self::duplicate))
                     .on_action(cx.listener(Self::compress))
+                    .on_action(cx.listener(Self::edit_tags))
                     .on_action(cx.listener(Self::make_alias))
                     .on_action(cx.listener(Self::make_symlink))
                     .on_action(cx.listener(Self::show_original))

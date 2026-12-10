@@ -24,6 +24,7 @@ pub mod shelf;
 mod sidebar;
 mod table;
 mod tabs;
+pub mod tag_edit;
 mod tags;
 mod tips;
 pub mod toolbar;

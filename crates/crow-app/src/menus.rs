@@ -324,6 +324,7 @@ mod tests {
                 "Show Original",
                 "Quick Look",
                 "Share…",
+                "Tags…",
                 "Move to Trash",
                 "Delete Permanently…",
                 "Empty Trash…",

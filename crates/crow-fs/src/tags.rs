@@ -85,6 +85,30 @@ pub fn default_color(name: &str) -> u8 {
         .map_or(NO_COLOR, |(i, _)| i as u8)
 }
 
+static SEEN_COLORS: std::sync::Mutex<Option<std::collections::HashMap<String, u8>>> = std::sync::Mutex::new(None);
+
+/// The colour a tag of this name gets when Crow adds it: the colour last seen on
+/// an item with that tag (Finder's own list of tag colours can't be read), else
+/// the colour tag's colour, else none.
+pub fn color_for(name: &str) -> u8 {
+    let seen = SEEN_COLORS.lock().ok().and_then(|seen| seen.as_ref()?.get(&normalize(name)).copied());
+    seen.unwrap_or_else(|| default_color(name))
+}
+
+/// Remember the colours of `tags` for [`color_for`]. A tag seen without a colour
+/// doesn't forget one seen before.
+pub fn remember_colors(tags: &[Tag]) {
+    if tags.iter().all(|tag| tag.color == NO_COLOR) {
+        return;
+    }
+    if let Ok(mut seen) = SEEN_COLORS.lock() {
+        let seen = seen.get_or_insert_with(std::collections::HashMap::new);
+        for tag in tags.iter().filter(|tag| tag.color != NO_COLOR) {
+            seen.insert(normalize(&tag.name), tag.color);
+        }
+    }
+}
+
 /// The item's tags: the attribute's, then the FinderInfo label colour as its
 /// colour tag when the attribute doesn't already carry that colour (Finder draws
 /// both). A missing attribute is no tags.
@@ -100,6 +124,7 @@ pub fn read(path: &Path) -> io::Result<Vec<Tag>> {
             tags.push(Tag::new(name, label));
         }
     }
+    remember_colors(&tags);
     Ok(tags)
 }
 
@@ -461,6 +486,15 @@ mod tests {
         assert_eq!(default_color("Red"), RED);
         assert_eq!(default_color("Gray"), GRAY);
         assert_eq!(default_color("Work"), NO_COLOR);
+    }
+
+    #[test]
+    fn a_seen_colour_is_remembered_for_the_name() {
+        assert_eq!(color_for("SeenColourTestTag"), NO_COLOR);
+        remember_colors(&tags(&[("SeenColourTestTag", BLUE)]));
+        remember_colors(&tags(&[("SeenColourTestTag", NO_COLOR)]));
+        assert_eq!(color_for("SeenColourTestTag"), BLUE);
+        assert_eq!(color_for("Red"), RED);
     }
 
     #[cfg(target_os = "macos")]
