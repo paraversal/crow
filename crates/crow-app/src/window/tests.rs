@@ -496,6 +496,36 @@ fn layout_oracle_catches_overlapping_and_escaping_chrome(cx: &mut TestAppContext
     assert!(found.iter().any(|v| v.detail.contains("preview") && v.detail.contains("leaves the window")), "{found:?}");
 }
 
+/// fuzz_smoke seed 2 (after M11 B's ⌃⌘A reshuffled the keymap draws): hiding the
+/// sidebar as the last step judged a frame drawn mid-slide, because the settle moved
+/// the clock past the slide's end but never delivered the animation frame.
+#[gpui::test]
+fn a_settle_after_hiding_the_sidebar_judges_the_frame_at_rest(cx: &mut TestAppContext) {
+    use crate::fuzz::Step;
+    let tree = fuzz_tree("fuzz-sidebar-at-rest", 40);
+    let found = replay(cx, &tree, 40, crate::script![Step::Keys("ctrl-cmd-s".into())]);
+    assert!(found.is_empty(), "{found:?}");
+}
+
+/// fuzz_smoke seed 1 (after M11 B's ⌘R reshuffled the keymap draws): an Activity
+/// row's clickable line had no role or label.
+#[gpui::test]
+fn an_activity_rows_clickable_line_has_a_role_and_label(cx: &mut TestAppContext) {
+    use crate::fuzz::Step;
+    let tree = fuzz_tree("fuzz-activity-line-role", 40);
+    let found = replay(
+        cx,
+        &tree,
+        40,
+        crate::script![
+            Step::Keys("alt-cmd-l".into()),
+            Step::Drag("row-dir-09".into(), "row-file-004.txt".into(), 0),
+            Step::Keys("cmd-backspace".into())
+        ],
+    );
+    assert!(found.is_empty(), "{found:?}");
+}
+
 /// The sidebar-toggle and Projects oracles name a mismatch.
 #[gpui::test]
 fn sidebar_oracles_name_a_mismatch(cx: &mut TestAppContext) {
