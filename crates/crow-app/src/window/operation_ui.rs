@@ -1161,8 +1161,12 @@ impl CrowWindow {
                     .items_center()
                     .gap_1()
                     .rounded_sm()
+                    .relative()
                     .when(ring && self.activity_rows.cursor == Some(ActivityCursor::Row(i)), |line| {
                         line.shadow(cursor_ring(&theme))
+                    })
+                    .when(self.activity_rows.cursor == Some(ActivityCursor::Row(i)), |line| {
+                        line.child(super::activity_rows::keep_in_view(&self.activity_rows, cx))
                     })
                     .child(disclose)
                     .child(

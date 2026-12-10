@@ -1898,7 +1898,12 @@ impl CrowWindow {
             .border_color(crate::style::hairline(theme))
             .child(info_pane::tab_strip(&self.info, theme, cx))
             .child(side_panes::splitter(side_panes::Side::Right, self.info.read(cx).splitter_focus(), theme))
-            .child(info_pane::tab_body(&self.info, body, cx))
+            .child(info_pane::tab_body(
+                &self.info,
+                body,
+                (tab == InfoTab::Activity).then_some(&self.activity_rows.scroll),
+                cx,
+            ))
     }
 
     /// Which element owns the keys, for the bar's hints.
@@ -3697,10 +3702,10 @@ impl CrowWindow {
             CommandId::ToggleActivity => {
                 self.toggle_activity(window, cx);
             }
-            CommandId::ShowActivityItems if self.activity_open(cx) => self.activity_open_row(cx),
+            CommandId::ShowActivityItems => self.show_activity_items(window, cx),
             CommandId::HideActivityItems if self.activity_open(cx) => self.activity_close_row(cx),
             CommandId::RevealActivityItem if self.activity_open(cx) => self.activity_reveal(window, cx),
-            CommandId::ShowActivityItems | CommandId::HideActivityItems | CommandId::RevealActivityItem => {}
+            CommandId::HideActivityItems | CommandId::RevealActivityItem => {}
             CommandId::RemoveFromSidebar
             | CommandId::MoveFavoriteUp
             | CommandId::MoveFavoriteDown
@@ -4370,10 +4375,8 @@ impl Render for CrowWindow {
                 this.toggle_activity(window, cx);
             }))
             // The menu and palette reach Activity's rows from wherever focus is.
-            .on_action(cx.listener(|this, _: &crate::actions::ShowActivityItems, _, cx| {
-                if this.activity_open(cx) {
-                    this.activity_open_row(cx);
-                }
+            .on_action(cx.listener(|this, _: &crate::actions::ShowActivityItems, window, cx| {
+                this.show_activity_items(window, cx);
             }))
             .on_action(cx.listener(|this, _: &crate::actions::HideActivityItems, _, cx| {
                 if this.activity_open(cx) {

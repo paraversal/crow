@@ -35,6 +35,10 @@ pub(super) struct ActivityRows {
     pub open: HashSet<usize>,
     pub cursor: Option<ActivityCursor>,
     pub details: HashMap<usize, RowDetail>,
+    /// The scroll view Activity sits in (the right sidebar's body).
+    pub scroll: gpui::ScrollHandle,
+    /// The cursor moved: scroll it into view once it is laid out.
+    pub reveal_cursor: std::rc::Rc<std::cell::Cell<bool>>,
 }
 
 /// What the disk says about an item now.
@@ -115,14 +119,18 @@ pub(super) fn step(rows: &[(usize, usize)], cursor: Option<ActivityCursor>, down
 pub(super) struct ItemLines {
     pub name: String,
     pub was: String,
-    /// Where it is now; `None` for a facts-only row.
+    /// Where the record left it; `None` for a facts-only row.
     pub now: Option<String>,
     pub facts: Option<String>,
+    /// What the disk check found when it isn't the recorded item: shown where the
+    /// buttons would be.
+    pub state: Option<String>,
 }
 
 impl ItemLines {
     pub fn spoken(&self) -> String {
-        let parts = [Some(self.name.clone()), Some(self.was.clone()), self.now.clone(), self.facts.clone()];
+        let parts =
+            [Some(self.name.clone()), Some(self.was.clone()), self.now.clone(), self.facts.clone(), self.state.clone()];
         parts.into_iter().flatten().collect::<Vec<_>>().join(", ")
     }
 }
@@ -152,13 +160,10 @@ pub(super) fn item_lines(detail: &ItemDetail, facts_only: bool, folder: &dyn Fn(
         (Some(was), _) => format!("Was in {}", parent(was)),
         (None, None) => String::new(),
     };
-    let now = match (&item.now, detail.now) {
-        (None, _) => Some("Deleted permanently".to_owned()),
+    let now = match &item.now {
+        None => Some("Deleted permanently".to_owned()),
         _ if facts_only => None,
-        (Some(_), Some(Now::Changed)) => Some("Changed outside Crow".to_owned()),
-        (Some(_), Some(Now::Gone)) => Some("No longer there".to_owned()),
-        (Some(_), Some(Now::Unknown)) => Some("Can't check this item".to_owned()),
-        (Some(now), _) if item.in_trash => {
+        Some(now) if item.in_trash => {
             let trash = file_name(now);
             Some(if item.replaced {
                 format!("Replaced, in the Trash as “{trash}”")
@@ -166,7 +171,14 @@ pub(super) fn item_lines(detail: &ItemDetail, facts_only: bool, folder: &dyn Fn(
                 format!("In the Trash as “{trash}”")
             })
         }
-        (Some(now), _) => Some(format!("In {}", parent(now))),
+        Some(now) => Some(format!("In {}", parent(now))),
+    };
+    let state = match detail.now {
+        _ if facts_only || item.now.is_none() => None,
+        Some(Now::Changed) => Some("Changed outside Crow".to_owned()),
+        Some(Now::Gone) => Some("No longer there".to_owned()),
+        Some(Now::Unknown) => Some("Can't check this item".to_owned()),
+        Some(Now::Same) | None => None,
     };
     let facts = item.identity.as_ref().map(|identity| {
         let size = (identity.kind == crow_fs::ops::EntryKind::File).then(|| crow_fs::human_size(identity.size));
@@ -176,7 +188,7 @@ pub(super) fn item_lines(detail: &ItemDetail, facts_only: bool, folder: &dyn Fn(
         });
         [size, modified].into_iter().flatten().collect::<Vec<_>>().join(" · ")
     });
-    ItemLines { name, was, now, facts: facts.filter(|facts| !facts.is_empty()) }
+    ItemLines { name, was, now, facts: facts.filter(|facts| !facts.is_empty()), state }
 }
 
 /// The note under a row that can only show facts.
@@ -238,6 +250,20 @@ fn text_peek(path: &Path) -> Option<Vec<String>> {
     let text = String::from_utf8_lossy(&buf);
     let lines: Vec<String> = text.lines().take(6).map(|line| line.chars().take(40).collect()).collect();
     (!lines.is_empty()).then_some(lines)
+}
+
+/// The items of a closed row that could still be acted on, in order (at most
+/// [`MAX_ITEMS`]); `None` when the row can only show facts. Memory only.
+fn closed_row_jobs(row: usize, ops: &Operations) -> Option<Vec<Job>> {
+    ops.log.get(row).filter(|entry| !entry.undone)?;
+    let record = operations::current_record(row, ops).ok()?;
+    let jobs: Vec<Job> = record
+        .items()
+        .into_iter()
+        .take(MAX_ITEMS)
+        .filter_map(|item| Some(Job { path: item.now?, identity: item.identity, in_trash: item.in_trash }))
+        .collect();
+    (!jobs.is_empty()).then_some(jobs)
 }
 
 /// What the cached detail was computed from. A job finishing, an undo or a redo
@@ -370,6 +396,7 @@ impl CrowWindow {
     pub(super) fn activity_move(&mut self, down: bool, cx: &mut Context<Self>) {
         let layout = self.cursor_layout(cx);
         self.activity_rows.cursor = step(&layout, self.activity_rows.cursor, down).or(self.activity_rows.cursor);
+        self.activity_rows.reveal_cursor.set(true);
         // An open Quick Look panel follows the cursor, as it does in a folder.
         if let Some((path, _)) = self.activity_rows.cursor.and_then(|cursor| self.activity_rows.target(cursor)) {
             crate::effects::effects(cx).update_quick_look(&path);
@@ -390,6 +417,19 @@ impl CrowWindow {
         }
     }
 
+    /// Show Activity Items from the menu or palette: with Activity closed, open it on
+    /// the newest row, opened.
+    pub(super) fn show_activity_items(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.activity_open(cx) {
+            if self.sheet.is_some() {
+                return;
+            }
+            self.toggle_activity(window, cx);
+            self.activity_rows.cursor = None;
+        }
+        self.activity_open_row(cx);
+    }
+
     /// ← (or Hide Activity Items): close the open row, or go from an item back to its row.
     pub(super) fn activity_close_row(&mut self, cx: &mut Context<Self>) {
         match self.activity_rows.cursor {
@@ -404,11 +444,51 @@ impl CrowWindow {
 
     /// Space: Quick Look on the item's current copy.
     pub(super) fn activity_quick_look(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((path, _)) = self.activity_rows.cursor.and_then(|cursor| self.activity_rows.target(cursor)) else {
+        self.activity_act(false, window, cx);
+    }
+
+    /// Space or ⌘R on the cursor. A closed row has no checked items: check its items
+    /// off the main thread and act on the first that is still the recorded one, while
+    /// the cursor is still on that row. The row stays closed.
+    fn activity_act(&mut self, reveal: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let cursor = self.activity_rows.cursor;
+        let act = move |this: &mut Self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>| {
+            if reveal { this.reveal_path(path, window, cx) } else { this.quick_look_path(&path, window, cx) }
+        };
+        if let Some((path, _)) = cursor.and_then(|cursor| self.activity_rows.target(cursor)) {
+            act(self, path, window, cx);
+            return;
+        }
+        let closed = match cursor {
+            Some(ActivityCursor::Row(row)) if !self.activity_rows.details.contains_key(&row) => Some(row),
+            _ => None,
+        };
+        let Some((row, jobs)) =
+            closed.and_then(|row| closed_row_jobs(row, cx.global::<Operations>()).map(|j| (row, j)))
+        else {
             crate::effects::effects(cx).beep();
             return;
         };
-        self.quick_look_path(&path, window, cx);
+        cx.spawn_in(window, async move |this, cx| {
+            let found = cx
+                .background_spawn(async move {
+                    jobs.into_iter()
+                        .find(|job| check_item(&job.path, &job.identity, job.in_trash).ok() == Some(ItemState::Same))
+                        .map(|job| job.path)
+                })
+                .await;
+            this.update_in(cx, |this, window, cx| {
+                if this.activity_rows.cursor != Some(ActivityCursor::Row(row)) {
+                    return;
+                }
+                match found {
+                    Some(path) => act(this, path, window, cx),
+                    None => crate::effects::effects(cx).beep(),
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     pub(super) fn quick_look_path(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
@@ -418,11 +498,7 @@ impl CrowWindow {
 
     /// ⌘R: show the item's current copy in Crow (its folder, or the Trash), selected.
     pub(super) fn activity_reveal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((path, _)) = self.activity_rows.cursor.and_then(|cursor| self.activity_rows.target(cursor)) else {
-            crate::effects::effects(cx).beep();
-            return;
-        };
-        self.reveal_path(path, window, cx);
+        self.activity_act(true, window, cx);
     }
 
     pub(super) fn reveal_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
@@ -433,6 +509,37 @@ impl CrowWindow {
         self.focus_center(window, cx);
         cx.notify();
     }
+}
+
+/// Drawn inside the element under the Activity cursor: after a move, scroll the
+/// sidebar the least that shows the whole element (it lands on the next frame).
+pub(super) fn keep_in_view(rows: &ActivityRows, cx: &Context<CrowWindow>) -> impl IntoElement {
+    let scroll = rows.scroll.clone();
+    let pending = rows.reveal_cursor.clone();
+    let this = cx.entity().downgrade();
+    gpui::canvas(
+        move |bounds, _, cx| {
+            if !pending.replace(false) {
+                return;
+            }
+            let view = scroll.bounds();
+            let mut offset = scroll.offset();
+            if bounds.top() < view.top() {
+                offset.y += view.top() - bounds.top();
+            } else if bounds.bottom() > view.bottom() {
+                offset.y -= (bounds.bottom() - view.bottom()).min(bounds.top() - view.top());
+            } else {
+                return;
+            }
+            offset.y = offset.y.clamp(-scroll.max_offset().y, px(0.));
+            scroll.set_offset(offset);
+            // This frame is laid out already; draw the next one at the new offset.
+            cx.defer(move |cx| this.update(cx, |_, cx| cx.notify()).unwrap_or_default());
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .inset_0()
 }
 
 /// The height of an item's button row (a pill's), held while its check runs.
@@ -504,13 +611,21 @@ pub(super) fn render_row_body(
                 .on_click(cx.listener(move |this, _, window, cx| this.quick_look_path(&for_look, window, cx)));
             let reveal = pill(("activity-show", key), show, false, cx)
                 .on_click(cx.listener(move |this, _, window, cx| this.reveal_path(path.clone(), window, cx)));
-            div().h(BUTTON_ROW).flex().items_center().gap_2().child(quick).child(reveal)
+            div().flex().gap_2().child(quick).child(reveal).into_any_element()
         });
-        // The buttons' height is kept while the check runs, so their appearing moves nothing.
-        let reserve = (usable && item.now.is_none()).then(|| div().h(BUTTON_ROW));
         let line = |text: String| {
             div().overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(px(11.)).text_color(muted).child(text)
         };
+        // One slot of the buttons' height: empty while the check runs, then the buttons or
+        // what the check found, so nothing below moves when the answer lands.
+        let slot = usable.then(|| {
+            let content = actions.or_else(|| {
+                lines.state.clone().map(|state| {
+                    line(state).debug_selector(move || format!("activity-state-{row}-{at}")).into_any_element()
+                })
+            });
+            div().h(BUTTON_ROW).flex().items_center().children(content)
+        });
         div()
             .id(("activity-item", key))
             .debug_selector(move || format!("activity-item-{row}-{at}"))
@@ -519,7 +634,9 @@ pub(super) fn render_row_body(
             .flex()
             .gap_2()
             .rounded_sm()
+            .relative()
             .when(ring && rows.cursor == Some(ActivityCursor::Item(row, at)), |item| item.shadow(cursor_ring(theme)))
+            .when(rows.cursor == Some(ActivityCursor::Item(row, at)), |item| item.child(keep_in_view(rows, cx)))
             .child(div().flex_none().size(px(32.)).child(peek))
             .child(
                 div()
@@ -540,8 +657,7 @@ pub(super) fn render_row_body(
                     .child(line(lines.was))
                     .children(lines.now.map(&line))
                     .children(lines.facts.map(&line))
-                    .children(actions)
-                    .children(reserve),
+                    .children(slot),
             )
     });
     div()

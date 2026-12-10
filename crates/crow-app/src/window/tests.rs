@@ -22319,7 +22319,7 @@ fn a_long_label_keeps_its_end_and_same_named_folders_differ(cx: &mut TestAppCont
 
 // ----- Activity: open a row (history-clarity H3) -----
 
-use super::activity_rows::{ActivityCursor, Peek, item_lines};
+use super::activity_rows::{ActivityCursor, Now, Peek, item_lines};
 
 fn trash_named(view: &Entity<CrowWindow>, cx: &mut VisualTestContext, root: &Path, name: &str, text: &str) {
     std::fs::write(root.join(name), text).unwrap();
@@ -22483,8 +22483,8 @@ fn an_item_changed_outside_crow_says_so_and_has_no_buttons(cx: &mut TestAppConte
     settle_rows(&view, &mut cx);
     cx.run_until_parked();
     assert_eq!(rows_state(&view, &cx).0, vec![0, 1]);
-    assert_eq!(row_lines(&view, &cx, 0, 0).now.as_deref(), Some("Changed outside Crow"));
-    assert_eq!(row_lines(&view, &cx, 1, 0).now.as_deref(), Some("No longer there"));
+    assert_eq!(row_lines(&view, &cx, 0, 0).state.as_deref(), Some("Changed outside Crow"));
+    assert_eq!(row_lines(&view, &cx, 1, 0).state.as_deref(), Some("No longer there"));
     assert!(cx.debug_bounds("activity-ql-0").is_none() && cx.debug_bounds("activity-show-0").is_none());
     assert!(cx.debug_bounds("activity-ql-65536").is_none());
 }
@@ -22704,4 +22704,114 @@ fn the_chevron_opens_and_closes_a_row_by_mouse(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_eq!(rows_state(&view, &cx).0, Vec::<usize>::new(), "a second click closes it");
     assert!(cx.debug_bounds("activity-body-0").is_none());
+}
+
+/// Let background work (a closed row's check) land.
+fn pump(cx: &mut VisualTestContext) {
+    for _ in 0..20 {
+        cx.executor().advance_clock(std::time::Duration::from_millis(20));
+        cx.run_until_parked();
+    }
+}
+
+#[gpui::test]
+fn a_changed_items_line_takes_the_buttons_place(cx: &mut TestAppContext) {
+    let root = fixture("activity-open-state-slot");
+    let (view, mut cx) = open(cx, &root);
+    trash_named(&view, &mut cx, &root, "a.txt", "a");
+    trash_named(&view, &mut cx, &root, "b.txt", "b");
+    cx.simulate_keystrokes("cmd-alt-l");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("down right");
+    settle_rows(&view, &mut cx);
+    cx.run_until_parked();
+    let below = |cx: &mut VisualTestContext| {
+        cx.debug_bounds("activity-label-end-0").unwrap().origin - cx.debug_bounds("activity").unwrap().origin
+    };
+    let with_buttons = below(&mut cx);
+    for state in [Now::Changed, Now::Gone, Now::Unknown] {
+        view.update(&mut cx, |w, cx| {
+            w.activity_rows.details.get_mut(&1).unwrap().items[0].now = Some(state);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("activity-ql-65536").is_none(), "{state:?}: no buttons");
+        assert!(cx.debug_bounds("activity-state-1-0").is_some(), "{state:?}: the line sits in the slot");
+        assert_eq!(below(&mut cx), with_buttons, "{state:?}: the row below stays put");
+    }
+    // The recorded place stays; the state is its own line.
+    let lines = row_lines(&view, &cx, 1, 0);
+    assert!(lines.now.is_some_and(|now| now.starts_with("In the Trash as")));
+    assert_eq!(lines.state.as_deref(), Some("Can't check this item"));
+}
+
+#[gpui::test]
+fn space_and_cmd_r_on_a_closed_row_act_on_its_first_item(cx: &mut TestAppContext) {
+    use crate::effects::Call;
+    let root = fixture("activity-closed-row");
+    let (view, mut cx) = open(cx, &root);
+    trash_named(&view, &mut cx, &root, "a.txt", "a");
+    trash_named(&view, &mut cx, &root, "b.txt", "b");
+    let copy = |cx: &VisualTestContext, row: usize| {
+        cx.read(|cx| cx.global::<Operations>().log[row].record.items()[0].now.clone().unwrap())
+    };
+    cx.simulate_keystrokes("cmd-alt-l");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("down");
+    effect_calls(&mut cx);
+    cx.simulate_keystrokes("space");
+    pump(&mut cx);
+    let calls = effect_calls(&mut cx);
+    assert!(calls.contains(&Call::ToggleQuickLook(copy(&cx, 1))), "{calls:?}");
+    assert!(!calls.contains(&Call::Beep), "{calls:?}");
+    assert_eq!(rows_state(&view, &cx), (vec![], Some(ActivityCursor::Row(1))), "the row stays closed");
+    cx.simulate_keystrokes("space");
+    pump(&mut cx);
+    cx.simulate_keystrokes("down cmd-r");
+    pump(&mut cx);
+    settle(&view, &mut cx);
+    let trash_copy = copy(&cx, 0);
+    assert_eq!(pane(&view, &cx).read_with(&cx, |p, cx| p.current_dir(cx)), trash_copy.parent().unwrap());
+    assert_eq!(selected(&view, &cx), trash_copy.file_name().map(|n| n.to_string_lossy().into_owned()));
+}
+
+#[gpui::test]
+fn show_activity_items_opens_a_closed_activity_on_the_newest_row(cx: &mut TestAppContext) {
+    let root = fixture("activity-open-from-menu");
+    let (view, mut cx) = open(cx, &root);
+    cx.update(|_, cx| crate::menus::init_for_tests(cx));
+    trash_named(&view, &mut cx, &root, "a.txt", "a");
+    trash_named(&view, &mut cx, &root, "b.txt", "b");
+    assert!(!view.read_with(&cx, |w, cx| w.activity_open(cx)));
+    dispatch_menu("View", "Show Activity Items", &mut cx);
+    settle_rows(&view, &mut cx);
+    assert!(view.read_with(&cx, |w, cx| w.activity_open(cx)), "Activity opens");
+    assert_eq!(rows_state(&view, &cx), (vec![1], Some(ActivityCursor::Row(1))), "on the newest row, open");
+}
+
+#[gpui::test]
+fn the_activity_cursor_stays_in_view(cx: &mut TestAppContext) {
+    let root = fixture("activity-cursor-in-view");
+    let (view, mut cx) = open_sized(cx, &root, 1000., 420.);
+    for n in 0..20 {
+        trash_named(&view, &mut cx, &root, &format!("f{n:02}.txt"), "x");
+    }
+    cx.simulate_keystrokes("cmd-alt-l");
+    cx.run_until_parked();
+    let body = cx.debug_bounds("info-body").unwrap();
+    for (steps, row) in [(20, 0), (1, 0)] {
+        for _ in 0..steps {
+            cx.simulate_keystrokes("down");
+            cx.run_until_parked();
+        }
+        cx.run_until_parked();
+        let line = cx.debug_bounds(Box::leak(format!("activity-line-{row}").into_boxed_str())).unwrap();
+        assert!(line.top() >= body.top() && line.bottom() <= body.bottom(), "{line:?} in {body:?}");
+    }
+    for _ in 0..20 {
+        cx.simulate_keystrokes("up");
+        cx.run_until_parked();
+    }
+    let line = cx.debug_bounds("activity-line-19").unwrap();
+    assert!(line.top() >= body.top() && line.bottom() <= body.bottom(), "back at the top: {line:?} in {body:?}");
 }
