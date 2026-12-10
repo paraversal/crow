@@ -4,6 +4,7 @@
 //! background task by mistake) every function here degrades instead of
 //! crashing: no icon, plain path names, no panel, no drag.
 
+mod alias;
 mod cloud;
 mod context_menu;
 mod drag;
@@ -21,6 +22,7 @@ mod system_colors;
 mod titlebar_drag;
 mod volumes;
 
+pub use alias::{AliasFiles, resolve_alias};
 pub use cloud::{
     SystemReadGate, evict as cloud_evict, is_pinned as cloud_is_pinned, set_pinned as cloud_set_pinned,
     start_download as cloud_start_download, status as cloud_status, status_batch as cloud_status_batch,

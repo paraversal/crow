@@ -23,6 +23,8 @@ Movement keys (arrows, Return, Space and Esc in lists, the sidebar, search resul
 | Open Selected | `⌘↓` |  | `open` |
 | Rename | `F2` | `cw` | `rename` |
 | Duplicate | `⌘D` |  | `duplicate` |
+| Make Alias | `⌃⌘A` |  | `make-alias` |
+| Show Original | `⌘R` |  | `show-original` |
 | Quick Look | `Space` |  | `quick-look` |
 | Move to Trash | `⌘⌫` |  | `move-to-trash` |
 | Delete Permanently | `⌥⌘⌫` |  | `delete-permanently` |

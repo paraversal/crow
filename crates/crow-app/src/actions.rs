@@ -103,6 +103,12 @@ actions!(
         Duplicate,
         /// A ZIP archive of the selection beside it, like Finder's Compress.
         Compress,
+        /// An alias file beside each selected item, like Finder's Make Alias.
+        MakeAlias,
+        /// A symbolic link beside each selected item, holding its absolute path.
+        MakeSymlink,
+        /// ⌘R on an alias or symbolic link: its original, selected in its folder.
+        ShowOriginal,
         MoveToTrash,
         DeletePermanently,
         /// ⌘⇧⌫: ask, then permanently empty every Trash folder.
@@ -291,6 +297,8 @@ pub fn finder_keymap() -> Vec<KeyBinding> {
         KeyBinding::new("cmd-shift-n", NewFolder, Some(LIST)),
         KeyBinding::new("cmd-alt-n", NewFile, Some(LIST)),
         KeyBinding::new("cmd-d", Duplicate, Some(LIST)),
+        KeyBinding::new("ctrl-cmd-a", MakeAlias, Some(LIST)),
+        KeyBinding::new("cmd-r", ShowOriginal, Some(LIST)),
         KeyBinding::new("cmd-backspace", MoveToTrash, Some(LIST)),
         KeyBinding::new("cmd-alt-backspace", DeletePermanently, Some(LIST)),
         KeyBinding::new("cmd-shift-backspace", EmptyTrash, Some("Crow")),

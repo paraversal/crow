@@ -3114,3 +3114,136 @@ fn a_fake_archiver_result_is_placed_and_recorded() {
     assert!(matches!(&outcome.record.steps[..], [Step::Created(path, Some(_))] if *path == archive));
     no_staging_left(&f, "src");
 }
+
+// ----- Make Alias and Make Symbolic Link (M11 B1) -----
+
+/// Writes "alias of <original>" instead of a bookmark file, so tests see what was asked.
+struct FakeAliasWriter;
+
+impl AliasWriter for FakeAliasWriter {
+    fn write_alias(&self, original: &Path, alias: &Path) -> io::Result<()> {
+        std::fs::write(alias, format!("alias of {}", original.display()))
+    }
+}
+
+fn make_aliases(f: &Fixture, items: Vec<PathBuf>) -> Arc<Outcome> {
+    let options =
+        JobOptions { progress_interval: Duration::ZERO, alias_writer: Arc::new(FakeAliasWriter), ..Default::default() };
+    f.start(Request::MakeAlias { paths: paths(items) }, options).terminal()
+}
+
+#[test]
+fn make_symlink_names_the_link_after_the_whole_name_and_stores_the_absolute_path() {
+    let f = Fixture::new("symlink");
+    let a = f.file("src/a.txt", "alpha");
+    let dir = f.dir("src/dir");
+    let package = f.dir("src/Tool.app");
+    let out = f.run(Request::MakeSymlink { paths: paths(vec![a.clone(), dir.clone(), package.clone()]) });
+    ok(&out);
+    let links = [f.path("src/a.txt symlink"), f.path("src/dir symlink"), f.path("src/Tool.app symlink")];
+    assert_eq!(out.record.results(), links.to_vec());
+    assert_eq!(out.record.label, "Make Symbolic Link to “a.txt”, “dir” and 1 more");
+    for (link, original) in links.iter().zip([&a, &dir, &package]) {
+        assert_eq!(&std::fs::read_link(link).unwrap(), original, "absolute, so the link can move anywhere");
+    }
+    // Moved to another folder, the link still reaches the original.
+    let moved = f.dir("elsewhere").join("a.txt symlink");
+    std::fs::rename(&links[0], &moved).unwrap();
+    assert_eq!(std::fs::read_to_string(&moved).unwrap(), "alpha");
+}
+
+#[test]
+fn make_symlink_takes_the_next_free_name_and_never_replaces() {
+    let f = Fixture::new("symlink-clash");
+    let a = f.file("a.txt", "alpha");
+    f.file("a.txt symlink", "not mine");
+    let out = f.run(Request::MakeSymlink { paths: paths(vec![a.clone()]) });
+    ok(&out);
+    assert_eq!(out.record.results(), vec![f.path("a.txt symlink 2")]);
+    assert_eq!(std::fs::read_to_string(f.path("a.txt symlink")).unwrap(), "not mine");
+
+    // A name taken between planning and running moves on to the next one.
+    let planned = plan(Request::MakeSymlink { paths: paths(vec![a]) }).unwrap();
+    assert_eq!(planned.items[0].target, f.path("a.txt symlink 3"));
+    f.file("a.txt symlink 3", "raced");
+    let out = execute(&planned, &HashMap::new(), &f.trash, &AtomicBool::new(false), &mut |_| {});
+    ok(&out);
+    assert_eq!(out.record.results(), vec![f.path("a.txt symlink 4")]);
+    assert_eq!(std::fs::read_to_string(f.path("a.txt symlink 3")).unwrap(), "raced");
+}
+
+#[test]
+fn undoing_a_symlink_trashes_the_link_and_leaves_the_original() {
+    let f = Fixture::new("symlink-undo");
+    let a = f.file("a.txt", "alpha");
+    let out = f.run(Request::MakeSymlink { paths: paths(vec![a.clone()]) });
+    ok(&out);
+    let link = f.path("a.txt symlink");
+    assert!(matches!(&out.record.steps[..], [Step::Created(path, Some(_))] if *path == link));
+    undo(&out.record, &f.trash).expect("undo");
+    assert!(link.symlink_metadata().is_err(), "the link is gone");
+    assert_eq!(std::fs::read_to_string(&a).unwrap(), "alpha", "the original is untouched");
+}
+
+#[test]
+fn undo_refuses_when_the_link_was_replaced() {
+    let f = Fixture::new("symlink-replaced");
+    let a = f.file("a.txt", "alpha");
+    let out = f.run(Request::MakeSymlink { paths: paths(vec![a]) });
+    ok(&out);
+    let link = f.path("a.txt symlink");
+    std::fs::remove_file(&link).unwrap();
+    std::fs::write(&link, "someone else's").unwrap();
+    assert!(matches!(undo(&out.record, &f.trash), Err(OpError::Changed(_))));
+    assert_eq!(std::fs::read_to_string(&link).unwrap(), "someone else's");
+}
+
+#[test]
+fn make_alias_writes_through_the_writer_beside_each_item() {
+    let f = Fixture::new("alias");
+    let a = f.file("src/a.txt", "alpha");
+    let dir = f.dir("src/dir");
+    f.file("src/dir alias", "not mine");
+    let out = make_aliases(&f, vec![a.clone(), dir.clone()]);
+    assert!(out.error.is_none(), "{:?}", out.error);
+    assert_eq!(out.record.results(), vec![f.path("src/a.txt alias"), f.path("src/dir alias 2")]);
+    assert_eq!(out.record.label, "Make Alias of “a.txt” and “dir”");
+    assert_eq!(std::fs::read_to_string(f.path("src/a.txt alias")).unwrap(), format!("alias of {}", a.display()));
+    assert_eq!(std::fs::read_to_string(f.path("src/dir alias")).unwrap(), "not mine", "nothing is replaced");
+    no_staging_left(&f, "src");
+    undo(&out.record, &f.trash).expect("undo");
+    assert!(!f.path("src/a.txt alias").exists());
+    assert!(a.exists() && dir.exists());
+}
+
+#[test]
+fn make_alias_without_a_writer_fails_and_leaves_nothing() {
+    let f = Fixture::new("alias-none");
+    let a = f.file("a.txt", "alpha");
+    let out = f.run(Request::MakeAlias { paths: paths(vec![a]) });
+    assert!(out.error.is_some());
+    assert!(out.record.steps.is_empty());
+    assert!(!f.path("a.txt alias").exists());
+    no_staging_left(&f, "");
+}
+
+#[test]
+fn link_names_keep_non_utf8_and_combining_characters() {
+    use std::os::unix::ffi::OsStrExt;
+    let f = Fixture::new("symlink-names");
+    let nfd = f.file("Cafe\u{301}.txt", "x");
+    let raw = f.root.join(std::ffi::OsStr::from_bytes(b"bad\xff.txt"));
+    if std::fs::write(&raw, "y").is_err() {
+        // APFS refuses invalid UTF-8 names; the combining character still counts.
+        let out = f.run(Request::MakeSymlink { paths: paths(vec![nfd]) });
+        ok(&out);
+        assert_eq!(out.record.results(), vec![f.path("Cafe\u{301}.txt symlink")]);
+        return;
+    }
+    let out = f.run(Request::MakeSymlink { paths: paths(vec![nfd, raw]) });
+    ok(&out);
+    assert_eq!(
+        out.record.results(),
+        vec![f.path("Cafe\u{301}.txt symlink"), f.root.join(std::ffi::OsStr::from_bytes(b"bad\xff.txt symlink"))]
+    );
+}

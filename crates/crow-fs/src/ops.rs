@@ -29,6 +29,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 mod batch;
 mod compress;
 mod job;
+mod link;
 
 pub(crate) use batch::{BatchHooks, execute_batch, plan_approved_moves};
 pub use batch::{
@@ -36,6 +37,8 @@ pub use batch::{
     is_owned_staging_path, name_semantics, names_equal, owned_staging_paths, validate_batch_rename,
 };
 pub use compress::{Archiver, Ditto};
+use link::LinkKind;
+pub use link::{AliasWriter, NoAliasWriter, symlink_original};
 
 #[cfg(test)]
 pub(crate) use job::FORCE_CROSS_DEVICE;
@@ -88,6 +91,14 @@ pub enum Request {
     },
     /// A ZIP archive of the items beside them, like Finder's Compress.
     Compress {
+        paths: Arc<[PathBuf]>,
+    },
+    /// An alias file beside each item ("a.txt alias"), like Finder's Make Alias.
+    MakeAlias {
+        paths: Arc<[PathBuf]>,
+    },
+    /// A symbolic link beside each item ("a.txt symlink") holding its absolute path.
+    MakeSymlink {
         paths: Arc<[PathBuf]>,
     },
 }
@@ -1117,6 +1128,8 @@ pub fn request_label(request: &Request) -> String {
         Request::Trash { paths } => format!("Trash {}", named(paths)),
         Request::DeletePermanently { paths } => format!("Delete {} permanently", named(paths)),
         Request::Compress { paths } => format!("Compress {}", named(paths)),
+        Request::MakeAlias { paths } => format!("Make Alias of {}", named(paths)),
+        Request::MakeSymlink { paths } => format!("Make Symbolic Link to {}", named(paths)),
     }
 }
 
@@ -1303,6 +1316,30 @@ pub fn plan_cancellable(request: Request, cancel: &AtomicBool) -> Result<Plan, O
                 source_identity: None,
                 target_identity: None,
             }]
+        }
+        Request::MakeAlias { paths } | Request::MakeSymlink { paths } => {
+            let kind = if matches!(request, Request::MakeAlias { .. }) { LinkKind::Alias } else { LinkKind::Symlink };
+            let mut items = Vec::new();
+            for path in paths.iter() {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(OpError::Cancelled);
+                }
+                let source = identity(path).map_err(io_err(path))?;
+                let parent = path.parent().ok_or_else(|| OpError::NotFound(path.clone()))?;
+                let target = link::link_candidates(parent, file_name_os(path)?, kind)
+                    .find(|p| !exists(p) && !reserved.contains_key(p))
+                    .expect("an unbounded sequence has a free name");
+                reserved.insert(target.clone(), ());
+                items.push(PlannedItem {
+                    source: Some(path.clone()),
+                    target,
+                    conflict: false,
+                    bytes: 0,
+                    source_identity: Some(source),
+                    target_identity: None,
+                });
+            }
+            items
         }
     };
     let total_bytes = items.iter().map(|i| i.bytes).sum();

@@ -21,7 +21,6 @@ pub enum IconKind {
 impl IconKind {
     fn classify(path: &Path, is_dir: bool, symlink: bool, mode: Option<u32>, finder_flags: u16) -> Self {
         const HAS_CUSTOM_ICON: u16 = 0x0400;
-        const IS_ALIAS: u16 = 0x8000;
         if symlink || finder_flags & (HAS_CUSTOM_ICON | IS_ALIAS) != 0 {
             return Self::Path;
         }
@@ -43,6 +42,14 @@ impl IconKind {
     }
 }
 
+/// Finder's kIsAlias flag, set on alias (bookmark) files.
+const IS_ALIAS: u16 = 0x8000;
+
+/// Whether Finder flags mark an alias file. A folder can't be one.
+fn alias_flag(is_dir: bool, finder_flags: u16) -> bool {
+    !is_dir && finder_flags & IS_ALIAS != 0
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
     pub name: String,
@@ -50,6 +57,9 @@ pub struct Entry {
     pub is_dir: bool,
     /// The entry itself is a symbolic link (its target may be a folder).
     pub is_symlink: bool,
+    /// A Finder alias file (the kIsAlias Finder flag, read with the listing). Its
+    /// original is only found by resolving it (`crow_macos::resolve_alias`).
+    pub is_alias: bool,
     /// Starts with a dot, or carries the Finder "hidden" flag (like ~/Library).
     pub hidden: bool,
     /// The file is a cloud placeholder (`SF_DATALESS`); reading it would hydrate.
@@ -189,6 +199,7 @@ pub fn stat_entry(path: &Path) -> std::io::Result<Option<Entry>> {
         name,
         is_dir,
         is_symlink: meta.file_type().is_symlink(),
+        is_alias: !meta.file_type().is_symlink() && alias_flag(is_dir, finder_flags),
         dataless,
         icon_kind: IconKind::classify(path, is_dir, meta.file_type().is_symlink(), mode, finder_flags),
         size: if is_dir { 0 } else { meta.len() },
@@ -411,6 +422,7 @@ mod bulk {
                 path,
                 is_dir,
                 is_symlink,
+                is_alias: !is_symlink && super::alias_flag(is_dir, self.finder_flags),
                 dataless: crate::cloud::dataless_flags(self.flags),
                 size: if is_dir { 0 } else { self.size },
                 modified: self.modified,
@@ -715,6 +727,11 @@ mod tests {
         ] {
             assert_eq!(listed[name].icon_kind, expected, "{name} from bulk listing");
             assert_eq!(stat_entry(&dir.join(name)).unwrap().unwrap().icon_kind, expected, "{name} from stat");
+        }
+        for name in [".localized", "run", "alias.txt", "custom.txt", "Test.app"] {
+            let alias = name == "alias.txt";
+            assert_eq!(listed[name].is_alias, alias, "{name} from bulk listing");
+            assert_eq!(stat_entry(&dir.join(name)).unwrap().unwrap().is_alias, alias, "{name} from stat");
         }
     }
 

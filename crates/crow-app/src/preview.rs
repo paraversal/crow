@@ -776,6 +776,7 @@ mod tests {
             path: std::path::PathBuf::from("/tmp").join(name),
             is_dir,
             is_symlink: false,
+            is_alias: false,
             icon_kind: crow_fs::IconKind::default(),
             hidden: false,
             dataless: false,

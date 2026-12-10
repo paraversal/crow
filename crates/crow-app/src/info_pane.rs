@@ -1044,6 +1044,7 @@ mod tests {
             path,
             is_dir: false,
             is_symlink: false,
+            is_alias: false,
             icon_kind: crow_fs::IconKind::default(),
             hidden: false,
             dataless: false,

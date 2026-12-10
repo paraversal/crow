@@ -887,6 +887,7 @@ mod tests {
             path: std::path::PathBuf::from("/tmp/link"),
             is_dir: true,
             is_symlink: true,
+            is_alias: false,
             icon_kind: crow_fs::IconKind::Path,
             hidden: false,
             dataless: false,

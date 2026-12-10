@@ -28,6 +28,8 @@ const PATTERNS: &[&str] = &[
     "crow_macos::cloud_status_batch(",
     "crow_macos::icon_png(",
     "crow_macos::permissions(",
+    "crow_macos::resolve_alias(",
+    "symlink_original(",
     "write_atomic(",
     // Config and theme loaders: each reads a file, so the call hides disk work
     // behind a helper name.

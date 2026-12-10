@@ -36,9 +36,9 @@ use gpui::{
 use crate::actions::{
     BeginJump, BeginMark, ChooseTags, ClearFilter, Compress, CopyFiles, CopyPath, CutFiles, DeletePermanently,
     DownloadNow, Duplicate, EnterRow, ExtendDown, ExtendToFirst, ExtendToLast, ExtendUp, FilterFocusField,
-    FilterFocusResults, KeepDownloaded, MoveDown, MoveLeft, MoveRight, MoveToFirst, MoveToLast, MoveToTrash, MoveUp,
-    NewFile, NewFolder, OpenSelection, OpenTerminal, PasteFiles, PasteMoveFiles, QuickLook, RemoveDownload, Rename,
-    SelectAll, ShowInFinder, StartFilter,
+    FilterFocusResults, KeepDownloaded, MakeAlias, MakeSymlink, MoveDown, MoveLeft, MoveRight, MoveToFirst, MoveToLast,
+    MoveToTrash, MoveUp, NewFile, NewFolder, OpenSelection, OpenTerminal, PasteFiles, PasteMoveFiles, QuickLook,
+    RemoveDownload, Rename, SelectAll, ShowInFinder, ShowOriginal, StartFilter,
 };
 use crate::chrome::with_tooltip;
 use crate::cloud_status::{self, CloudSource, CloudStatusService};
@@ -546,7 +546,7 @@ pub struct Pane {
     /// The folder the menu's "Review Git Changes…" line is for, when it has one.
     context_menu_git: Option<PathBuf>,
     /// The open menu was built with the iCloud group (see `context_menu::slots_for`).
-    context_menu_cloud: bool,
+    context_menu_groups: crate::context_menu::Groups,
     /// The last selection signature announced to plugin hooks, per column.
     plugin_selection: HashMap<usize, u64>,
     /// The focused surface whose plugin scope was last announced.
@@ -731,7 +731,7 @@ impl Pane {
             context_menu: None,
             context_menu_plugins: Vec::new(),
             context_menu_git: None,
-            context_menu_cloud: false,
+            context_menu_groups: crate::context_menu::Groups::NONE,
             plugin_selection: HashMap::new(),
             plugin_scope: None,
             sidebar_walk: false,
@@ -1255,6 +1255,7 @@ impl Pane {
                 path: dir.to_path_buf(),
                 is_dir: true,
                 is_symlink: false,
+                is_alias: false,
                 icon_kind: crow_fs::IconKind::default(),
                 hidden: false,
                 dataless: false,
@@ -1852,6 +1853,9 @@ impl Pane {
             CommandId::NewFile => self.new_file(&NewFile, window, cx),
             CommandId::Duplicate => self.duplicate(&Duplicate, window, cx),
             CommandId::Compress => self.compress(&Compress, window, cx),
+            CommandId::MakeAlias => self.make_alias(&MakeAlias, window, cx),
+            CommandId::MakeSymlink => self.make_symlink(&MakeSymlink, window, cx),
+            CommandId::ShowOriginal => self.show_original(&ShowOriginal, window, cx),
             CommandId::MoveToTrash => self.move_to_trash(&MoveToTrash, window, cx),
             CommandId::DeletePermanently => self.delete_permanently(&DeletePermanently, window, cx),
             CommandId::Copy => self.copy_files(&CopyFiles, window, cx),
@@ -2565,6 +2569,8 @@ impl Pane {
         let Some(entry) = self.cursor_entry(cx) else { return };
         if entry.is_dir && !entry.is_package() {
             self.navigate(entry.path, cx);
+        } else if entry.is_alias {
+            self.open_alias(entry.path, cx);
         } else {
             self.open_file(entry.path, cx);
         }
@@ -3119,6 +3125,81 @@ impl Pane {
         cx.emit(PaneEvent::Run(Request::Compress { paths: paths.into() }));
     }
 
+    fn make_alias(&mut self, _: &MakeAlias, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(paths) = self.paths_to_link("Select the items to make aliases of", cx) {
+            cx.emit(PaneEvent::Run(Request::MakeAlias { paths: paths.into() }));
+        }
+    }
+
+    fn make_symlink(&mut self, _: &MakeSymlink, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(paths) = self.paths_to_link("Select the items to make symbolic links to", cx) {
+            cx.emit(PaneEvent::Run(Request::MakeSymlink { paths: paths.into() }));
+        }
+    }
+
+    /// ⌘R: the original of the alias or symbolic link under the cursor, selected in its
+    /// folder (Finder's Show Original). On any other item nothing happens. Resolving
+    /// reads the disk (and never mounts or prompts), so it runs off the main thread.
+    fn show_original(&mut self, _: &ShowOriginal, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(entry) = self.cursor_entry(cx) else { return };
+        if !(entry.is_alias || entry.is_symlink) {
+            return;
+        }
+        let (link, is_alias) = (entry.path, entry.is_alias);
+        cx.spawn(async move |this, cx| {
+            let lookup = link.clone();
+            let original = cx.background_spawn(async move { link_original(&lookup, is_alias) }).await;
+            this.update(cx, |this, cx| match original {
+                Ok(original) => this.reveal(original, cx),
+                Err(_) => original_not_found(&link, cx),
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Open an alias: one to a folder (not a package) navigates here, like the folder
+    /// would; anything else opens through the system as before, which resolves it.
+    fn open_alias(&mut self, alias: PathBuf, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let lookup = alias.clone();
+            let original = cx
+                .background_spawn(async move {
+                    link_original(&lookup, true).map(|original| {
+                        // io-ok: inside background_spawn
+                        let folder = original.is_dir() && !crow_fs::is_package_path(&original);
+                        (original, folder)
+                    })
+                })
+                .await;
+            this.update(cx, |this, cx| match original {
+                Ok((original, true)) => this.navigate(original, cx),
+                Ok((_, false)) => this.open_file(alias, cx),
+                Err(_) => original_not_found(&alias, cx),
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// The selection for Make Alias or Make Symbolic Link, whose new items land beside
+    /// each original. The menus disable both with nothing selected or on a read-only
+    /// volume; a key or the palette says why instead.
+    fn paths_to_link(&self, nothing_selected: &str, cx: &mut Context<Self>) -> Option<Vec<PathBuf>> {
+        let paths = self.selected_paths(cx);
+        if paths.is_empty() {
+            crate::operations::message(nothing_selected.to_owned(), false, cx);
+            return None;
+        }
+        if let Some(volume) =
+            paths.iter().find_map(|path| path.parent().and_then(|folder| read_only_volume(folder, cx)))
+        {
+            crate::operations::message(format!("“{volume}” is read-only"), true, cx);
+            return None;
+        }
+        Some(paths)
+    }
+
     fn move_to_trash(&mut self, _: &MoveToTrash, _: &mut Window, cx: &mut Context<Self>) {
         let paths = self.selected_paths(cx);
         if !paths.is_empty() {
@@ -3374,6 +3455,7 @@ impl Pane {
                 .first()
                 .and_then(|path| path.parent())
                 .is_some_and(|parent| read_only_volume(parent, cx).is_some()),
+            has_link: folder.cursor_entry().is_some_and(|entry| entry.is_alias || entry.is_symlink),
             ..self.folder_menu_state(true, cx)
         }
     }
@@ -3475,7 +3557,7 @@ impl Pane {
             }));
         }
         self.context_menu = Some(kind);
-        self.context_menu_cloud = state.has_cloud();
+        self.context_menu_groups = state.groups();
         let (sender, receiver) = futures::channel::oneshot::channel();
         // Off the main thread (tests) the recorder answers at once; in the app the
         // native menu calls back when it closes.
@@ -3814,7 +3896,7 @@ impl Pane {
     /// The menu closed, with the item at `chosen` picked (an index into its slots), or none.
     fn context_menu_closed(&mut self, chosen: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(kind) = self.context_menu.take() else { return };
-        let slots = crate::context_menu::slots_for(kind, self.context_menu_cloud);
+        let slots = crate::context_menu::slots_for(kind, self.context_menu_groups);
         let builtins = slots.len();
         let git = self.context_menu_git.take();
         let after_builtins = builtins + 1 + usize::from(git.is_some());
@@ -6755,6 +6837,9 @@ impl Render for Pane {
                     .on_action(cx.listener(Self::new_file))
                     .on_action(cx.listener(Self::duplicate))
                     .on_action(cx.listener(Self::compress))
+                    .on_action(cx.listener(Self::make_alias))
+                    .on_action(cx.listener(Self::make_symlink))
+                    .on_action(cx.listener(Self::show_original))
                     .on_action(cx.listener(Self::move_to_trash))
                     .on_action(cx.listener(Self::delete_permanently))
                     .on_action(cx.listener(Self::copy_files))
@@ -7087,6 +7172,28 @@ impl Pane {
     pub fn selected_names(&self, cx: &gpui::App) -> Vec<String> {
         self.focused_folder().read(cx).selected_names()
     }
+}
+
+/// The original an alias or symbolic link leads to (disk I/O: off the main thread).
+fn link_original(link: &Path, is_alias: bool) -> std::io::Result<PathBuf> {
+    if is_alias {
+        // io-ok: only called inside background_spawn
+        crow_macos::resolve_alias(link)?
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "not an alias"))
+    } else {
+        // io-ok: only called inside background_spawn
+        crow_fs::ops::symlink_original(link)
+    }
+}
+
+/// A broken alias or link: say so, and nothing moves.
+fn original_not_found(link: &Path, cx: &mut gpui::App) {
+    let name = link.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+    crate::operations::message(
+        format!("The original of “{}” can't be found.", crate::style::display_text(&name)),
+        true,
+        cx,
+    );
 }
 
 /// The name of the read-only volume `folder` is on, from the volume list the sidebar

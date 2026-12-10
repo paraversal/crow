@@ -231,7 +231,9 @@ impl CrowWindow {
                 | Request::Move { paths, .. }
                 | Request::Copy { paths, .. }
                 | Request::Duplicate { paths }
-                | Request::Compress { paths } => Some(paths.clone()),
+                | Request::Compress { paths }
+                | Request::MakeAlias { paths }
+                | Request::MakeSymlink { paths } => Some(paths.clone()),
                 _ => None,
             }
         {
