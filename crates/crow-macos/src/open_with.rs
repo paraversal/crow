@@ -28,15 +28,31 @@ pub struct OpenWithApps {
     pub has_default: bool,
 }
 
+/// Up to this many files are asked about one by one; a larger selection asks once per
+/// extension, so a right-click on thousands of files still opens its menu at once.
+pub const LOOKUP_EACH_UP_TO: usize = 64;
+
+/// The files whose apps decide Open With for `paths`: all of them in a small selection
+/// (one file can carry its own "Open with" choice from Get Info), else the first file of
+/// each extension, case ignored. Files without an extension share one lookup.
+pub fn lookup_paths(paths: &[PathBuf]) -> Vec<&PathBuf> {
+    if paths.len() <= LOOKUP_EACH_UP_TO {
+        return paths.iter().collect();
+    }
+    let mut seen = HashSet::new();
+    paths.iter().filter(|path| seen.insert(path.extension().map(|ext| ext.to_string_lossy().to_lowercase()))).collect()
+}
+
 /// The apps that open every one of `paths` (Finder's rule for a mixed selection). The
-/// shared default app comes first; the rest follow by name. Blocks on Launch Services: call
-/// it off the main thread.
+/// shared default app comes first; the rest follow by name. Large selections are asked
+/// about once per extension ([`lookup_paths`]). Blocks on Launch Services: call it off the
+/// main thread.
 pub fn apps_to_open(paths: &[PathBuf]) -> OpenWithApps {
     autoreleasepool(|_| {
         let workspace = NSWorkspace::sharedWorkspace();
         let mut shared: Option<Vec<PathBuf>> = None;
         let mut defaults: HashSet<Option<PathBuf>> = HashSet::new();
-        for path in paths {
+        for path in lookup_paths(paths) {
             let url = ns_url(path);
             let apps: Vec<PathBuf> =
                 workspace.URLsForApplicationsToOpenURL(&url).iter().filter_map(|url| url_path(&url)).collect();
@@ -167,6 +183,23 @@ mod tests {
             listed.apps.iter().map(|app| &app.name).collect::<Vec<_>>()
         );
         assert!(listed.has_default);
+    }
+
+    #[test]
+    fn a_small_selection_asks_about_every_file() {
+        let paths: Vec<PathBuf> = (0..LOOKUP_EACH_UP_TO).map(|i| PathBuf::from(format!("/t/{i}.txt"))).collect();
+        assert_eq!(lookup_paths(&paths).len(), LOOKUP_EACH_UP_TO);
+    }
+
+    #[test]
+    fn a_large_selection_asks_once_per_extension() {
+        let mut paths: Vec<PathBuf> = (0..5000).map(|i| PathBuf::from(format!("/t/{i}.txt"))).collect();
+        paths.push(PathBuf::from("/t/Photo.PNG"));
+        paths.push(PathBuf::from("/t/other.png"));
+        paths.push(PathBuf::from("/t/README"));
+        paths.push(PathBuf::from("/t/LICENSE"));
+        let asked: Vec<&str> = lookup_paths(&paths).iter().map(|path| path.to_str().unwrap()).collect();
+        assert_eq!(asked, ["/t/0.txt", "/t/Photo.PNG", "/t/README"]);
     }
 
     #[test]
