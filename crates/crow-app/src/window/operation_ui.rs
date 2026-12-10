@@ -10,7 +10,7 @@ use crate::operations::{self, JobPhase, Maintenance, Origin, RenameMap, RequestI
 use crow_core::motion::Fx;
 use crow_fs::ops::{ConflictKey, Resolution};
 
-use super::activity_rows::{ActivityCursor, render_row_body};
+use super::activity_rows::{ActivityCursor, PillLook, render_row_body};
 use crate::chrome::cycle_focus;
 
 /// Quit, unless work is pending: then the active Crow window asks first. With no
@@ -924,7 +924,7 @@ impl CrowWindow {
         let resolver = crate::icon_packs::Resolver::for_source(cx, &self.pane().read(cx).icon_source(cx));
         let mut previous = std::mem::take(&mut self.activity_controls);
         let mut controls = Vec::new();
-        let mut pill = |id: (&'static str, u64), label: &str, primary: bool, cx: &Context<Self>| {
+        let mut pill = |id: (&'static str, u64), label: &str, look: PillLook, cx: &Context<Self>| {
             let debug = format!("{}-{}", id.0, id.1);
             let focus = previous.remove(&id).unwrap_or_else(|| cx.focus_handle());
             controls.push(focus.clone());
@@ -937,8 +937,8 @@ impl CrowWindow {
                 .role(Role::Button)
                 .aria_label(SharedString::from(label.to_owned()));
             // The disclosure is a chevron in a 20 px box; every other control is a pill.
-            if id.0 == "activity-disclose" {
-                let glyph = if label.starts_with("Hide") { Glyph::ChevronDown } else { Glyph::ChevronRight };
+            if let PillLook::Disclosure { open } = look {
+                let glyph = if open { Glyph::ChevronDown } else { Glyph::ChevronRight };
                 return base
                     .flex_none()
                     .w(px(20.))
@@ -949,6 +949,7 @@ impl CrowWindow {
                     .rounded_sm()
                     .child(icons::glyph(glyph, 12., "fg-muted", &theme));
             }
+            let primary = look == PillLook::Primary;
             base.px_2()
                 .py(px(2.))
                 .rounded_sm()
@@ -993,25 +994,25 @@ impl CrowWindow {
                         .child(div().text_size(px(11.)).text_color(muted).child(state)),
                 )
                 .when(phase == JobPhase::Running && pause_supported, |row| {
-                    row.child(pill(("activity-pause-resume", id.0), "Pause", false, cx).on_click(cx.listener(
-                        move |_, _, _, cx| {
+                    row.child(pill(("activity-pause-resume", id.0), "Pause", PillLook::Plain, cx).on_click(
+                        cx.listener(move |_, _, _, cx| {
                             if cx.global::<Operations>().active_id() == Some(id) {
                                 operations::pause_active(cx);
                             }
-                        },
-                    )))
+                        }),
+                    ))
                 })
                 .when(matches!(phase, JobPhase::Paused | JobPhase::PauseRequested), |row| {
-                    row.child(pill(("activity-pause-resume", id.0), "Resume", false, cx).on_click(cx.listener(
-                        move |_, _, _, cx| {
+                    row.child(pill(("activity-pause-resume", id.0), "Resume", PillLook::Plain, cx).on_click(
+                        cx.listener(move |_, _, _, cx| {
                             if cx.global::<Operations>().active_id() == Some(id) {
                                 operations::resume_active(cx);
                             }
-                        },
-                    )))
+                        }),
+                    ))
                 })
                 .when(has_conflict && prompt_job == Some(id), |row| {
-                    row.child(pill(("activity-resolve", id.0), "Resolve", true, cx).on_click(cx.listener(
+                    row.child(pill(("activity-resolve", id.0), "Resolve", PillLook::Primary, cx).on_click(cx.listener(
                         move |_, _, window, cx| {
                             if let Some(handle) = window.window_handle().downcast::<CrowWindow>() {
                                 cx.defer(move |cx| {
@@ -1025,7 +1026,7 @@ impl CrowWindow {
                     )))
                 })
                 .when(phase != JobPhase::Cancelling, |row| {
-                    row.child(pill(("activity-cancel", id.0), "Cancel", false, cx).on_click(cx.listener(
+                    row.child(pill(("activity-cancel", id.0), "Cancel", PillLook::Plain, cx).on_click(cx.listener(
                         move |_, _, _, cx| {
                             if cx.global::<Operations>().active_id() == Some(id) {
                                 operations::cancel_active(cx);
@@ -1056,7 +1057,7 @@ impl CrowWindow {
                             .child(div().text_size(px(11.)).text_color(muted).child("Waiting")),
                     )
                     .child(
-                        pill(("activity-cancel-queued", id.0), "Cancel", false, cx)
+                        pill(("activity-cancel-queued", id.0), "Cancel", PillLook::Plain, cx)
                             .on_click(cx.listener(move |_, _, _, cx| operations::cancel_queued(id, cx))),
                     )
                     .into_any_element()
@@ -1146,7 +1147,7 @@ impl CrowWindow {
                 let disclose = pill(
                     ("activity-disclose", i as u64),
                     &format!("{} items in {}", if open { "Hide" } else { "Show" }, label),
-                    false,
+                    PillLook::Disclosure { open },
                     cx,
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -1157,6 +1158,10 @@ impl CrowWindow {
                 let head = div()
                     .id(("activity-line", i))
                     .debug_selector(move || format!("activity-line-{i}"))
+                    // A click on the line moves the cursor there, as the chevron does.
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.activity_click(ActivityCursor::Row(i), window, cx);
+                    }))
                     .flex()
                     .items_center()
                     .gap_1()
@@ -1188,7 +1193,8 @@ impl CrowWindow {
                     )
                     .when(undoable, |row| {
                         // Shown disabled while a job runs, so the rows do not shift (Principle 3).
-                        let button = pill(("activity-undo", i as u64), "Undo", false, cx).aria_disabled(!idle);
+                        let button =
+                            pill(("activity-undo", i as u64), "Undo", PillLook::Plain, cx).aria_disabled(!idle);
                         row.child(if idle {
                             button.on_click(cx.listener(move |this, _, _, cx| this.undo(Some(i), cx)))
                         } else {

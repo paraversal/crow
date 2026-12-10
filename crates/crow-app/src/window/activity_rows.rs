@@ -447,25 +447,102 @@ impl CrowWindow {
         self.activity_act(false, window, cx);
     }
 
-    /// Space or ⌘R on the cursor. A closed row has no checked items: check its items
-    /// off the main thread and act on the first that is still the recorded one, while
-    /// the cursor is still on that row. The row stays closed.
+    /// Space or ⌘R on the cursor.
     fn activity_act(&mut self, reveal: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let cursor = self.activity_rows.cursor;
+        match self.activity_rows.cursor {
+            Some(cursor) => self.activity_act_on(cursor, reveal, window, cx),
+            None => crate::effects::effects(cx).beep(),
+        }
+    }
+
+    /// A click on a row's line or an item: the cursor goes there, and Activity takes
+    /// the keys unless one of its controls already has them.
+    pub(super) fn activity_click(&mut self, cursor: ActivityCursor, window: &mut Window, cx: &mut Context<Self>) {
+        self.activity_rows.cursor = Some(cursor);
+        if !self.activity_owns_focus(window, cx) {
+            window.focus(&self.activity_focus, cx);
+        }
+        cx.notify();
+    }
+
+    /// Quick Look (or Reveal, ⌘R) on `cursor`: a row stands for its first usable item.
+    /// The disk is checked again off the main thread first, and only an item that is
+    /// still the recorded one is acted on. On an open row, an item that changed since
+    /// its check shows what the new check found in its button slot. A closed row has
+    /// no checked items: its items are checked, and the first match is acted on while
+    /// the cursor is still on that row; the row stays closed.
+    pub(super) fn activity_act_on(
+        &mut self,
+        cursor: ActivityCursor,
+        reveal: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let act = move |this: &mut Self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>| {
             if reveal { this.reveal_path(path, window, cx) } else { this.quick_look_path(&path, window, cx) }
         };
-        if let Some((path, _)) = cursor.and_then(|cursor| self.activity_rows.target(cursor)) {
-            act(self, path, window, cx);
+        let row = match cursor {
+            ActivityCursor::Row(row) | ActivityCursor::Item(row, _) => row,
+        };
+        if let Some(detail) = self.activity_rows.details.get(&row) {
+            let candidates: Vec<(usize, Job)> = detail
+                .items
+                .iter()
+                .enumerate()
+                .filter(|(at, _)| !matches!(cursor, ActivityCursor::Item(_, only) if only != *at))
+                .filter(|(_, item)| !detail.facts_only && item.now == Some(Now::Same))
+                .filter_map(|(at, item)| {
+                    let path = item.item.now.clone()?;
+                    Some((at, Job { path, identity: item.item.identity.clone(), in_trash: item.item.in_trash }))
+                })
+                .collect();
+            if candidates.is_empty() {
+                crate::effects::effects(cx).beep();
+                return;
+            }
+            let stamped = detail.stamp;
+            cx.spawn_in(window, async move |this, cx| {
+                let (checked, found) = cx
+                    .background_spawn(async move {
+                        let mut checked = Vec::new();
+                        for (at, job) in candidates {
+                            let now = match check_item(&job.path, &job.identity, job.in_trash) {
+                                Ok(ItemState::Same) => return (checked, Some(job.path)),
+                                Ok(ItemState::Changed) => Now::Changed,
+                                Ok(ItemState::Gone) => Now::Gone,
+                                Err(_) => Now::Unknown,
+                            };
+                            checked.push((at, now));
+                        }
+                        (checked, None)
+                    })
+                    .await;
+                this.update_in(cx, |this, window, cx| {
+                    let Some(detail) = this.activity_rows.details.get_mut(&row).filter(|d| d.stamp == stamped) else {
+                        return;
+                    };
+                    for (at, now) in checked {
+                        if let Some(item) = detail.items.get_mut(at) {
+                            item.now = Some(now);
+                            item.peek = Peek::None;
+                        }
+                    }
+                    cx.notify();
+                    match found {
+                        Some(path) => act(this, path, window, cx),
+                        None => crate::effects::effects(cx).beep(),
+                    }
+                })
+                .ok();
+            })
+            .detach();
             return;
         }
-        let closed = match cursor {
-            Some(ActivityCursor::Row(row)) if !self.activity_rows.details.contains_key(&row) => Some(row),
-            _ => None,
+        let jobs = match cursor {
+            ActivityCursor::Row(row) => closed_row_jobs(row, cx.global::<Operations>()),
+            ActivityCursor::Item(..) => None,
         };
-        let Some((row, jobs)) =
-            closed.and_then(|row| closed_row_jobs(row, cx.global::<Operations>()).map(|j| (row, j)))
-        else {
+        let Some(jobs) = jobs else {
             crate::effects::effects(cx).beep();
             return;
         };
@@ -545,9 +622,20 @@ pub(super) fn keep_in_view(rows: &ActivityRows, cx: &Context<CrowWindow>) -> imp
 /// The height of an item's button row (a pill's), held while its check runs.
 const BUTTON_ROW: gpui::Pixels = px(22.);
 
-/// Activity's button builder: id, label, primary, context.
+/// How an Activity control is drawn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PillLook {
+    Plain,
+    Primary,
+    /// A row's chevron, pointing down when the row is open.
+    Disclosure {
+        open: bool,
+    },
+}
+
+/// Activity's button builder: id, label, look, context.
 pub(super) type Pill<'a> =
-    dyn FnMut((&'static str, u64), &str, bool, &Context<CrowWindow>) -> gpui::Stateful<gpui::Div> + 'a;
+    dyn FnMut((&'static str, u64), &str, PillLook, &Context<CrowWindow>) -> gpui::Stateful<gpui::Div> + 'a;
 
 /// The open body of a History row: one muted note for a facts-only row, each item
 /// with its peek, lines and buttons, and "and N more".
@@ -604,13 +692,19 @@ pub(super) fn render_row_body(
         };
         let usable = !detail.facts_only && current.is_some();
         let actions = (usable && item.now == Some(Now::Same)).then(|| {
-            let path = current.clone().unwrap_or_default();
-            let show = if item.item.in_trash { "Show in Trash" } else { "Show in Folder" };
-            let for_look = path.clone();
-            let quick = pill(("activity-ql", key), "Quick Look", false, cx)
-                .on_click(cx.listener(move |this, _, window, cx| this.quick_look_path(&for_look, window, cx)));
-            let reveal = pill(("activity-show", key), show, false, cx)
-                .on_click(cx.listener(move |this, _, window, cx| this.reveal_path(path.clone(), window, cx)));
+            let (show, place) =
+                if item.item.in_trash { ("Show in Trash", "Trash") } else { ("Show in Folder", "Folder") };
+            // Up to 50 items share these labels in one row: the spoken ones name the item.
+            let quick = pill(("activity-ql", key), "Quick Look", PillLook::Plain, cx)
+                .aria_label(format!("Quick Look “{}”", lines.name))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.activity_act_on(ActivityCursor::Item(row, at), false, window, cx);
+                }));
+            let reveal = pill(("activity-show", key), show, PillLook::Plain, cx)
+                .aria_label(format!("Show “{}” in {place}", lines.name))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.activity_act_on(ActivityCursor::Item(row, at), true, window, cx);
+                }));
             div().flex().gap_2().child(quick).child(reveal).into_any_element()
         });
         let line = |text: String| {
@@ -631,6 +725,9 @@ pub(super) fn render_row_body(
             .debug_selector(move || format!("activity-item-{row}-{at}"))
             .role(Role::ListItem)
             .aria_label(spoken)
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.activity_click(ActivityCursor::Item(row, at), window, cx);
+            }))
             .flex()
             .gap_2()
             .rounded_sm()

@@ -22733,3 +22733,134 @@ fn the_activity_cursor_stays_in_view(cx: &mut TestAppContext) {
     let line = cx.debug_bounds("activity-line-19").unwrap();
     assert!(line.top() >= body.top() && line.bottom() <= body.bottom(), "back at the top: {line:?} in {body:?}");
 }
+
+/// E10: an open row's buttons check the disk again when pressed. An item deleted
+/// outside Crow after its row opened is not acted on; its state line takes the
+/// buttons' place.
+#[gpui::test]
+fn quick_look_and_reveal_on_an_open_row_check_the_disk_again(cx: &mut TestAppContext) {
+    use crate::effects::Call;
+    let root = fixture("activity-open-recheck");
+    let (view, mut cx) = open(cx, &root);
+    trash_named(&view, &mut cx, &root, "a.txt", "a");
+    trash_named(&view, &mut cx, &root, "b.txt", "b");
+    let copy = |cx: &VisualTestContext, row: usize| {
+        cx.read(|cx| cx.global::<Operations>().log[row].record.items()[0].now.clone().unwrap())
+    };
+    cx.simulate_keystrokes("cmd-alt-l");
+    cx.run_until_parked();
+    // Rows: 1 (b.txt), 0 (a.txt). Open both.
+    cx.simulate_keystrokes("down right down down right");
+    settle_rows(&view, &mut cx);
+    cx.run_until_parked();
+    assert_eq!(rows_state(&view, &cx), (vec![0, 1], Some(ActivityCursor::Row(0))));
+    assert!(cx.debug_bounds("activity-ql-0").is_some() && cx.debug_bounds("activity-ql-65536").is_some());
+
+    // a.txt's Trash copy is deleted outside Crow; Space and ⌘R on its row do nothing.
+    std::fs::remove_file(copy(&cx, 0)).unwrap();
+    let dir = pane(&view, &cx).read_with(&cx, |p, cx| p.current_dir(cx));
+    effect_calls(&mut cx);
+    cx.simulate_keystrokes("space");
+    pump(&mut cx);
+    let calls = effect_calls(&mut cx);
+    assert!(!calls.iter().any(|c| matches!(c, Call::ToggleQuickLook(_))), "{calls:?}");
+    assert!(calls.contains(&Call::Beep), "{calls:?}");
+    assert!(cx.debug_bounds("activity-ql-0").is_none(), "the buttons go");
+    assert!(cx.debug_bounds("activity-state-0-0").is_some(), "the state line takes their place");
+    assert_eq!(row_lines(&view, &cx, 0, 0).state.as_deref(), Some("No longer there"));
+    cx.simulate_keystrokes("cmd-r");
+    pump(&mut cx);
+    assert_eq!(pane(&view, &cx).read_with(&cx, |p, cx| p.current_dir(cx)), dir, "⌘R goes nowhere");
+
+    // b.txt's copy is swapped for another file; a click on its Quick Look refuses too.
+    let b = copy(&cx, 1);
+    std::fs::remove_file(&b).unwrap();
+    std::fs::write(&b, "someone else's").unwrap();
+    let button = cx.debug_bounds("activity-ql-65536").expect("b's Quick Look");
+    cx.simulate_click(button.center(), gpui::Modifiers::default());
+    pump(&mut cx);
+    let calls = effect_calls(&mut cx);
+    assert!(!calls.iter().any(|c| matches!(c, Call::ToggleQuickLook(_))), "{calls:?}");
+    assert_eq!(row_lines(&view, &cx, 1, 0).state.as_deref(), Some("Changed outside Crow"));
+    assert!(cx.debug_bounds("activity-state-1-0").is_some());
+}
+
+/// E10: a press on an item that is still the recorded one acts after the check.
+#[gpui::test]
+fn an_open_rows_quick_look_button_acts_when_the_item_is_still_there(cx: &mut TestAppContext) {
+    use crate::effects::Call;
+    let root = fixture("activity-open-recheck-ok");
+    let (view, mut cx) = open(cx, &root);
+    trash_named(&view, &mut cx, &root, "a.txt", "a");
+    cx.simulate_keystrokes("cmd-alt-l");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("down right");
+    settle_rows(&view, &mut cx);
+    cx.run_until_parked();
+    effect_calls(&mut cx);
+    let button = cx.debug_bounds("activity-ql-0").expect("Quick Look");
+    cx.simulate_click(button.center(), gpui::Modifiers::default());
+    pump(&mut cx);
+    let copy = cx.read(|cx| cx.global::<Operations>().log[0].record.items()[0].now.clone().unwrap());
+    assert!(effect_calls(&mut cx).contains(&Call::ToggleQuickLook(copy)));
+    assert_eq!(rows_state(&view, &cx).1, Some(ActivityCursor::Item(0, 0)), "the click put the cursor on the item");
+}
+
+/// E11: a click on a row's line or an item moves the Activity cursor there, and the
+/// arrows go on from it.
+#[gpui::test]
+fn clicking_a_history_line_moves_the_activity_cursor(cx: &mut TestAppContext) {
+    let root = fixture("activity-click-line");
+    let (view, mut cx) = open(cx, &root);
+    for name in ["a.txt", "b.txt", "c.txt"] {
+        trash_named(&view, &mut cx, &root, name, "x");
+    }
+    cx.simulate_keystrokes("cmd-alt-l");
+    cx.run_until_parked();
+    // Rows newest first: 2, 1, 0. A click on row 1's label line.
+    let label = cx.debug_bounds("activity-label-end-1").expect("row 1's label");
+    let line = cx.debug_bounds("activity-line-1").expect("row 1's line");
+    cx.simulate_click(gpui::point(label.left() - px(4.), line.center().y), gpui::Modifiers::default());
+    cx.run_until_parked();
+    assert_eq!(rows_state(&view, &cx), (vec![], Some(ActivityCursor::Row(1))), "the cursor is on the row, closed");
+    cx.simulate_keystrokes("down");
+    assert_eq!(rows_state(&view, &cx).1, Some(ActivityCursor::Row(0)), "↓ goes on from the clicked row");
+    cx.simulate_keystrokes("up up");
+    assert_eq!(rows_state(&view, &cx).1, Some(ActivityCursor::Row(2)));
+    // An item's line in an open row.
+    cx.simulate_keystrokes("right");
+    settle_rows(&view, &mut cx);
+    cx.run_until_parked();
+    let line = cx.debug_bounds("activity-line-0").expect("row 0's line");
+    cx.simulate_click(gpui::point(line.center().x, line.center().y), gpui::Modifiers::default());
+    cx.run_until_parked();
+    assert_eq!(rows_state(&view, &cx).1, Some(ActivityCursor::Row(0)));
+    let item = cx.debug_bounds("activity-item-2-0").expect("row 2's item");
+    cx.simulate_click(gpui::point(item.left() + px(48.), item.top() + px(6.)), gpui::Modifiers::default());
+    cx.run_until_parked();
+    assert_eq!(rows_state(&view, &cx), (vec![2], Some(ActivityCursor::Item(2, 0))), "the cursor is on the item");
+    cx.simulate_keystrokes("up");
+    assert_eq!(rows_state(&view, &cx).1, Some(ActivityCursor::Row(2)), "↑ goes on from the clicked item");
+}
+
+/// E13: an item's buttons say which item they act on.
+#[gpui::test]
+fn item_buttons_name_their_item_for_assistive_tech(cx: &mut TestAppContext) {
+    let root = fixture("activity-item-labels");
+    let (view, mut cx) = open(cx, &root);
+    trash_named(&view, &mut cx, &root, "example.txt", "x");
+    cx.simulate_keystrokes("cmd-alt-l");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("down right");
+    settle_rows(&view, &mut cx);
+    cx.run_until_parked();
+    let elements = cx.update(|window, _| window.debug_interactive_elements().expect("recorded").to_vec());
+    let label = |selector: &str| {
+        let element = elements.iter().find(|e| e.selector.as_deref() == Some(selector)).expect(selector);
+        assert_eq!(element.role, Some(Role::Button), "{selector}");
+        element.label.as_deref().map(str::to_owned)
+    };
+    assert_eq!(label("activity-ql-0").as_deref(), Some("Quick Look “example.txt”"));
+    assert_eq!(label("activity-show-0").as_deref(), Some("Show “example.txt” in Trash"));
+    assert!(cx.debug_bounds("activity-show-0").is_some(), "the visible text stays short");
+}
