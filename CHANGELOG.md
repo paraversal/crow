@@ -4,6 +4,57 @@ All notable changes to Crow are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and Crow uses
 [semantic versioning](https://semver.org/).
 
+## [0.2.0] - Unreleased
+
+Space, iCloud downloads, a History you can read and open, safer Undo and copies, and the
+folder-size fixes that were planned as 0.1.1.
+
+### Added
+- **Space** (Cmd-5, View > as Space, "Show Space Used"): what takes the room in a folder or on a
+  volume, as bars sorted by size on disk. The scan reads metadata only (nothing is downloaded),
+  counts hard links once, stays on one volume, says when it goes out of date, and can be
+  stopped from its ring in the bottom bar or with Esc. Open a folder in it to drill in; Esc or
+  any other view goes back.
+- **iCloud**: an iCloud Drive section in the sidebar (only while iCloud Drive is on), and
+  Download Now, Remove Download and Keep Downloaded in the context menu, File menu and palette.
+  A folder download shows "Downloading n items" in the bottom bar.
+- The favorites block can be moved among the other sidebar sections with `favorites` in
+  `[sections] order`.
+- **History rows open** (Right arrow or the chevron) to list their items: where each was and
+  where it is now, size, date and a peek, with Quick Look (Space) and Show in Folder or Show in
+  Trash (Cmd-R) on the item's current copy. Also in the View and Go menus and the palette.
+- GitHub issue templates for bug reports and feature requests.
+
+### Changed
+- History rows name their items ("Trash “a.png”, “b.png” and 4 more") with the source folder,
+  the target and the time underneath; rows that would read the same also show size or date.
+- One quiet indicator in the bottom bar serves a Space scan, a folder download and folder sizing.
+- The Git mark on a folder row is only a mark; Review is in the folder's context menu
+  ("Review Git Changes…").
+- Copies and moves between volumes stop at an item they cannot copy and name it, instead of
+  skipping it. Named pipes and Unix sockets are skipped and counted in the status line; a move
+  that skipped anything leaves the whole original in place and makes an undoable copy, and a
+  complete move sends the original to its volume's Trash.
+
+### Fixed
+- Undo checks that a path still holds the file Crow acted on, and stops with "changed outside
+  Crow" instead of moving or trashing a different file that took its name (for example a Trash
+  slot reused after Finder's Put Back).
+- An Undo that stops partway keeps what it already reversed: the entry shrinks to the items
+  still done, the undone items get their own entry, and Redo puts them back.
+- Folder sizes no longer flicker back to "--" or reset on their own: they survive dropped file
+  events, are re-measured only for the folder that changed and at most every 30 seconds, and
+  load from the cache before the first window paints. Rows waiting for a first size show a
+  dimmed "…", and the bottom bar says "Sizing n of m folders".
+- Deleting, trashing, copying or moving a folder together with its selected contents acts on the
+  folder once, instead of failing or acting twice.
+- Disk images and other read-only volumes no longer show free space.
+- Activity: Undo names the entry to undo first when a later entry trashed the item; later
+  entries follow a rename that was undone; a failed redo is dropped; Undo buttons show disabled
+  while a job runs; Empty Trash failures say so once; a redone entry returns to its own row.
+- The Git ahead/behind count stops when its refresh is cancelled, instead of running on in the
+  background.
+
 ## [0.1.0] - 2026-11-24
 
 The first public release: a Finder-style file explorer for macOS that is fast on very large
@@ -43,4 +94,5 @@ folders, keyboard-first, and themeable. Free software under the GPL-3.0-or-later
 - No AirDrop and no iCloud Drive sharing.
 - The Intel half of the universal build is compiled but has not been run on an Intel Mac.
 
+[0.2.0]: https://github.com/paraversal/crow/releases/tag/v0.2.0
 [0.1.0]: https://github.com/paraversal/crow/releases/tag/v0.1.0
