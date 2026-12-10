@@ -2836,7 +2836,11 @@ impl SearchView {
         if paths.is_empty() {
             return;
         }
-        let anchor = self.cursor_anchor().unwrap_or_default();
+        // Out of sight: the list's top-left corner, as in a folder.
+        let anchor = self.cursor_anchor().unwrap_or_else(|| {
+            let origin = self.list_bounds.get().map(|bounds| bounds.origin).unwrap_or_default();
+            Bounds::new(origin + gpui::point(px(RESULT_INSET), px(0.)), gpui::size(px(ROW_HEIGHT), px(ROW_HEIGHT)))
+        });
         if !crate::effects::effects(cx).share(window, paths, anchor) {
             crate::operations::message("Share isn't available here", false, cx);
         }

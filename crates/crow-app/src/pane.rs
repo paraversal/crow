@@ -554,6 +554,9 @@ pub struct Pane {
     context_menu_groups: crate::context_menu::Groups,
     /// The open menu's Open With ▸: the files it opens and the apps its lines name.
     context_menu_open_with: Option<(Vec<PathBuf>, crow_macos::OpenWithApps)>,
+    /// Counts right-clicks, so a menu still waiting for Open With's apps doesn't open after
+    /// a later right-click asked for another.
+    context_menu_seq: u64,
     /// The last selection signature announced to plugin hooks, per column.
     plugin_selection: HashMap<usize, u64>,
     /// The focused surface whose plugin scope was last announced.
@@ -740,6 +743,7 @@ impl Pane {
             context_menu_git: None,
             context_menu_groups: crate::context_menu::Groups::NONE,
             context_menu_open_with: None,
+            context_menu_seq: 0,
             plugin_selection: HashMap::new(),
             plugin_scope: None,
             sidebar_walk: false,
@@ -3542,6 +3546,7 @@ impl Pane {
     }
 
     fn open_context_menu(&mut self, kind: MenuKind, window: &mut Window, cx: &mut Context<Self>) {
+        self.context_menu_seq += 1;
         let state = self.menu_state(cx);
         let scope = match (self.mode, self.filtering.is_some()) {
             (ViewMode::List | ViewMode::Icons | ViewMode::Gallery, false) => KeyScope::List,
@@ -3931,9 +3936,8 @@ impl Pane {
         )
     }
 
-    /// The menu closed, with the item at `chosen` picked (an index into its slots), or none.
     /// The items menu with Open With ▸: its apps are read off the main thread first, then the
-    /// menu opens at the right-click that asked for it.
+    /// menu opens at the right-click that asked for it, unless another right-click came since.
     fn open_items_menu_with_apps(
         &mut self,
         mut entries: Vec<crow_macos::ContextMenuEntry>,
@@ -3948,6 +3952,7 @@ impl Pane {
             self.context_menu_git = None;
             return;
         };
+        let seq = self.context_menu_seq;
         let lookup = {
             let targets = targets.clone();
             cx.background_spawn(async move { effects.apps_to_open(&targets) })
@@ -3956,6 +3961,10 @@ impl Pane {
             let apps = lookup.await;
             let receiver = this
                 .update_in(cx, |this, _, cx| {
+                    if this.context_menu_seq != seq {
+                        // A later right-click owns the menu state now.
+                        return None;
+                    }
                     for entry in &mut entries {
                         if let crow_macos::ContextMenuEntry::Submenu { title, lines } = entry
                             && title == "Open With"
@@ -4021,6 +4030,7 @@ impl Pane {
         .detach();
     }
 
+    /// The menu closed, with the item at `chosen` picked (an index into its slots), or none.
     fn context_menu_closed(&mut self, chosen: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(kind) = self.context_menu.take() else { return };
         let slots = crate::context_menu::slots_for(kind, self.context_menu_groups);
@@ -4073,6 +4083,13 @@ impl Pane {
     #[cfg(test)]
     pub fn context_menu_groups(&self) -> crate::context_menu::Groups {
         self.context_menu_groups
+    }
+
+    /// A right-click in the focused folder on row `row` (or empty space), without letting
+    /// background work run, so a test can press twice before a held menu opens.
+    #[cfg(test)]
+    pub fn right_click_row(&mut self, row: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
+        self.context_press(self.focused, row, window, cx);
     }
 
     #[cfg(test)]

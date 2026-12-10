@@ -2294,7 +2294,6 @@ impl CrowWindow {
         cx.notify();
     }
 
-    /// A pinned button: run its command as the folder menu's line does.
     /// A pinned button: Share… shares the selection, its popover at the button; the rest
     /// act on the folder.
     fn run_pinned(

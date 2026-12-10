@@ -23784,3 +23784,34 @@ fn open_with_on_a_folder_says_folders_open_in_crow(cx: &mut TestAppContext) {
     assert_eq!(message.as_deref(), Some("Folders open in Crow"));
     assert!(view.read_with(&cx, |w, _| w.app_chooser_rows()).is_none());
 }
+
+#[gpui::test]
+fn a_second_right_click_before_open_with_is_read_wins(cx: &mut TestAppContext) {
+    use crate::effects::Call;
+    use crow_macos::ContextMenuEntry;
+    let root = fixture("open-with-twice");
+    let (view, mut cx) = open(cx, &root);
+    open_with_script(&mut cx);
+    settle(&view, &mut cx);
+    cx.simulate_keystrokes("down down");
+    assert_eq!(selected_names(&view, &cx), ["notes.txt"], "row 2 is the file");
+    effect_calls(&mut cx);
+    // The file's menu waits for its apps; the folder's (row 1) opens at once. Only the
+    // folder's may show, so its lines map to its own slots.
+    pane(&view, &cx).update_in(&mut cx, |p, window, cx| {
+        p.right_click_row(Some(2), window, cx);
+        p.right_click_row(Some(1), window, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(selected_names(&view, &cx), ["beta"]);
+    let menus: Vec<Vec<ContextMenuEntry>> = effect_calls(&mut cx)
+        .into_iter()
+        .filter_map(|call| match call {
+            Call::ContextMenu(entries) => Some(entries),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(menus.len(), 1, "one menu: {menus:?}");
+    assert!(!menus[0].iter().any(|entry| matches!(entry, ContextMenuEntry::Submenu { .. })), "the folder's menu");
+    assert!(!pane(&view, &cx).read_with(&cx, |p, _| p.context_menu_groups()).open_with);
+}
