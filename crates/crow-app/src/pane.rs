@@ -2386,10 +2386,16 @@ impl Pane {
             // must not select whatever moved into them.
             self.cancel_marquee(cx);
         }
-        if matches!(event, FolderEvent::Loaded | FolderEvent::Changed | FolderEvent::WatcherApplied { .. }) {
-            // A tag change on disk arrives as a change to the item.
-            let dir = folder.read(cx).dir().to_path_buf();
-            crate::row_tags::invalidate_under(&dir, cx);
+        // A tag change on disk arrives as a change to the item: read its dots again.
+        match event {
+            FolderEvent::WatcherApplied { paths } if !paths.is_empty() => {
+                crate::row_tags::invalidate_paths(paths, cx);
+            }
+            FolderEvent::Loaded | FolderEvent::Changed | FolderEvent::WatcherApplied { .. } => {
+                let dir = folder.read(cx).dir().to_path_buf();
+                crate::row_tags::invalidate_under(&dir, cx);
+            }
+            _ => {}
         }
         if matches!(event, FolderEvent::Loaded | FolderEvent::Changed)
             && let Some(service) = cx.try_global::<CloudStatusService>()

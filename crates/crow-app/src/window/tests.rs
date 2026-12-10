@@ -24076,6 +24076,15 @@ fn rows_show_tag_colours_and_follow_a_change_and_its_undo(cx: &mut TestAppContex
     draw_with_tags(&view, &mut cx);
     assert_eq!(colors(&mut cx, "notes.txt"), [] as [u8; 0], "Undo takes the dot away");
     assert_eq!(colors(&mut cx, "beta"), [BLUE], "other rows keep theirs");
+
+    // A reload or watcher batch reads the rows again, drawing the old dots meanwhile:
+    // a row never blinks (or its name reflows) while its tags are read.
+    pane.update(&mut cx, |_, cx| crate::row_tags::invalidate_under(&root, cx));
+    assert_eq!(colors(&mut cx, "beta"), [BLUE], "kept while it is read again");
+    crow_fs::tags::write(&root.join("beta"), &[Tag::new("Red", RED)]).unwrap();
+    pane.update(&mut cx, |_, cx| crate::row_tags::invalidate_paths(&[root.join("beta")], cx));
+    draw_with_tags(&view, &mut cx);
+    assert_eq!(colors(&mut cx, "beta"), [RED], "then replaced by the new read");
 }
 
 #[gpui::test]

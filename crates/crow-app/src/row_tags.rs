@@ -3,8 +3,9 @@
 //! A row's tags live in an extended attribute the bulk listing can't return, so
 //! the rows a pane shows are read here in small batches off the main thread, as
 //! the iCloud status is. Rendering reads the cache and never touches the disk.
-//! A folder reload or a watcher batch forgets that folder's rows; a finished
-//! tag change forgets the items it touched, so their dots follow at once.
+//! A folder reload or a watcher batch reads that folder's rows again; a finished
+//! tag change reads the items it touched again, so their dots follow at once. A
+//! row keeps its dots until the new read is in, so nothing blinks or reflows.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -35,7 +36,9 @@ pub struct RowTags {
     sources: HashMap<CloudSource, (Vec<PathBuf>, Instant)>,
     visible: Vec<PathBuf>,
     in_flight: Vec<PathBuf>,
-    /// Rows forgotten while their read was in flight: that reply is stale.
+    /// Rows to read again, still drawn with their cached colours until then.
+    dirty: HashSet<PathBuf>,
+    /// Rows marked dirty while their read was in flight: that reply is stale.
     stale: HashSet<PathBuf>,
 }
 
@@ -50,6 +53,7 @@ pub fn init(cx: &mut App) {
         sources: HashMap::new(),
         visible: Vec::new(),
         in_flight: Vec::new(),
+        dirty: HashSet::new(),
         stale: HashSet::new(),
     });
     cx.set_global(RowTagService(entity));
@@ -76,6 +80,14 @@ pub fn observe<T>(source: CloudSource, paths: &[PathBuf], cx: &mut Context<T>) {
 pub fn invalidate_under<T>(dir: &Path, cx: &mut Context<T>) {
     if let Some(service) = service(cx) {
         service.update(cx, |this, cx| this.forget(|path| path.starts_with(dir), cx));
+    }
+}
+
+/// The watcher reported changes to `paths`: read those rows again.
+pub fn invalidate_paths<T>(paths: &[PathBuf], cx: &mut Context<T>) {
+    if let Some(service) = service(cx) {
+        let paths: HashSet<&Path> = paths.iter().map(PathBuf::as_path).collect();
+        service.update(cx, |this, cx| this.forget(|path| paths.contains(path), cx));
     }
 }
 
@@ -118,13 +130,11 @@ impl RowTags {
         self.request(cx);
     }
 
+    /// Read the matching rows again. Their cached colours stay drawn until the
+    /// new read replaces them.
     fn forget(&mut self, matches: impl Fn(&Path) -> bool, cx: &mut Context<Self>) {
-        let before = self.cache.len();
-        self.cache.retain(|path, _| !matches(path));
+        self.dirty.extend(self.cache.keys().filter(|path| matches(path)).cloned());
         self.stale.extend(self.in_flight.iter().filter(|path| matches(path)).cloned());
-        if self.cache.len() != before {
-            cx.notify();
-        }
         self.request(cx);
     }
 
@@ -132,8 +142,13 @@ impl RowTags {
         if !self.in_flight.is_empty() {
             return;
         }
-        let batch: Vec<PathBuf> =
-            self.visible.iter().filter(|path| !self.cache.contains_key(*path)).take(BATCH_SIZE).cloned().collect();
+        let batch: Vec<PathBuf> = self
+            .visible
+            .iter()
+            .filter(|path| !self.cache.contains_key(*path) || self.dirty.contains(*path))
+            .take(BATCH_SIZE)
+            .cloned()
+            .collect();
         if batch.is_empty() {
             return;
         }
@@ -161,16 +176,20 @@ impl RowTags {
         let mut changed = false;
         for (path, colors) in read {
             if self.stale.remove(&path) {
+                // Changed again while this read ran: read it once more.
+                self.dirty.insert(path);
                 continue;
             }
-            changed |= !colors.is_empty();
-            self.cache.insert(path, colors);
+            self.dirty.remove(&path);
+            let old = self.cache.insert(path, colors.clone());
+            changed |= old.map_or(!colors.is_empty(), |old| old != colors);
         }
         self.stale.clear();
         if self.cache.len() > MAX_ENTRIES {
             let visible: HashSet<&PathBuf> = self.visible.iter().collect();
             self.cache.retain(|path, _| visible.contains(path));
         }
+        self.dirty.retain(|path| self.cache.contains_key(path) || self.visible.contains(path));
         if changed {
             cx.notify();
         }
