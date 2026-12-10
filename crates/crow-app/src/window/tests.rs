@@ -16256,7 +16256,7 @@ fn context_menu_lines_use_the_menu_bar_names_and_keys(cx: &mut TestAppContext) {
     let (view, mut cx) = open(cx, &root);
     let line = |cx: &mut VisualTestContext, title: &str| {
         let state = MenuState { selected: 1, selected_folders: 0, can_paste: false, ..MenuState::default() };
-        cx.update(|_, cx| entries(MenuKind::Items, state, crate::keys::KeyScope::List, cx))
+        cx.update(|_, cx| entries(MenuKind::Items, state, crate::keys::KeyScope::List, &[], cx))
             .into_iter()
             .find(|entry| matches!(entry, ContextMenuEntry::Item { title: t, .. } if t == title))
             .unwrap_or_else(|| panic!("{title} is in the menu"))
@@ -23063,4 +23063,136 @@ fn the_palettes_quick_look_follows_the_focus_it_opened_from(cx: &mut TestAppCont
     let calls = effect_calls(&mut cx);
     assert!(calls.contains(&Call::ToggleQuickLook(root.join("notes.txt"))), "the pane's selection: {calls:?}");
     assert!(!calls.contains(&Call::ToggleQuickLook(copy)), "{calls:?}");
+}
+
+// ----- Compress (M11 A2) -----
+
+#[gpui::test]
+fn compress_from_the_context_menu_names_the_selection_and_selects_the_archive(cx: &mut TestAppContext) {
+    let root = fixture("compress-menu");
+    let (view, mut cx) = open(cx, &root);
+    settle(&view, &mut cx);
+    cx.simulate_keystrokes("down shift-down");
+    assert_eq!(selected_names(&view, &cx), ["beta", "notes.txt"]);
+    let notes = row_center(&mut cx, "row-notes.txt");
+    right_click(&mut cx, notes);
+    let titles = last_menu_titles(&mut cx);
+    let duplicate = titles.iter().position(|t| t == "Duplicate").expect("Duplicate");
+    assert_eq!(titles[duplicate + 1], "Compress 2 Items", "after Duplicate, naming the count: {titles:?}");
+    choose(&view, &mut cx, CommandId::Compress);
+    settle(&view, &mut cx);
+    assert!(root.join("Archive.zip").exists(), "the archive lands beside the items");
+    assert_eq!(selected_names(&view, &cx), ["Archive.zip"], "and is selected, as a duplicate is");
+    assert_eq!(history(&cx).first().map(|(label, _)| label.as_str()), Some("Compress “beta” and “notes.txt”"));
+}
+
+#[gpui::test]
+fn compress_from_the_palette_ends_with_the_archive_selected(cx: &mut TestAppContext) {
+    let root = fixture("compress-palette");
+    let (view, mut cx) = open(cx, &root);
+    settle(&view, &mut cx);
+    cx.simulate_keystrokes("down down");
+    assert_eq!(selected_names(&view, &cx), ["notes.txt"]);
+    cx.simulate_keystrokes("cmd-k");
+    cx.simulate_input(">compress");
+    cx.simulate_keystrokes("enter");
+    settle(&view, &mut cx);
+    assert!(root.join("notes.txt.zip").exists());
+    assert_eq!(selected_names(&view, &cx), ["notes.txt.zip"]);
+    // Undo trashes the archive.
+    cx.simulate_keystrokes("cmd-z");
+    settle(&view, &mut cx);
+    assert!(!root.join("notes.txt.zip").exists(), "Undo trashed the archive");
+    assert!(root.join("notes.txt").exists());
+}
+
+#[gpui::test]
+fn compress_says_why_with_nothing_selected_or_on_a_read_only_volume(cx: &mut TestAppContext) {
+    let root = fixture("compress-refused");
+    let (view, mut cx) = open(cx, &root);
+    settle(&view, &mut cx);
+    let message = |cx: &VisualTestContext| {
+        cx.read(|cx| cx.global::<Operations>().message.clone().map(|(text, error)| (text.to_string(), error)))
+    };
+    let empty = below_rows(&mut cx, "row-notes.txt");
+    cx.simulate_click(empty, gpui::Modifiers::default());
+    assert!(selected_names(&view, &cx).is_empty(), "{:?}", selected_names(&view, &cx));
+    pane(&view, &cx).update_in(&mut cx, |p, window, cx| p.run_command(CommandId::Compress, window, cx));
+    assert_eq!(message(&cx), Some(("Select the items to compress".to_owned(), false)));
+
+    cx.update(|_, cx| {
+        cx.global_mut::<Ui>().volumes = vec![crow_macos::Volume {
+            name: "Image".into(),
+            path: root.to_path_buf(),
+            total_bytes: 1,
+            free_bytes: 0,
+            ejectable: true,
+            read_only: true,
+        }];
+    });
+    let notes = row_center(&mut cx, "row-notes.txt");
+    right_click(&mut cx, notes);
+    assert!(
+        last_menu_titles(&mut cx).contains(&"Compress “notes.txt” (off)".to_owned()),
+        "one item is named; disabled in the menu on a read-only volume"
+    );
+    pane(&view, &cx).update_in(&mut cx, |p, window, cx| p.run_command(CommandId::Compress, window, cx));
+    settle(&view, &mut cx);
+    assert_eq!(message(&cx), Some(("“Image” is read-only".to_owned(), true)));
+    assert!(!root.join("notes.txt.zip").exists());
+}
+
+/// Holds the archive until `release` is set, reporting progress so a cancel is seen.
+struct HeldArchiver {
+    release: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl crow_fs::ops::Archiver for HeldArchiver {
+    fn archive(
+        &self,
+        _source: &Path,
+        _keep_parent: bool,
+        archive: &Path,
+        progress: &mut dyn FnMut(u64) -> Result<(), crow_fs::ops::OpError>,
+    ) -> Result<(), crow_fs::ops::OpError> {
+        while !self.release.load(std::sync::atomic::Ordering::SeqCst) {
+            progress(0)?;
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        std::fs::write(archive, "zip").map_err(|e| crow_fs::ops::OpError::Io(archive.to_path_buf(), Arc::new(e)))
+    }
+}
+
+#[gpui::test]
+fn a_running_compress_offers_no_pause(cx: &mut TestAppContext) {
+    let root = fixture("compress-pause");
+    let (view, mut cx) = open(cx, &root);
+    settle(&view, &mut cx);
+    let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    cx.update(|_, cx| {
+        cx.global_mut::<Operations>().archiver = Arc::new(HeldArchiver { release: release.clone() });
+    });
+    cx.simulate_keystrokes("down down");
+    pane(&view, &cx).update_in(&mut cx, |p, window, cx| p.run_command(CommandId::Compress, window, cx));
+    let mut running = false;
+    for _ in 0..400 {
+        cx.executor().advance_clock(std::time::Duration::from_millis(20));
+        cx.run_until_parked();
+        let state = cx.read(|cx| {
+            cx.global::<Operations>()
+                .active
+                .as_ref()
+                .map(|active| (active.phase == crate::operations::JobPhase::Running, active.pause_supported))
+        });
+        if let Some((true, pause)) = state {
+            assert!(!pause, "a killed ditto can't resume: no Pause");
+            running = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert!(running, "the compress started");
+    release.store(true, std::sync::atomic::Ordering::SeqCst);
+    settle(&view, &mut cx);
+    assert_eq!(selected_names(&view, &cx), ["notes.txt.zip"]);
 }

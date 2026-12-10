@@ -230,7 +230,8 @@ impl CrowWindow {
                 Request::Trash { paths }
                 | Request::Move { paths, .. }
                 | Request::Copy { paths, .. }
-                | Request::Duplicate { paths } => Some(paths.clone()),
+                | Request::Duplicate { paths }
+                | Request::Compress { paths } => Some(paths.clone()),
                 _ => None,
             }
         {

@@ -101,6 +101,8 @@ actions!(
         NewFolder,
         NewFile,
         Duplicate,
+        /// A ZIP archive of the selection beside it, like Finder's Compress.
+        Compress,
         MoveToTrash,
         DeletePermanently,
         /// ⌘⇧⌫: ask, then permanently empty every Trash folder.

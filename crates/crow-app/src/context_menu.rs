@@ -28,6 +28,7 @@ const ITEMS: &[Slot] = &[
     None,
     Some(CommandId::Rename),
     Some(CommandId::Duplicate),
+    Some(CommandId::Compress),
     Some(CommandId::Copy),
     Some(CommandId::Cut),
     Some(CommandId::Paste),
@@ -108,6 +109,8 @@ pub struct MenuState {
     pub can_keep: bool,
     /// Every iCloud item selected is already kept: the line shows checked.
     pub kept: bool,
+    /// The selection sits on a read-only volume: nothing new can be made beside it.
+    pub read_only: bool,
 }
 
 impl MenuState {
@@ -131,6 +134,7 @@ pub fn enabled(id: CommandId, state: MenuState) -> bool {
         CommandId::DownloadNow => state.can_download,
         CommandId::RemoveDownload => state.can_remove_download,
         CommandId::KeepDownloaded => state.can_keep,
+        CommandId::Compress => state.selected >= 1 && !state.read_only,
         _ => true,
     }
 }
@@ -144,16 +148,36 @@ pub fn title(command: &Command) -> &'static str {
     command.menu.map_or(command.label, |slot| slot.title)
 }
 
-/// The native menu's lines for `kind`.
-pub fn entries(kind: MenuKind, state: MenuState, scope: KeyScope, cx: &App) -> Vec<ContextMenuEntry> {
+/// Compress's line names what it will archive, as Finder's does: "Compress “a.png”"
+/// for one item, "Compress 3 Items" for several. `names` are the selected items'.
+pub fn compress_title(names: &[String]) -> String {
+    match names {
+        [one] => format!("Compress “{}”", crate::style::display_text(one)),
+        _ => format!("Compress {} Items", names.len()),
+    }
+}
+
+/// The native menu's lines for `kind`. `selection` names the selected items, for the
+/// lines whose title names them (Compress).
+pub fn entries(
+    kind: MenuKind,
+    state: MenuState,
+    scope: KeyScope,
+    selection: &[String],
+    cx: &App,
+) -> Vec<ContextMenuEntry> {
     slots_for(kind, state.has_cloud())
         .iter()
         .map(|slot| match slot {
             None => ContextMenuEntry::Separator,
             Some(id) => {
                 let command = command(*id);
+                let title = match id {
+                    CommandId::Compress if !selection.is_empty() => compress_title(selection),
+                    _ => title(command).to_owned(),
+                };
                 ContextMenuEntry::Item {
-                    title: title(command).to_owned(),
+                    title,
                     shortcut: shortcut(command, scope, cx),
                     enabled: enabled(*id, state),
                     checked: *id == CommandId::KeepDownloaded && state.kept,
@@ -335,7 +359,7 @@ pub fn pinnable() -> Vec<Pin> {
 /// The toolbar folder menu: the folder's menu (`Folder`) and a Pin to Toolbar submenu with a
 /// check beside what is pinned. Submenu line `n` is `pinnable()[n]`.
 pub fn toolbar_entries(state: MenuState, pins: &[String], cx: &App) -> Vec<ContextMenuEntry> {
-    let mut entries = entries(MenuKind::Folder, state, KeyScope::List, cx);
+    let mut entries = entries(MenuKind::Folder, state, KeyScope::List, &[], cx);
     entries.push(ContextMenuEntry::Separator);
     entries.push(ContextMenuEntry::Submenu {
         title: "Pin to Toolbar".to_owned(),

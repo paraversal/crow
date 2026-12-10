@@ -318,7 +318,7 @@ impl Places {
             R::NewFolder { parent } | R::NewFile { parent } => (vec![parent.clone()], None),
             R::Rename { path, .. } => (parents(&mut std::iter::once(path)), None),
             R::BatchRename { moves } => (parents(&mut moves.iter().map(|m| &m.source)), None),
-            R::Duplicate { paths } | R::Trash { paths } | R::DeletePermanently { paths } => {
+            R::Duplicate { paths } | R::Trash { paths } | R::DeletePermanently { paths } | R::Compress { paths } => {
                 (parents(&mut paths.iter()), None)
             }
             R::Copy { paths, into } | R::Move { paths, into } => (parents(&mut paths.iter()), Some(into.clone())),
@@ -397,6 +397,8 @@ pub fn pasteboard_paths(cx: &App) -> (Arc<[PathBuf]>, bool) {
 
 pub struct Operations {
     trash: Arc<dyn Trash>,
+    /// Writes Compress's archive (`ditto`); tests swap in one they can hold.
+    pub(crate) archiver: Arc<dyn ops::Archiver>,
     pub(crate) undo_stack: Vec<usize>,
     /// Undone entries, newest last: the reversing record and the log row it undid.
     redo_stack: Vec<(Arc<Record>, usize)>,
@@ -591,6 +593,7 @@ pub fn clear_message(cx: &mut App) {
 pub fn init(cx: &mut App, trash: Arc<dyn Trash>) {
     cx.set_global(Operations {
         trash,
+        archiver: Arc::new(ops::Ditto),
         undo_stack: Vec::new(),
         redo_stack: Vec::new(),
         log: Vec::new(),
@@ -631,9 +634,10 @@ fn plan_paths(plan: &Plan) -> Vec<&Path> {
         Request::BatchRename { moves } => {
             moves.iter().flat_map(|entry| [entry.source.as_path(), entry.target.as_path()]).collect()
         }
-        Request::Duplicate { paths } | Request::Trash { paths } | Request::DeletePermanently { paths } => {
-            paths.iter().map(PathBuf::as_path).collect()
-        }
+        Request::Duplicate { paths }
+        | Request::Trash { paths }
+        | Request::DeletePermanently { paths }
+        | Request::Compress { paths } => paths.iter().map(PathBuf::as_path).collect(),
         Request::Copy { paths, into } | Request::Move { paths, into } => {
             paths.iter().map(PathBuf::as_path).chain(std::iter::once(into.as_path())).collect()
         }
@@ -659,6 +663,7 @@ pub fn running_label(label: &str) -> String {
         "Copy" => "Copying",
         "Move" => "Moving",
         "Duplicate" => "Duplicating",
+        "Compress" => "Compressing",
         "Delete" => "Deleting",
         "Trash" => "Trashing",
         _ => verb,
@@ -671,7 +676,13 @@ pub fn running_label(label: &str) -> String {
 pub use ops::request_label;
 
 fn is_transfer(request: &ops::Request) -> bool {
-    matches!(request, ops::Request::Copy { .. } | ops::Request::Move { .. } | ops::Request::Duplicate { .. })
+    matches!(
+        request,
+        ops::Request::Copy { .. }
+            | ops::Request::Move { .. }
+            | ops::Request::Duplicate { .. }
+            | ops::Request::Compress { .. }
+    )
 }
 
 /// Accept `request` into the session queue. Transfers append in submission
@@ -799,18 +810,19 @@ fn finish_plan(id: RequestId, planned: Result<Plan, ops::OpError>, cx: &mut App)
 }
 
 fn launch_job(id: RequestId, plan: Plan, cx: &mut App) {
-    let (trash, origin, request, total_items, total_bytes) = {
+    let (trash, archiver, origin, request, total_items, total_bytes) = {
         let ops = cx.global::<Operations>();
         let Some(active) = ops.active.as_ref() else { return };
         (
             ops.trash.clone(),
+            ops.archiver.clone(),
             active.origin.clone(),
             active.request.clone(),
             active.progress.total_items,
             active.progress.total_bytes,
         )
     };
-    let options = JobOptions::default();
+    let options = JobOptions { archiver, ..JobOptions::default() };
     // The worker is a plain std thread; its wakeups must not reach GPUI's
     // scheduler (the test scheduler asserts on off-thread scheduling). Drain a
     // std channel from a UI task instead; one timer runs only while a job does.

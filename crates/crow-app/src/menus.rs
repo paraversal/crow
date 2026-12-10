@@ -316,6 +316,7 @@ mod tests {
                 "—",
                 "Rename",
                 "Duplicate",
+                "Compress",
                 "Quick Look",
                 "Move to Trash",
                 "Delete Permanently…",
