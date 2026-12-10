@@ -1339,6 +1339,20 @@ fn run_job(
         Err(Stop::Failed(error)) => (Some(error), control.is_cancelled()),
     };
     record.name_creation(&plan.request);
+    if let Request::SetTags { add, remove, .. } = &plan.request {
+        // Name only the items whose tags changed: the ones Undo puts back.
+        let changed: Vec<PathBuf> = record
+            .steps
+            .iter()
+            .filter_map(|step| match step {
+                Step::Tagged { path, .. } => Some(path.clone()),
+                _ => None,
+            })
+            .collect();
+        if !changed.is_empty() {
+            record.label = super::tags_label(&changed, add, remove);
+        }
+    }
     if kept_source
         && record.steps.iter().any(|step| matches!(step, Step::Created(..)))
         && !record.steps.iter().any(|step| matches!(step, Step::Moved { .. }))

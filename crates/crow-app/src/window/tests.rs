@@ -23997,7 +23997,11 @@ fn the_colour_row_marks_the_selection_and_toggles_a_colour_on_every_item(cx: &mu
     settle(&view, &mut cx);
     assert_eq!(disk_tags(&beta), [("Red".to_owned(), RED)]);
     assert_eq!(disk_tags(&notes), [("Red".to_owned(), RED)]);
-    assert_eq!(history(&cx).first().map(|(label, _)| label.as_str()), Some("Add “Red” to “beta” and “notes.txt”"));
+    assert_eq!(
+        history(&cx).first().map(|(label, _)| label.as_str()),
+        Some("Add “Red” to “notes.txt”"),
+        "beta already had Red: the label names the item that changed"
+    );
 
     // Now both have it: the dot shows a check and takes it off both.
     right_click(&mut cx, at);

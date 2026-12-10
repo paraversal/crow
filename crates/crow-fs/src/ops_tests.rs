@@ -3297,6 +3297,7 @@ fn set_tags_records_only_the_items_it_changed() {
     let out = f.run(set_tags(vec![a.clone(), b.clone()], vec![tag("Red", RED)], vec![]));
     ok(&out);
     assert_eq!(out.record.steps.len(), 1, "a already had Red");
+    assert_eq!(out.record.label, "Add “Red” to “b.txt”", "the label names only the item that changed");
     let out = f.run(set_tags(vec![a.clone(), b.clone()], vec![], vec!["Red"]));
     ok(&out);
     assert_eq!(out.record.label, "Remove “Red” from “a.txt” and “b.txt”");
