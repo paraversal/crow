@@ -5,8 +5,6 @@
 //! case-sensitive, so the direct metadata read, the walker and Spotlight agree
 //! on what "the same tag" means.
 
-use unicode_normalization::UnicodeNormalization;
-
 /// More selected tags than this is a filter nobody can read, and a query with
 /// more AND terms than Spotlight should be asked for.
 pub const MAX_TAGS: usize = 16;
@@ -15,7 +13,7 @@ pub const MAX_TAG_LEN: usize = 128;
 
 /// The comparison form of a tag value. ASCII is unchanged.
 pub fn normalize_tag(value: &str) -> String {
-    if value.is_ascii() { value.to_owned() } else { value.nfd().collect() }
+    crow_fs::tags::normalize(value)
 }
 
 /// Validate one tag value and return its NFD form.

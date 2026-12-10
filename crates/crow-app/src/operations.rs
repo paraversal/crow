@@ -323,7 +323,8 @@ impl Places {
             | R::DeletePermanently { paths }
             | R::Compress { paths }
             | R::MakeAlias { paths }
-            | R::MakeSymlink { paths } => (parents(&mut paths.iter()), None),
+            | R::MakeSymlink { paths }
+            | R::SetTags { paths, .. } => (parents(&mut paths.iter()), None),
             R::Copy { paths, into } | R::Move { paths, into } => (parents(&mut paths.iter()), Some(into.clone())),
         };
         Self { from, into }
@@ -642,7 +643,8 @@ fn plan_paths(plan: &Plan) -> Vec<&Path> {
         | Request::DeletePermanently { paths }
         | Request::Compress { paths }
         | Request::MakeAlias { paths }
-        | Request::MakeSymlink { paths } => paths.iter().map(PathBuf::as_path).collect(),
+        | Request::MakeSymlink { paths }
+        | Request::SetTags { paths, .. } => paths.iter().map(PathBuf::as_path).collect(),
         Request::Copy { paths, into } | Request::Move { paths, into } => {
             paths.iter().map(PathBuf::as_path).chain(std::iter::once(into.as_path())).collect()
         }
@@ -1050,6 +1052,7 @@ fn finish_job(id: RequestId, outcome: Arc<Outcome>, cx: &mut App) {
         });
     }
     crate::plugins::notify_operation_done(cx);
+    crate::row_tags::forget_tagged(&record, cx);
     crate::ui::refresh_volumes(cx);
     start_next(cx);
     cx.refresh_windows();
@@ -1434,8 +1437,10 @@ pub fn undo(index: Option<usize>, cx: &mut App, on_done: impl FnOnce(Vec<PathBuf
                             later.record = Arc::new(updated);
                         }
                     }
-                    ops.redo_stack.push((Arc::new(reversed), index));
+                    let reversed = Arc::new(reversed);
+                    ops.redo_stack.push((reversed.clone(), index));
                     message(label, false, cx);
+                    crate::row_tags::forget_tagged(&reversed, cx);
                     crate::feedback::play(crow_core::motion::Event::Undo, cx);
                     crate::plugins::notify_operation_done(cx);
                     crate::ui::refresh_volumes(cx);
@@ -1446,6 +1451,7 @@ pub fn undo(index: Option<usize>, cx: &mut App, on_done: impl FnOnce(Vec<PathBuf
                     let restored = reversed.results();
                     let renamed = reversed.rename_map();
                     message(text, true, cx);
+                    crate::row_tags::forget_tagged(&reversed, cx);
                     crate::plugins::notify_operation_done(cx);
                     crate::ui::refresh_volumes(cx);
                     on_done(restored, renamed, cx);
@@ -1486,9 +1492,11 @@ pub fn redo(cx: &mut App, on_done: impl FnOnce(Vec<PathBuf>, RenameMap, &mut App
                     let results = redone.results();
                     let renamed = redone.rename_map();
                     ops.redo_stack.pop();
+                    let touched = redone.clone();
                     // The original row comes back as not undone, now holding what the redo did.
                     redo_into_row(ops, original, Record { label: label.clone(), steps: redone.steps }, false);
                     message(format!("Redo {label}"), false, cx);
+                    crate::row_tags::forget_tagged(&touched, cx);
                     crate::feedback::play(crow_core::motion::Event::Undo, cx);
                     crate::plugins::notify_operation_done(cx);
                     crate::ui::refresh_volumes(cx);
@@ -1509,9 +1517,11 @@ pub fn redo(cx: &mut App, on_done: impl FnOnce(Vec<PathBuf>, RenameMap, &mut App
                     let results = redone.results();
                     let renamed = redone.rename_map();
                     let redone_label = part_of_redo(&reversal, &redone);
+                    let touched = redone.clone();
                     redo_into_row(ops, original, Record { label: redone_label, steps: redone.steps }, true);
                     ops.redo_stack.push((Arc::new(rest), original));
                     message(text, true, cx);
+                    crate::row_tags::forget_tagged(&touched, cx);
                     crate::plugins::notify_operation_done(cx);
                     crate::ui::refresh_volumes(cx);
                     on_done(results, renamed, cx);
@@ -1584,7 +1594,7 @@ fn split_partly_undone(
 fn stop_reason(error: &ops::OpError, step: Option<&ops::Step>, reversal: bool) -> String {
     let path = step.and_then(|step| match step {
         ops::Step::Trashed { original, .. } | ops::Step::Restored { original, .. } => Some(original),
-        ops::Step::Created(path, _) | ops::Step::Deleted(path) => Some(path),
+        ops::Step::Created(path, _) | ops::Step::Deleted(path) | ops::Step::Tagged { path, .. } => Some(path),
         ops::Step::Moved { from, to, .. } => Some(if reversal { to } else { from }),
         ops::Step::BatchRenamed { .. } => None,
     });

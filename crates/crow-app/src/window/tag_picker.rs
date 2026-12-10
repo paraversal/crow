@@ -1,7 +1,7 @@
 //! The `/` filter's tag picker: a compact multi-select sheet. Every checked tag
 //! must be present on a row; the name filter still applies on top.
 
-use gpui::{Context, FocusHandle, FontWeight, IntoElement, Role, Toggled, Window, div, prelude::*, px};
+use gpui::{Context, FocusHandle, FontWeight, IntoElement, Role, ScrollHandle, Toggled, Window, div, prelude::*, px};
 
 use crate::actions::{SheetCancel, SheetConfirm};
 use crate::chrome::{self, SheetWidth};
@@ -21,6 +21,8 @@ pub(super) struct TagPicker {
     pub(super) focus: FocusHandle,
     selected: Vec<String>,
     cursor: usize,
+    /// Keeps the cursor's line in view as the arrows move it.
+    scroll: ScrollHandle,
     /// Clear, Cancel and Done, in Tab order.
     pub(super) buttons: [FocusHandle; 3],
 }
@@ -38,6 +40,7 @@ impl CrowWindow {
             focus,
             selected,
             cursor: 0,
+            scroll: ScrollHandle::new(),
             buttons: [cx.focus_handle(), cx.focus_handle(), cx.focus_handle()],
         });
         cx.notify();
@@ -162,8 +165,14 @@ impl CrowWindow {
                             let forward = !event.keystroke.modifiers.shift;
                             chrome::cycle_focus(&picker.buttons, forward, window, cx);
                         }
-                        "up" => picker.cursor = picker.cursor.saturating_sub(1),
-                        "down" => picker.cursor = (picker.cursor + 1).min(limit),
+                        "up" | "down" => {
+                            picker.cursor = if event.keystroke.key == "up" {
+                                picker.cursor.saturating_sub(1)
+                            } else {
+                                (picker.cursor + 1).min(limit)
+                            };
+                            picker.scroll.scroll_to_item(picker.cursor);
+                        }
                         // Space presses a focused button; otherwise it toggles the row under the cursor.
                         "space" if focused.is_some() => {
                             this.press_tag_button(window, cx);
@@ -190,6 +199,7 @@ impl CrowWindow {
                         .aria_label("Finder tags")
                         .max_h(px(218.))
                         .overflow_y_scroll()
+                        .track_scroll(&picker.scroll)
                         .children(empty)
                         .children(options),
                 )

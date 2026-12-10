@@ -11,8 +11,11 @@ use std::cell::Cell;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
-use objc2_app_kit::{NSApplication, NSEvent, NSEventModifierFlags, NSMenu, NSMenuItem, NSView, NSWorkspace};
-use objc2_foundation::{NSInteger, NSSize, NSString};
+use objc2_app_kit::{
+    NSAccessibility, NSAccessibilityGroupRole, NSApplication, NSBezierPath, NSColor, NSEvent, NSEventModifierFlags,
+    NSMenu, NSMenuItem, NSResponder, NSView, NSWorkspace,
+};
+use objc2_foundation::{NSInteger, NSPoint, NSRect, NSSize, NSString};
 use raw_window_handle::HasWindowHandle;
 
 use crate::drag::ns_view;
@@ -45,6 +48,28 @@ pub enum ContextMenuEntry {
         title: String,
         lines: Vec<SubmenuLine>,
     },
+    /// Finder's row of colour-tag dots. Clicking dot `n` reports
+    /// [`submenu_index`]`(entry, n)`, as a submenu line would.
+    ColorRow {
+        dots: Vec<ColorDot>,
+    },
+}
+
+/// How many of the selected items carry one colour tag.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DotState {
+    None,
+    Some,
+    All,
+}
+
+/// One dot of the colour row: its colour (sRGB), the tag's name for VoiceOver,
+/// and how many items carry it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ColorDot {
+    pub rgb: [u8; 3],
+    pub name: String,
+    pub state: DotState,
 }
 
 /// One line of a submenu.
@@ -207,6 +232,9 @@ fn show_at(
                     item.setSubmenu(Some(&sub));
                     item
                 }
+                ContextMenuEntry::ColorRow { dots } => {
+                    color_row_item(mtm, dots, &target, submenu_index(ix, 0) as NSInteger)
+                }
                 ContextMenuEntry::Item { title, shortcut, enabled, checked } => {
                     let key = shortcut.as_ref().map_or_else(String::new, |s| key_equivalent(&s.key));
                     // SAFETY: the selector is implemented by MenuTarget, set as the target below.
@@ -285,5 +313,155 @@ mod tests {
         assert_eq!(key_equivalent("down"), "\u{F701}");
         assert_eq!(key_equivalent("c"), "c");
         assert_eq!(key_equivalent("["), "[");
+    }
+}
+
+// ---- Finder's colour row: a custom view in a menu item. ----
+
+const DOT: f64 = 14.0;
+const DOT_GAP: f64 = 8.0;
+/// Where the first dot starts: the menu's text inset.
+const ROW_INSET: f64 = 20.0;
+const ROW_HEIGHT: f64 = 26.0;
+
+struct ColorRowState {
+    dots: Vec<ColorDot>,
+    target: Retained<MenuTarget>,
+    /// The choice reported for dot 0 (`submenu_index(entry, 0)`).
+    base: NSInteger,
+}
+
+define_class!(
+    // SAFETY: NSView's subclassing requirements are met: drawing and events only, no Drop impl.
+    #[unsafe(super(NSView, NSResponder, NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "CrowTagColorRow"]
+    #[ivars = std::cell::RefCell<Option<ColorRowState>>]
+    struct ColorRowView;
+
+    unsafe impl NSObjectProtocol for ColorRowView {}
+
+    impl ColorRowView {
+        #[unsafe(method(isFlipped))]
+        fn is_flipped(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(drawRect:))]
+        fn draw_rect(&self, _dirty: NSRect) {
+            let state = self.ivars().borrow();
+            let Some(state) = state.as_ref() else { return };
+            for (at, dot) in state.dots.iter().enumerate() {
+                let rect = dot_rect(at);
+                let [r, g, b] = dot.rgb.map(|c| f64::from(c) / 255.0);
+                NSColor::colorWithSRGBRed_green_blue_alpha(r, g, b, 1.0).setFill();
+                NSBezierPath::bezierPathWithOvalInRect(rect).fill();
+                // A white mark inside, as Finder's: a check on all items, a dash on some.
+                let mark = NSBezierPath::bezierPath();
+                let (x, y) = (rect.origin.x, rect.origin.y);
+                match dot.state {
+                    DotState::All => {
+                        mark.moveToPoint(NSPoint::new(x + 4.0, y + 7.5));
+                        mark.lineToPoint(NSPoint::new(x + 6.3, y + 9.8));
+                        mark.lineToPoint(NSPoint::new(x + 10.2, y + 4.6));
+                    }
+                    DotState::Some => {
+                        mark.moveToPoint(NSPoint::new(x + 4.0, y + DOT / 2.0));
+                        mark.lineToPoint(NSPoint::new(x + DOT - 4.0, y + DOT / 2.0));
+                    }
+                    DotState::None => continue,
+                }
+                NSColor::whiteColor().setStroke();
+                mark.setLineWidth(1.8);
+                mark.stroke();
+            }
+        }
+
+        #[unsafe(method(mouseUp:))]
+        fn mouse_up(&self, event: &NSEvent) {
+            let point = self.convertPoint_fromView(event.locationInWindow(), None);
+            let hit = {
+                let state = self.ivars().borrow();
+                state.as_ref().and_then(|state| {
+                    let at = dot_at(point.x, state.dots.len())?;
+                    Some((state.target.clone(), state.base + at as NSInteger))
+                })
+            };
+            let Some((target, choice)) = hit else { return };
+            target.ivars().set(Some(choice));
+            // SAFETY: the item belongs to the menu being tracked, which outlives this call.
+            if let Some(menu) = self.enclosingMenuItem().and_then(|item| unsafe { item.menu() }) {
+                menu.cancelTracking();
+            }
+        }
+
+        #[unsafe(method(acceptsFirstMouse:))]
+        fn accepts_first_mouse(&self, _event: Option<&NSEvent>) -> bool {
+            true
+        }
+    }
+);
+
+/// Dot `at`'s rectangle in the row (flipped: y grows down).
+fn dot_rect(at: usize) -> NSRect {
+    let x = ROW_INSET + at as f64 * (DOT + DOT_GAP);
+    NSRect::new(NSPoint::new(x, (ROW_HEIGHT - DOT) / 2.0), NSSize::new(DOT, DOT))
+}
+
+/// The dot under `x`, counting the gap around a dot as its own (an easier target).
+fn dot_at(x: f64, dots: usize) -> Option<usize> {
+    let from = x - ROW_INSET + DOT_GAP / 2.0;
+    if from < 0.0 {
+        return None;
+    }
+    let at = (from / (DOT + DOT_GAP)) as usize;
+    (at < dots).then_some(at)
+}
+
+fn color_row_item(
+    mtm: MainThreadMarker,
+    dots: &[ColorDot],
+    target: &Retained<MenuTarget>,
+    base: NSInteger,
+) -> Retained<NSMenuItem> {
+    let width = ROW_INSET * 2.0 + dots.len() as f64 * (DOT + DOT_GAP);
+    let view = ColorRowView::alloc(mtm).set_ivars(std::cell::RefCell::new(Some(ColorRowState {
+        dots: dots.to_vec(),
+        target: target.clone(),
+        base,
+    })));
+    // SAFETY: NSView's designated initializer.
+    let view: Retained<ColorRowView> = unsafe {
+        msg_send![super(view), initWithFrame: NSRect::new(NSPoint::new(0., 0.), NSSize::new(width, ROW_HEIGHT))]
+    };
+    // VoiceOver reads the row as one group naming the colours and which are set;
+    // Tags… just below is the keyboard and VoiceOver route to the same change.
+    let described: Vec<String> = dots
+        .iter()
+        .map(|dot| match dot.state {
+            DotState::All => format!("{} (on)", dot.name),
+            DotState::Some => format!("{} (some)", dot.name),
+            DotState::None => dot.name.clone(),
+        })
+        .collect();
+    view.setAccessibilityElement(true);
+    view.setAccessibilityRole(Some(unsafe { NSAccessibilityGroupRole }));
+    view.setAccessibilityLabel(Some(&NSString::from_str(&format!("Tag colours: {}", described.join(", ")))));
+    let item = NSMenuItem::new(mtm);
+    item.setView(Some(&view));
+    item
+}
+
+#[cfg(test)]
+mod color_row_tests {
+    use super::*;
+
+    #[test]
+    fn a_click_lands_on_the_nearest_dot() {
+        assert_eq!(dot_at(ROW_INSET + 1.0, 7), Some(0));
+        assert_eq!(dot_at(ROW_INSET - 3.0, 7), Some(0), "the gap before the first dot counts");
+        assert_eq!(dot_at(ROW_INSET - 6.0, 7), None);
+        assert_eq!(dot_at(ROW_INSET + (DOT + DOT_GAP) * 6.0 + DOT / 2.0, 7), Some(6));
+        assert_eq!(dot_at(ROW_INSET + (DOT + DOT_GAP) * 7.0, 7), None);
     }
 }

@@ -723,7 +723,8 @@ fn render_rows(
                 crow_fs::human_size(entry.size)
             };
             let date = crate::style::format_time_short(entry.modified);
-            let name_room = crate::cloud_status::name_room(cloud, name_room);
+            let tag_colors: std::sync::Arc<[u8]> = crate::row_tags::colors(&entry.path, cx).into();
+            let name_room = crate::row_tags::name_room(&tag_colors, crate::cloud_status::name_room(cloud, name_room));
             let name = crate::style::truncate_middle_parts(&entry.name, name_room, font_size, window);
             let name_ranges = ranges.get(&ix).map(|range| crate::style::map_range(&name, range.clone()));
             let dim = crate::style::content_opacity(entry.hidden, false);
@@ -880,6 +881,7 @@ fn render_rows(
                                         None => label,
                                     }
                                 })
+                                .children(crate::row_tags::dots(&tag_colors, &theme))
                                 .children(crate::cloud_status::badge(cloud, &theme)),
                         )
                         .child(

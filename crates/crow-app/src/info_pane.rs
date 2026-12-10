@@ -199,6 +199,8 @@ pub struct LoadedInfo {
 
 pub enum InfoPaneEvent {
     Navigate(PathBuf),
+    /// The Tags row: open Tags… for the items shown.
+    EditTags,
 }
 
 impl EventEmitter<InfoPaneEvent> for InfoPane {}
@@ -839,11 +841,7 @@ fn single_body(
     if added.is_some() {
         body = body.child(field("Added", div().child(format_time(added)), theme));
     }
-    body = body.child(field(
-        "Tags",
-        div().when(tags_muted, |d| d.text_color(color(theme.role("fg-muted")))).child(tags),
-        theme,
-    ));
+    body = body.child(field("Tags", tags_value(tags, tags_muted, theme, cx), theme));
     body = body
         .child(field("Permissions", div().font_family("Menlo").child(mode), theme))
         .child(field("Owner", div().child(owner), theme))
@@ -886,11 +884,23 @@ fn many_body(
         .child(field("Kind", div().child(kind), theme))
         .child(field("Size", div().child(size), theme))
         .child(field("Where", where_value, theme))
-        .child(field(
-            "Tags",
-            div().when(tags_muted, |d| d.text_color(color(theme.role("fg-muted")))).child(tags),
-            theme,
-        ))
+        .child(field("Tags", tags_value(tags, tags_muted, theme, cx), theme))
+}
+
+/// The Tags value: a button that opens Tags… for the items shown.
+fn tags_value(tags: String, muted: bool, theme: &Theme, cx: &mut Context<InfoPane>) -> AnyElement {
+    div()
+        .id("info-tags")
+        .debug_selector(|| "info-tags".into())
+        .role(Role::Button)
+        .aria_label(format!("Tags: {tags}. Edit Tags…"))
+        .cursor_pointer()
+        // The accent colour, as the Where button: the Info tab's one colour for "click me".
+        .text_color(color(theme.role(if muted { "fg-muted" } else { "accent" })))
+        .hover(|style| style.underline())
+        .on_click(cx.listener(|_, _, _, cx| cx.emit(InfoPaneEvent::EditTags)))
+        .child(tags)
+        .into_any_element()
 }
 
 /// A file's size: the listing's value, except for a symlink, whose target's size

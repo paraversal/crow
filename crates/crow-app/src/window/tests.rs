@@ -4839,8 +4839,37 @@ fn sidebar_tag_and_saved_query_rows_keep_their_glyphs_under_a_generic_folder_pac
         (0..20).filter(|i| cx.debug_bounds(Box::leak(format!("sidebar-{name}-{i}").into_boxed_str())).is_some()).count()
     };
     assert_eq!(count("pack-icon"), 1, "only the favorite takes the pack's generic folder");
-    assert_eq!(count("line-icon"), 1, "the pinned tag keeps its tag glyph");
+    assert_eq!(count("tag-dot"), 1, "the pinned tag keeps its colour dot");
     assert_eq!(count("folder-icon"), 1, "the saved query keeps its own glyph");
+}
+
+#[gpui::test]
+fn sidebar_tags_draw_finder_dots_in_the_icon_slot(cx: &mut TestAppContext) {
+    let root = fixture("sidebar-tag-dots");
+    let (view, mut cx) = open(cx, &root);
+    write_config(
+        &view,
+        &mut cx,
+        "sidebar.toml",
+        &format!(
+            "pinned_tags = [\"Red\", \"Work\"]\n[[group]]\nname = \"Favorites\"\nitems = [{{ path = \"{}\" }}]\n[recent]\nshow = false\n[sections]\norder = [\"tags\"]\n",
+            root.display()
+        ),
+    );
+    settle(&view, &mut cx);
+    let found = |cx: &mut VisualTestContext, name: &str| -> Vec<gpui::Bounds<gpui::Pixels>> {
+        (0..20).filter_map(|i| cx.debug_bounds(Box::leak(format!("sidebar-{name}-{i}").into_boxed_str()))).collect()
+    };
+    let dots = found(&mut cx, "tag-dot");
+    assert_eq!(dots.len(), 2, "Red (filled) and Work (hollow, no colour) each draw a dot");
+    let favorite = found(&mut cx, "folder-icon")
+        .into_iter()
+        .chain(found(&mut cx, "line-icon"))
+        .chain(found(&mut cx, "native-icon"))
+        .next()
+        .expect("the favorite's icon");
+    assert_eq!(dots[0].left(), favorite.left(), "the dot sits in the icon slot: names stay aligned");
+    assert_eq!(dots[0].size.width, favorite.size.width);
 }
 
 #[gpui::test]
@@ -4965,6 +4994,18 @@ fn last_menu_titles(cx: &mut VisualTestContext) -> Vec<String> {
                     })
                     .collect();
                 format!("{title} ▸ {}", lines.join(" | "))
+            }
+            // "● Red ✓ · Orange –": a check where every item has the colour, a dash where some do.
+            ContextMenuEntry::ColorRow { dots } => {
+                let dots: Vec<_> = dots
+                    .into_iter()
+                    .map(|dot| match dot.state {
+                        crow_macos::DotState::All => format!("{} ✓", dot.name),
+                        crow_macos::DotState::Some => format!("{} –", dot.name),
+                        crow_macos::DotState::None => dot.name,
+                    })
+                    .collect();
+                format!("● {}", dots.join(" · "))
             }
         })
         .collect()
@@ -7114,7 +7155,18 @@ fn search_result_menu_lists_its_items_and_runs_them(cx: &mut TestAppContext) {
         .collect();
     assert_eq!(
         titles,
-        ["Open", "Reveal in Folder", "Quick Look", "Show Info", "Copy", "Cut", "Copy Path", "Share…", "Move to Trash"]
+        [
+            "Open",
+            "Reveal in Folder",
+            "Quick Look",
+            "Show Info",
+            "Copy",
+            "Cut",
+            "Copy Path",
+            "Share…",
+            "Tags…",
+            "Move to Trash"
+        ]
     );
     let copy_path = entries
         .iter()
@@ -23814,4 +23866,312 @@ fn a_second_right_click_before_open_with_is_read_wins(cx: &mut TestAppContext) {
     assert_eq!(menus.len(), 1, "one menu: {menus:?}");
     assert!(!menus[0].iter().any(|entry| matches!(entry, ContextMenuEntry::Submenu { .. })), "the folder's menu");
     assert!(!pane(&view, &cx).read_with(&cx, |p, _| p.context_menu_groups()).open_with);
+}
+
+// ----- Tags… (M12 A2) -----
+
+fn disk_tags(path: &Path) -> Vec<(String, u8)> {
+    crow_fs::tags::read(path).unwrap().into_iter().map(|tag| (tag.name, tag.color)).collect()
+}
+
+#[gpui::test]
+fn tags_sheet_adds_a_typed_tag_and_a_colour_tag_as_one_undo_step(cx: &mut TestAppContext) {
+    let root = fixture("tags-sheet");
+    let (view, mut cx) = open(cx, &root);
+    settle(&view, &mut cx);
+    cx.simulate_keystrokes("down down");
+    assert_eq!(selected_names(&view, &cx), ["notes.txt"]);
+    cx.simulate_keystrokes("cmd-k");
+    cx.simulate_input(">tags");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    let lines = view.read_with(&cx, |w, _| w.tag_editor_lines()).expect("the sheet is open");
+    assert_eq!(lines[0], "> [ ] Red", "the colour tags are offered: {lines:?}");
+    let found = violations(&view, &mut cx);
+    assert!(found.is_empty(), "{found:?}");
+    // Type a new tag; Return adds it as a checked line.
+    cx.simulate_input("Project X");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    let lines = view.read_with(&cx, |w, _| w.tag_editor_lines()).expect("still open");
+    assert_eq!(lines.last().map(String::as_str), Some("> [x] Project X"), "{lines:?}");
+    // Into the list, tick Red with Space.
+    cx.simulate_keystrokes("down");
+    cx.run_until_parked();
+    let lines = view.read_with(&cx, |w, _| w.tag_editor_lines()).unwrap();
+    let red = lines.iter().position(|line| line.ends_with("Red")).unwrap();
+    for _ in 0..lines.iter().position(|line| line.starts_with("> ")).unwrap().saturating_sub(red) {
+        cx.simulate_keystrokes("up");
+    }
+    cx.simulate_keystrokes("space");
+    cx.run_until_parked();
+    let lines = view.read_with(&cx, |w, _| w.tag_editor_lines()).unwrap();
+    assert!(lines.contains(&"> [x] Red".to_owned()), "{lines:?}");
+    cx.simulate_keystrokes("enter");
+    settle(&view, &mut cx);
+    assert!(view.read_with(&cx, |w, _| w.tag_editor_lines()).is_none(), "closed");
+    let notes = root.join("notes.txt");
+    assert_eq!(disk_tags(&notes), [("Red".to_owned(), 6), ("Project X".to_owned(), 0)], "in the sheet's order");
+    assert_eq!(history(&cx).first().map(|(label, _)| label.as_str()), Some("Add “Red” and “Project X” to “notes.txt”"));
+    assert!(cx.read(|cx| cx.global::<Ui>().tags.all().contains(&"Project X".to_owned())), "listed in the sidebar now");
+    assert_eq!(selected_names(&view, &cx), ["notes.txt"], "the selection stays");
+    cx.simulate_keystrokes("cmd-z");
+    settle(&view, &mut cx);
+    assert_eq!(disk_tags(&notes), [], "one Undo removes both");
+}
+
+#[gpui::test]
+fn tags_sheet_shows_mixed_tags_and_removes_one_from_every_item(cx: &mut TestAppContext) {
+    use crow_fs::tags::{Tag, write};
+    let root = fixture("tags-mixed");
+    write(&root.join("beta"), &[Tag::new("Work", 4), Tag::new("Home", 0)]).unwrap();
+    write(&root.join("notes.txt"), &[Tag::new("Work", 4)]).unwrap();
+    let (view, mut cx) = open(cx, &root);
+    settle(&view, &mut cx);
+    cx.simulate_keystrokes("down shift-down");
+    assert_eq!(selected_names(&view, &cx), ["beta", "notes.txt"]);
+    pane(&view, &cx).update_in(&mut cx, |p, window, cx| p.run_command(CommandId::EditTags, window, cx));
+    cx.run_until_parked();
+    let lines = view.read_with(&cx, |w, _| w.tag_editor_lines()).expect("open");
+    assert_eq!(&lines[..2], ["> [x] Work", "[-] Home"], "{lines:?}");
+    // Work: all → none; Home: mixed → all → none → mixed (left as is).
+    cx.simulate_keystrokes("down space");
+    cx.run_until_parked();
+    assert_eq!(view.read_with(&cx, |w, _| w.tag_editor_lines()).unwrap()[0], "> [ ] Work");
+    cx.simulate_keystrokes("down space space space");
+    cx.run_until_parked();
+    assert_eq!(view.read_with(&cx, |w, _| w.tag_editor_lines()).unwrap()[1], "> [-] Home");
+    cx.simulate_keystrokes("enter");
+    settle(&view, &mut cx);
+    assert_eq!(disk_tags(&root.join("beta")), [("Home".to_owned(), 0)]);
+    assert_eq!(disk_tags(&root.join("notes.txt")), []);
+    assert_eq!(
+        history(&cx).first().map(|(label, _)| label.as_str()),
+        Some("Remove “Work” from “beta” and “notes.txt”")
+    );
+}
+
+#[gpui::test]
+fn escape_closes_tags_without_changing_anything(cx: &mut TestAppContext) {
+    let root = fixture("tags-escape");
+    let (view, mut cx) = open(cx, &root);
+    settle(&view, &mut cx);
+    cx.simulate_keystrokes("down down");
+    pane(&view, &cx).update_in(&mut cx, |p, window, cx| p.run_command(CommandId::EditTags, window, cx));
+    cx.run_until_parked();
+    cx.simulate_input("Nope");
+    cx.simulate_keystrokes("enter down space escape");
+    settle(&view, &mut cx);
+    assert!(view.read_with(&cx, |w, _| w.tag_editor_lines()).is_none());
+    assert_eq!(disk_tags(&root.join("notes.txt")), []);
+    assert!(history(&cx).is_empty(), "{:?}", history(&cx));
+    let found = violations(&view, &mut cx);
+    assert!(found.is_empty(), "focus is back on the list: {found:?}");
+}
+
+#[gpui::test]
+fn tags_with_nothing_selected_says_so(cx: &mut TestAppContext) {
+    let root = fixture("tags-nothing");
+    let (view, mut cx) = open(cx, &root);
+    settle(&view, &mut cx);
+    let empty = below_rows(&mut cx, "row-notes.txt");
+    cx.simulate_click(empty, gpui::Modifiers::default());
+    pane(&view, &cx).update_in(&mut cx, |p, window, cx| p.run_command(CommandId::EditTags, window, cx));
+    cx.run_until_parked();
+    let message = cx.read(|cx| cx.global::<Operations>().message.clone().map(|(text, _)| text.to_string()));
+    assert_eq!(message.as_deref(), Some("Select the items to tag"));
+    assert!(view.read_with(&cx, |w, _| w.tag_editor_lines()).is_none());
+}
+
+#[gpui::test]
+fn the_info_tags_row_opens_tags_for_the_selection(cx: &mut TestAppContext) {
+    let root = fixture("tags-info");
+    let (view, mut cx) = open(cx, &root);
+    settle(&view, &mut cx);
+    cx.simulate_keystrokes("down down");
+    assert_eq!(selected_names(&view, &cx), ["notes.txt"]);
+    cx.simulate_keystrokes("cmd-i");
+    settle(&view, &mut cx);
+    let tags = cx.debug_bounds("info-tags").expect("the Tags row is a button");
+    cx.simulate_click(tags.center(), Default::default());
+    cx.run_until_parked();
+    let lines = view.read_with(&cx, |w, _| w.tag_editor_lines()).expect("Tags… opened");
+    assert!(lines.iter().any(|line| line.ends_with("Red")), "{lines:?}");
+    cx.simulate_keystrokes("escape");
+    settle(&view, &mut cx);
+}
+
+#[gpui::test]
+fn the_colour_row_marks_the_selection_and_toggles_a_colour_on_every_item(cx: &mut TestAppContext) {
+    use crow_fs::tags::{RED, Tag};
+    let root = fixture("tags-color-row");
+    let (beta, notes) = (root.join("beta"), root.join("notes.txt"));
+    crow_fs::tags::write(&beta, &[Tag::new("Red", RED)]).unwrap();
+    let (view, mut cx) = open(cx, &root);
+    settle(&view, &mut cx);
+    cx.simulate_keystrokes("down shift-down");
+    assert_eq!(selected_names(&view, &cx), ["beta", "notes.txt"]);
+    let at = row_center(&mut cx, "row-beta");
+    right_click(&mut cx, at);
+    let titles = last_menu_titles(&mut cx);
+    let row = titles.iter().position(|line| line.starts_with('●')).expect("the colour row");
+    assert_eq!(titles[row], "● Red – · Orange · Yellow · Green · Blue · Purple · Gray", "one of two is Red");
+    assert_eq!(titles.get(row + 1).map(String::as_str), Some("Tags…"), "Tags… follows, as in Finder");
+    assert_eq!(titles.last().map(String::as_str), Some("Tags…"), "both at the end of the menu");
+
+    // Red's dot: some have it, so it goes on both.
+    let red = crow_macos::submenu_index(row, 0);
+    let pane = pane(&view, &cx);
+    pane.update_in(&mut cx, |p, window, cx| p.choose_context_item(Some(red), window, cx));
+    settle(&view, &mut cx);
+    assert_eq!(disk_tags(&beta), [("Red".to_owned(), RED)]);
+    assert_eq!(disk_tags(&notes), [("Red".to_owned(), RED)]);
+    assert_eq!(
+        history(&cx).first().map(|(label, _)| label.as_str()),
+        Some("Add “Red” to “notes.txt”"),
+        "beta already had Red: the label names the item that changed"
+    );
+
+    // Now both have it: the dot shows a check and takes it off both.
+    right_click(&mut cx, at);
+    let titles = last_menu_titles(&mut cx);
+    assert!(titles[row].starts_with("● Red ✓ ·"), "{}", titles[row]);
+    pane.update_in(&mut cx, |p, window, cx| p.choose_context_item(Some(red), window, cx));
+    settle(&view, &mut cx);
+    assert_eq!(disk_tags(&beta), []);
+    assert_eq!(disk_tags(&notes), []);
+    cx.simulate_keystrokes("cmd-z");
+    settle(&view, &mut cx);
+    assert_eq!(disk_tags(&beta), [("Red".to_owned(), RED)], "one Undo puts Red back on both");
+    assert_eq!(disk_tags(&notes), [("Red".to_owned(), RED)]);
+}
+
+#[gpui::test]
+fn tags_from_a_search_result_menu_edits_the_result(cx: &mut TestAppContext) {
+    let root = fixture("search-tags");
+    let (view, mut cx) = open(cx, &root);
+    cx.simulate_keystrokes("down");
+    cx.simulate_keystrokes("cmd-f");
+    cx.simulate_input("notes");
+    wait_for_search(&view, &mut cx);
+    let search = view.read_with(&cx, |w, _| w.search.clone()).expect("search open");
+    let path = search.read_with(&cx, |s, _| s.result_paths()[0].clone());
+    let at = row_center(&mut cx, "search-row-0");
+    right_click(&mut cx, at);
+    cx.run_until_parked();
+    let ix = crate::context_menu::search_slots(false)
+        .position(|slot| slot.is_some_and(|(id, _)| id == CommandId::EditTags))
+        .expect("Tags… is in the menu");
+    search.update_in(&mut cx, |search, window, cx| search.choose_menu_item(Some(ix), window, cx));
+    cx.run_until_parked();
+    assert_eq!(view.read_with(&cx, |w, _| w.tag_editor_paths()), Some(vec![path]), "the result, not the folder's row");
+}
+
+/// Draw, let the row-tag reads land, and draw again.
+fn draw_with_tags(view: &Entity<CrowWindow>, cx: &mut VisualTestContext) {
+    for _ in 0..3 {
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        settle(view, cx);
+    }
+}
+
+#[gpui::test]
+fn rows_show_tag_colours_and_follow_a_change_and_its_undo(cx: &mut TestAppContext) {
+    use crow_fs::tags::{BLUE, RED, Tag};
+    let root = fixture("row-tag-dots");
+    crow_fs::tags::write(&root.join("beta"), &[Tag::new("Work", BLUE)]).unwrap();
+    let (view, mut cx) = open(cx, &root);
+    draw_with_tags(&view, &mut cx);
+    let colors = |cx: &mut VisualTestContext, name: &str| {
+        let path = root.join(name);
+        cx.read(|cx| crate::row_tags::colors(&path, cx).to_vec())
+    };
+    assert_eq!(colors(&mut cx, "beta"), [BLUE], "read for the row on screen");
+    assert!(cx.debug_bounds("row-tag-dots").is_some(), "beta's row draws its dot");
+    assert_eq!(colors(&mut cx, "notes.txt"), [] as [u8; 0]);
+
+    // Red on notes.txt through the colour row: its dot follows without a reload.
+    cx.simulate_keystrokes("down down");
+    let at = row_center(&mut cx, "row-notes.txt");
+    right_click(&mut cx, at);
+    let titles = last_menu_titles(&mut cx);
+    let row = titles.iter().position(|line| line.starts_with('●')).expect("the colour row");
+    let pane = pane(&view, &cx);
+    pane.update_in(&mut cx, |p, window, cx| p.choose_context_item(Some(crow_macos::submenu_index(row, 0)), window, cx));
+    settle(&view, &mut cx);
+    draw_with_tags(&view, &mut cx);
+    assert_eq!(colors(&mut cx, "notes.txt"), [RED]);
+
+    cx.simulate_keystrokes("cmd-z");
+    settle(&view, &mut cx);
+    draw_with_tags(&view, &mut cx);
+    assert_eq!(colors(&mut cx, "notes.txt"), [] as [u8; 0], "Undo takes the dot away");
+    assert_eq!(colors(&mut cx, "beta"), [BLUE], "other rows keep theirs");
+
+    // A reload or watcher batch reads the rows again, drawing the old dots meanwhile:
+    // a row never blinks (or its name reflows) while its tags are read.
+    pane.update(&mut cx, |_, cx| crate::row_tags::invalidate_under(&root, cx));
+    assert_eq!(colors(&mut cx, "beta"), [BLUE], "kept while it is read again");
+    crow_fs::tags::write(&root.join("beta"), &[Tag::new("Red", RED)]).unwrap();
+    pane.update(&mut cx, |_, cx| crate::row_tags::invalidate_paths(&[root.join("beta")], cx));
+    draw_with_tags(&view, &mut cx);
+    assert_eq!(colors(&mut cx, "beta"), [RED], "then replaced by the new read");
+}
+
+#[gpui::test]
+fn tags_sheet_keeps_the_cursor_line_in_view(cx: &mut TestAppContext) {
+    use crow_fs::tags::Tag;
+    let root = fixture("tags-scroll");
+    let many: Vec<Tag> = (0..12).map(|i| Tag::new(format!("Project {i:02}"), 0)).collect();
+    crow_fs::tags::write(&root.join("notes.txt"), &many).unwrap();
+    let (view, mut cx) = open(cx, &root);
+    cx.simulate_keystrokes("down down");
+    assert_eq!(selected_names(&view, &cx), ["notes.txt"]);
+    pane(&view, &cx).update_in(&mut cx, |p, window, cx| p.run_command(CommandId::EditTags, window, cx));
+    cx.run_until_parked();
+    let count = view.read_with(&cx, |w, _| w.tag_editor_lines()).expect("open").len();
+    assert!(count > 12, "more lines than the list shows at once");
+    cx.simulate_keystrokes("down");
+    for _ in 1..count {
+        cx.simulate_keystrokes("down");
+    }
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+    let last = cx.debug_bounds(format!("tag-line-{}", count - 1).leak()).expect("the last line is drawn");
+    let buttons = cx.debug_bounds("tag-editor-cancel").expect("Cancel");
+    assert!(last.bottom() <= buttons.top(), "the cursor's line is scrolled into view: {last:?} vs {buttons:?}");
+}
+
+#[gpui::test]
+fn tags_sheet_moves_with_vim_keys_and_tab_reaches_cancel(cx: &mut TestAppContext) {
+    let root = fixture("tags-vim");
+    let (view, mut cx) = open(cx, &root);
+    write_config(&view, &mut cx, "settings.toml", "keymap = \"vim\"\n");
+    settle(&view, &mut cx);
+    cx.simulate_keystrokes("j j");
+    assert_eq!(selected_names(&view, &cx), ["notes.txt"]);
+    pane(&view, &cx).update_in(&mut cx, |p, window, cx| p.run_command(CommandId::EditTags, window, cx));
+    cx.run_until_parked();
+    let cursor = |cx: &mut VisualTestContext| {
+        let lines = view.read_with(cx, |w, _| w.tag_editor_lines()).expect("open");
+        lines.iter().position(|line| line.starts_with("> ")).expect("a cursor line")
+    };
+    // Down leaves the field for the list; j and k move there, Space ticks.
+    cx.simulate_keystrokes("down");
+    let first = cursor(&mut cx);
+    cx.simulate_keystrokes("j");
+    assert_eq!(cursor(&mut cx), first + 1, "j moves down");
+    cx.simulate_keystrokes("k");
+    assert_eq!(cursor(&mut cx), first, "k moves up");
+    cx.simulate_keystrokes("space");
+    let lines = view.read_with(&cx, |w, _| w.tag_editor_lines()).unwrap();
+    assert!(lines[first].starts_with("> [x]"), "{lines:?}");
+    // Tab goes on to Cancel: Return there closes and writes nothing.
+    cx.simulate_keystrokes("tab enter");
+    settle(&view, &mut cx);
+    assert!(view.read_with(&cx, |w, _| w.tag_editor_lines()).is_none(), "closed");
+    assert_eq!(disk_tags(&root.join("notes.txt")), []);
 }

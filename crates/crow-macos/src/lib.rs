@@ -13,6 +13,7 @@ mod fonts;
 mod fsevents;
 mod icons;
 mod input_diag;
+mod labels;
 mod metadata;
 mod names;
 mod open_with;
@@ -30,8 +31,8 @@ pub use cloud::{
     start_download as cloud_start_download, status as cloud_status, status_batch as cloud_status_batch,
 };
 pub use context_menu::{
-    ContextMenuEntry, MenuAnchor, MenuShortcut, SUBMENU_BASE, SUBMENU_STRIDE, SubmenuLine, capture_menu_anchor,
-    show_context_menu, submenu_choice, submenu_index,
+    ColorDot, ContextMenuEntry, DotState, MenuAnchor, MenuShortcut, SUBMENU_BASE, SUBMENU_STRIDE, SubmenuLine,
+    capture_menu_anchor, show_context_menu, submenu_choice, submenu_index,
 };
 pub use drag::{ComboDrag, begin_drag, drop_is_premature, remember_mouse_down};
 pub use files::{SystemTrash, open_path, pasteboard_change_count, read_file_urls, write_file_urls};
@@ -39,6 +40,7 @@ pub use fonts::available_font_families;
 pub use fsevents::{Event, EventFlags, FsEvents, current_event_id, volume_uuid, watch, watch_under};
 pub use icons::{icon_png, symbol_png, type_icon_png};
 pub use input_diag::{InputSnapshot, input_snapshot};
+pub use labels::file_labels;
 pub use metadata::{
     Permissions, kind_name, package_type, permissions, tags, tags_checked, thumbnail_png, type_identifiers,
 };

@@ -18,6 +18,7 @@
 
 use crate::listing::read_package_path;
 use crate::packages::cached_extension;
+use crate::tags::Tag;
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fmt;
@@ -101,6 +102,13 @@ pub enum Request {
     /// A symbolic link beside each item ("a.txt symlink") holding its absolute path.
     MakeSymlink {
         paths: Arc<[PathBuf]>,
+    },
+    /// Add and remove Finder tags on each item (the item itself, never a link's
+    /// target). `remove` names compare by [`crate::tags::normalize`].
+    SetTags {
+        paths: Arc<[PathBuf]>,
+        add: Arc<[Tag]>,
+        remove: Arc<[String]>,
     },
 }
 
@@ -257,6 +265,9 @@ pub enum Step {
     },
     /// A batch rename committed as a group. Undo stages the inverse graph.
     BatchRenamed { moves: Vec<BatchRenameEntry> },
+    /// An item's tags changed from `before` to `after`. Undo writes `before` back
+    /// only while the path holds the same object and its tags are still `after`.
+    Tagged { path: PathBuf, before: Vec<Tag>, after: Vec<Tag>, identity: Option<FileIdentity> },
 }
 
 /// One item a record is about, for the History row's open body.
@@ -339,7 +350,7 @@ impl Record {
                 Step::Created(_, identity) => Some((false, identity.clone())),
                 Step::Moved { identity, .. } | Step::Restored { identity, .. } => Some((false, identity.clone())),
                 Step::Trashed { identity, .. } => Some((true, identity.clone())),
-                Step::Deleted(_) | Step::BatchRenamed { .. } => None,
+                Step::Deleted(_) | Step::BatchRenamed { .. } | Step::Tagged { .. } => None,
             })
             .partition(|(trashed, _)| *trashed);
         // A replaced item in the Trash is not what the row is about.
@@ -404,6 +415,14 @@ impl Record {
                     replaced: false,
                     identity: Some(entry.identity.clone()),
                 })),
+                Step::Tagged { path, identity, .. } => items.push(RecordItem {
+                    was: Some(path.clone()),
+                    now: Some(path.clone()),
+                    was_in_trash: false,
+                    in_trash: false,
+                    replaced: false,
+                    identity: identity.clone(),
+                }),
                 Step::Deleted(path) => items.push(RecordItem {
                     was: Some(path.clone()),
                     now: None,
@@ -471,7 +490,7 @@ impl Record {
                         return Some(None);
                     }
                 }
-                Step::Created(..) => {}
+                Step::Created(..) | Step::Tagged { .. } => {}
             }
         }
         None
@@ -541,6 +560,15 @@ impl Record {
                     Step::Restored { original, trashed, identity } => {
                         let (original, moved) = walk(original, false)?;
                         Step::Restored { original, trashed: trashed.clone(), identity: newest(identity, moved) }
+                    }
+                    Step::Tagged { path, before, after, identity } => {
+                        let (path, moved) = walk(path, false)?;
+                        Step::Tagged {
+                            path,
+                            before: before.clone(),
+                            after: after.clone(),
+                            identity: newest(identity, moved),
+                        }
                     }
                     Step::BatchRenamed { moves } => Step::BatchRenamed {
                         moves: moves
@@ -678,6 +706,14 @@ pub enum OpError {
         error: Box<OpError>,
     },
     Io(PathBuf, Arc<io::Error>),
+    /// The item is on a volume that can't be written (a disk image, a locked card).
+    ReadOnly(PathBuf),
+    /// Some items failed and the others were done (an operation that goes on past a
+    /// failed item, such as tagging). `first` is the first failure.
+    SomeFailed {
+        failed: usize,
+        first: Box<OpError>,
+    },
 }
 
 impl fmt::Display for OpError {
@@ -731,6 +767,9 @@ impl fmt::Display for OpError {
             }
             OpError::PartlyUndone { error, .. } => error.fmt(f),
             OpError::Io(p, e) => write!(f, "“{}”: {e}", name(p)),
+            OpError::ReadOnly(p) => write!(f, "“{}” is on a read-only volume", name(p)),
+            OpError::SomeFailed { failed: 1, first } => first.fmt(f),
+            OpError::SomeFailed { failed, first } => write!(f, "{first} ({} more items weren't changed)", failed - 1),
         }
     }
 }
@@ -1056,8 +1095,17 @@ fn short_name(path: &Path) -> String {
 
 /// “a”, “a” and “b”, or “a”, “b” and 4 more.
 fn named(paths: &[PathBuf]) -> String {
+    named_list(&outermost_by_name(paths))
+}
+
+/// [`named`] for every path, nested ones too (tagging acts on each item).
+fn named_each(paths: &[PathBuf]) -> String {
+    named_list(&paths.iter().map(PathBuf::as_path).collect::<Vec<_>>())
+}
+
+fn named_list(paths: &[&Path]) -> String {
     let quoted = |path: &Path| format!("“{}”", short_name(path));
-    match outermost_by_name(paths).as_slice() {
+    match paths {
         [] => "nothing".to_owned(),
         [a] => quoted(a),
         [a, b] => format!("{} and {}", quoted(a), quoted(b)),
@@ -1079,9 +1127,10 @@ fn part_label(label: &str, steps: &[Step], inverse: bool) -> String {
         match step {
             Step::Trashed { original, .. } if !others || inverse => items.push(original.clone()),
             Step::Trashed { .. } => {}
-            Step::Restored { original, .. } | Step::Created(original, _) | Step::Deleted(original) => {
-                items.push(original.clone())
-            }
+            Step::Restored { original, .. }
+            | Step::Created(original, _)
+            | Step::Deleted(original)
+            | Step::Tagged { path: original, .. } => items.push(original.clone()),
             Step::Moved { from, to, .. } => {
                 let (item, target) = if inverse { (to, from) } else { (from, to) };
                 items.push(item.clone());
@@ -1133,6 +1182,26 @@ pub fn request_label(request: &Request) -> String {
         Request::Compress { paths } => format!("Compress {}", named(paths)),
         Request::MakeAlias { paths } => format!("Make Alias of {}", named(paths)),
         Request::MakeSymlink { paths } => format!("Make Symbolic Link to {}", named(paths)),
+        Request::SetTags { paths, add, remove } => tags_label(paths, add, remove),
+    }
+}
+
+/// "Add “Red” to “a.png”", "Remove “Work” from “a”, “b” and 3 more",
+/// "Change Tags of “a.png”".
+fn tags_label(paths: &[PathBuf], add: &[Tag], remove: &[String]) -> String {
+    let list = |names: Vec<&str>| match names.as_slice() {
+        [one] => format!("“{one}”"),
+        [a, b] => format!("“{a}” and “{b}”"),
+        more => format!("{} tags", more.len()),
+    };
+    match (add.is_empty(), remove.is_empty()) {
+        (false, true) => {
+            format!("Add {} to {}", list(add.iter().map(|t| t.name.as_str()).collect()), named_each(paths))
+        }
+        (true, false) => {
+            format!("Remove {} from {}", list(remove.iter().map(String::as_str).collect()), named_each(paths))
+        }
+        _ => format!("Change Tags of {}", named_each(paths)),
     }
 }
 
@@ -1320,6 +1389,27 @@ pub fn plan_cancellable(request: Request, cancel: &AtomicBool) -> Result<Plan, O
                 source_identity: None,
                 target_identity: None,
             }]
+        }
+        Request::SetTags { paths, .. } => {
+            let mut items = Vec::with_capacity(paths.len());
+            let mut seen = HashSet::new();
+            for path in paths.iter() {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(OpError::Cancelled);
+                }
+                // Each item as it is: a folder and items inside it are all tagged.
+                if seen.insert(path.clone()) {
+                    items.push(PlannedItem {
+                        source: None,
+                        target: path.clone(),
+                        conflict: false,
+                        bytes: 0,
+                        source_identity: None,
+                        target_identity: None,
+                    });
+                }
+            }
+            items
         }
         Request::MakeAlias { paths } | Request::MakeSymlink { paths } => {
             let kind = if matches!(request, Request::MakeAlias { .. }) { LinkKind::Alias } else { LinkKind::Symlink };
@@ -1547,9 +1637,36 @@ fn undo_step(
             let identity = identity(&trashed).ok();
             reversed.steps.push(Step::Trashed { original: original.clone(), trashed, identity });
         }
+        Step::Tagged { path, before, after, identity: expected } => {
+            if !exists(path) {
+                return Err(OpError::NotFound(path.clone()));
+            }
+            verify(path, expected, Match::Object)?;
+            let now = crate::tags::read(path).map_err(io_err(path))?;
+            if !crate::tags::same_set(&now, after) {
+                return Err(OpError::Changed(path.clone()));
+            }
+            crate::tags::write(path, before).map_err(|e| tag_error(path, e))?;
+            let identity = identity(path).ok();
+            reversed.steps.push(Step::Tagged {
+                path: path.clone(),
+                before: after.clone(),
+                after: before.clone(),
+                identity,
+            });
+        }
         Step::Deleted(path) => return Err(OpError::NotFound(path.clone())),
     }
     Ok(())
+}
+
+/// A failed tag write, with a read-only volume said plainly.
+pub(crate) fn tag_error(path: &Path, error: io::Error) -> OpError {
+    if error.raw_os_error() == Some(libc::EROFS) {
+        OpError::ReadOnly(path.to_path_buf())
+    } else {
+        OpError::Io(path.to_path_buf(), Arc::new(error))
+    }
 }
 
 #[cfg(test)]

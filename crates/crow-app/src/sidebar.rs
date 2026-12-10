@@ -661,6 +661,8 @@ pub struct Sidebar {
     count_revision: u64,
     count_generation: (u64, u64),
     count_done: HashSet<SavedQueryId>,
+    /// Repaints tag rows when a tag's colour is learned from the rows read.
+    _row_tags: Option<gpui::Subscription>,
 }
 
 impl Drop for Sidebar {
@@ -716,6 +718,7 @@ impl Sidebar {
             count_revision: 0,
             count_generation: (0, 0),
             count_done: HashSet::new(),
+            _row_tags: crate::row_tags::service(cx).map(|service| cx.observe(&service, |_, _, cx| cx.notify())),
         }
     }
 
@@ -2536,7 +2539,8 @@ impl Render for Sidebar {
                 Row::PluginItem { row: item, .. } => (
                     None,
                     if matches!(item.destination, SectionDestination::Tag { .. }) {
-                        Some(crate::icons::Glyph::Tag)
+                        // Drawn as Finder's colour dot below.
+                        None
                     } else if path_less {
                         // A saved query has no folder to ask Finder about.
                         Some(crate::icons::Glyph::Folder)
@@ -2655,7 +2659,22 @@ impl Render for Sidebar {
                     }
                 }));
             }
+            // A tag row: Finder's dot, filled with the tag's colour, hollow without one.
+            let tag_dot = match &row {
+                Row::PluginItem { row: item, .. } if matches!(item.destination, SectionDestination::Tag { .. }) => {
+                    Some(crate::tags::tag_rgb(crow_fs::tags::color_for(&item.text), &theme))
+                }
+                _ => None,
+            };
             let icon_element = match glyph {
+                _ if let Some(rgb) = tag_dot => div()
+                    .w(px(ICON_SLOT))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .debug_selector(move || format!("sidebar-tag-dot-{i}"))
+                    .child(crate::row_tags::tag_dot(rgb, crate::row_tags::SIDEBAR_DOT, &theme))
+                    .into_any_element(),
                 Some(text) => div()
                     .w(px(ICON_SLOT))
                     .flex()

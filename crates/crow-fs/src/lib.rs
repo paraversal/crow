@@ -11,6 +11,7 @@ pub mod sizes;
 mod snapshot;
 mod sort;
 pub mod space;
+pub mod tags;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 pub mod trash;

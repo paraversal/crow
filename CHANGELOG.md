@@ -6,6 +6,23 @@ All notable changes to Crow are listed here. The format follows
 
 ## [Unreleased]
 
+### Added
+- **Compress** the selection to a ZIP beside it, as Finder makes it ("a.txt.zip", "dir.zip",
+  "Archive.zip" for several items), with tags and extended attributes kept. It runs in the copy
+  queue, can be cancelled without leaving a partial archive, and Undo trashes the archive.
+- **Make Alias** (Ctrl-Cmd-A) and **Make Symbolic Link** put an alias or a link beside each
+  selected item; **Show Original** (Cmd-R) goes to the item an alias or link points at, and an
+  alias to a folder opens in Crow.
+- **Show Package Contents** opens an application, `.rtfd` document or other package as a folder.
+- **Share…** sends the selection by AirDrop, Mail, Messages or any other service, from a popover
+  beside the row, the File menu, the palette or a toolbar pin.
+- **Open With** in the right-click menu lists the default app first, then the other apps for the
+  selected files; Other… and File > Open With… pick from every installed app by typing.
+
+### Changed
+- Crow follows Finder's package rule: folders whose type macOS calls a package (applications,
+  `.rtfd`, Logic and Xcode projects, sparse bundles…) open as single items instead of as folders.
+
 ## [0.2.0] - 2026-12-10
 
 Space, iCloud downloads, a History you can read and open, safer Undo and copies, and the

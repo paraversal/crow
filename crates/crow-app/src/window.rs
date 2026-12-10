@@ -224,6 +224,7 @@ struct Exits {
     column_picker: Option<crate::motion_ui::Leaving<column_picker::ColumnPicker>>,
     tag_picker: Option<crate::motion_ui::Leaving<tag_picker::TagPicker>>,
     app_chooser: Option<crate::motion_ui::Leaving<app_chooser::AppChooser>>,
+    tag_editor: Option<crate::motion_ui::Leaving<tag_editor::TagEditor>>,
 }
 
 pub struct CrowWindow {
@@ -237,6 +238,8 @@ pub struct CrowWindow {
     tag_picker: Option<tag_picker::TagPicker>,
     /// Open With's app chooser (Other…, the palette's Open With…).
     app_chooser: Option<app_chooser::AppChooser>,
+    /// Tags…: the selection's Finder tags.
+    tag_editor: Option<tag_editor::TagEditor>,
     /// Benchmark runs leave Recent alone, so its saves don't land in the measurement.
     bench: bool,
     show_hidden: bool,
@@ -441,6 +444,7 @@ impl CrowWindow {
             column_picker: None,
             tag_picker: None,
             app_chooser: None,
+            tag_editor: None,
             bench,
             show_hidden,
             search_includes_hidden,
@@ -535,6 +539,7 @@ impl CrowWindow {
             || self.column_picker.is_some()
             || self.tag_picker.is_some()
             || self.app_chooser.is_some()
+            || self.tag_editor.is_some()
     }
 
     /// The focus surfaces the topmost overlay owns, in the precedence the fuzzer's
@@ -566,6 +571,8 @@ impl CrowWindow {
             allowed.push(("palette", palette.input.read(cx).focus_handle(cx)));
         } else if let Some(chooser) = &self.app_chooser {
             allowed.push(("app chooser", chooser.input.read(cx).focus_handle(cx)));
+        } else if let Some(editor) = &self.tag_editor {
+            allowed.extend(editor.focus_surfaces(cx).into_iter().map(|focus| ("tag editor", focus)));
         } else if let Some(picker) = &self.picker {
             allowed.push(("picker", picker.focus.clone()));
         } else if let Some(picker) = &self.column_picker {
@@ -928,6 +935,14 @@ impl CrowWindow {
                 }
                 self.focus_center(window, cx);
                 cx.notify();
+            }
+            InfoPaneEvent::EditTags => {
+                // The Info tab shows the search's selection while search is open.
+                let paths = match &self.search {
+                    Some(search) => search.read(cx).selected_paths(),
+                    None => self.pane().read(cx).selected_paths(cx),
+                };
+                self.open_tag_editor(paths, window, cx);
             }
         }
     }
@@ -2354,6 +2369,7 @@ impl CrowWindow {
             || self.column_picker.is_some()
             || self.tag_picker.is_some()
             || self.app_chooser.is_some()
+            || self.tag_editor.is_some()
         {
             return None;
         }
@@ -2960,6 +2976,7 @@ impl CrowWindow {
             PaneEvent::Run(request) => self.run_request(request.clone(), window, cx),
             PaneEvent::BatchRename(entries) => self.open_batch_rename(entries.clone(), window, cx),
             PaneEvent::ChooseTags => self.open_tag_picker(window, cx),
+            PaneEvent::EditTags(paths) => self.open_tag_editor(paths.clone(), window, cx),
             PaneEvent::ChooseApp { paths, suggested } => {
                 self.open_app_chooser(paths.clone(), suggested.clone(), window, cx)
             }
@@ -3454,6 +3471,7 @@ impl CrowWindow {
             SearchEvent::Copy { paths, cut } => self.copy_paths(paths.clone(), *cut, cx),
             SearchEvent::Save => self.save_search(&SaveSearch, window, cx),
             SearchEvent::BatchRename(entries) => self.open_batch_rename(entries.clone(), window, cx),
+            SearchEvent::EditTags(paths) => self.open_tag_editor(paths.clone(), window, cx),
             SearchEvent::ChooseApp { paths, suggested } => {
                 self.open_app_chooser(paths.clone(), suggested.clone(), window, cx)
             }
@@ -4226,6 +4244,7 @@ impl Render for CrowWindow {
         let tag_picker = lend!(tag_picker, self.render_tag_picker(cx));
         let palette = lend!(palette, self.render_palette(window, cx));
         let app_chooser = lend!(app_chooser, self.render_app_chooser(window, cx));
+        let tag_editor = lend!(tag_editor, self.render_tag_editor(window, cx));
         if !behind.is_empty() {
             window.request_animation_frame();
         }
@@ -4458,6 +4477,7 @@ impl Render for CrowWindow {
             .children(tag_picker)
             .children(palette)
             .children(app_chooser)
+            .children(tag_editor)
     }
 }
 
@@ -4538,6 +4558,10 @@ impl CrowWindow {
         }
         if self.app_chooser.is_some() {
             out.extend((0..6).map(|index| format!("app-chooser-row-{index}")));
+        }
+        if self.tag_editor.is_some() {
+            out.extend((0..8).map(|index| format!("tag-line-{index}")));
+            out.extend(["tag-editor-cancel", "tag-editor-done"].map(str::to_owned));
         }
         if self.tag_picker.is_some() {
             out.extend((0..8).map(|index| format!("tag-toggle-{index}")));
@@ -4776,6 +4800,7 @@ mod path_edit;
 pub(crate) mod saved_query_form;
 pub(crate) mod shelf;
 pub(crate) mod side_panes;
+mod tag_editor;
 pub(crate) use app_chooser::open_with;
 mod tag_picker;
 

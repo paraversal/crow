@@ -317,6 +317,9 @@ tag "Documents/Taxes 2025" $'Important\n2'
 tag Documents/Notes/Ideas.md $'Home\n4'
 tag "Pictures/Trips/Jagged peaks.jpg" $'Travel\n6'
 tag "Pictures/Trips/Lake at dusk.jpg" $'Travel\n6'
+# The hero's photo and a neighbour: colour dots in the columns, tags in the preview.
+tag "Pictures/Wallpapers/Fog valley.jpg" $'Favorites\n7' $'Landscapes\n2'
+tag "Pictures/Wallpapers/Turquoise lake.jpg" $'Favorites\n7'
 
 # --- Sizes for the Space shot (a few GB of clones) ---------------------
 "$root/scripts/demo/add-weight.sh" "$home"

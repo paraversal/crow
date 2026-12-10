@@ -65,6 +65,7 @@ mod palette;
 mod pane;
 mod plugins;
 mod preview;
+mod row_tags;
 mod saved_query_counts;
 mod search;
 mod settings_window;
