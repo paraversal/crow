@@ -323,7 +323,8 @@ impl Places {
             | R::DeletePermanently { paths }
             | R::Compress { paths }
             | R::MakeAlias { paths }
-            | R::MakeSymlink { paths } => (parents(&mut paths.iter()), None),
+            | R::MakeSymlink { paths }
+            | R::SetTags { paths, .. } => (parents(&mut paths.iter()), None),
             R::Copy { paths, into } | R::Move { paths, into } => (parents(&mut paths.iter()), Some(into.clone())),
         };
         Self { from, into }
@@ -642,7 +643,8 @@ fn plan_paths(plan: &Plan) -> Vec<&Path> {
         | Request::DeletePermanently { paths }
         | Request::Compress { paths }
         | Request::MakeAlias { paths }
-        | Request::MakeSymlink { paths } => paths.iter().map(PathBuf::as_path).collect(),
+        | Request::MakeSymlink { paths }
+        | Request::SetTags { paths, .. } => paths.iter().map(PathBuf::as_path).collect(),
         Request::Copy { paths, into } | Request::Move { paths, into } => {
             paths.iter().map(PathBuf::as_path).chain(std::iter::once(into.as_path())).collect()
         }
@@ -1584,7 +1586,7 @@ fn split_partly_undone(
 fn stop_reason(error: &ops::OpError, step: Option<&ops::Step>, reversal: bool) -> String {
     let path = step.and_then(|step| match step {
         ops::Step::Trashed { original, .. } | ops::Step::Restored { original, .. } => Some(original),
-        ops::Step::Created(path, _) | ops::Step::Deleted(path) => Some(path),
+        ops::Step::Created(path, _) | ops::Step::Deleted(path) | ops::Step::Tagged { path, .. } => Some(path),
         ops::Step::Moved { from, to, .. } => Some(if reversal { to } else { from }),
         ops::Step::BatchRenamed { .. } => None,
     });

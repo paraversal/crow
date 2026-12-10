@@ -413,6 +413,9 @@ struct Runner<'a> {
     record: Record,
     skipped: SkippedSpecialFiles,
     kept_source: bool,
+    /// Items that failed in an operation that goes on past them (tagging): how
+    /// many, and the first error.
+    item_failures: (usize, Option<OpError>),
     progress: Progress,
     last_progress: Option<Instant>,
     item_index: usize,
@@ -445,6 +448,7 @@ impl<'a> Runner<'a> {
             record: Record { label: plan.label.clone(), steps: Vec::new() },
             skipped: SkippedSpecialFiles::default(),
             kept_source: false,
+            item_failures: (0, None),
             progress: Progress { total_items: plan.items.len(), total_bytes: plan.total_bytes, ..Progress::default() },
             last_progress: None,
             item_index: 0,
@@ -484,11 +488,28 @@ impl<'a> Runner<'a> {
                     self.progress.done_items = self.progress.done_items.saturating_add(1);
                     self.emit_progress(true);
                 }
+                Err(Stop::Failed(error)) if self.continues_past_failures() => {
+                    self.item_failures.0 += 1;
+                    self.item_failures.1.get_or_insert(error);
+                    self.progress.done_items = self.progress.done_items.saturating_add(1);
+                    self.emit_progress(true);
+                }
                 Err(stop) => return Err(stop),
             }
             self.checkpoint()?;
         }
-        Ok(())
+        match self.item_failures.1.take() {
+            Some(first) => {
+                Err(Stop::Failed(OpError::SomeFailed { failed: self.item_failures.0, first: Box::new(first) }))
+            }
+            None => Ok(()),
+        }
+    }
+
+    /// Tagging changes each item on its own, so one that can't be written (a
+    /// read-only volume, no permission) doesn't stop the others.
+    fn continues_past_failures(&self) -> bool {
+        matches!(self.request, Request::SetTags { .. })
     }
 
     fn checkpoint(&mut self) -> Result<(), Stop> {
@@ -642,7 +663,27 @@ impl<'a> Runner<'a> {
             Request::Compress { paths } => self.compress(item, &paths),
             Request::MakeAlias { .. } => self.make_link(item, LinkKind::Alias),
             Request::MakeSymlink { .. } => self.make_link(item, LinkKind::Symlink),
+            Request::SetTags { add, remove, .. } => self.set_tags(item, &add, &remove),
         }
+    }
+
+    /// The item's tags with `add` and `remove` applied; nothing is written (and no
+    /// step recorded) when that changes nothing.
+    fn set_tags(&mut self, item: &PlannedItem, add: &[Tag], remove: &[String]) -> Result<ItemResult, Stop> {
+        self.checkpoint()?;
+        let path = &item.target;
+        if !exists(path) {
+            return failed(OpError::NotFound(path.clone()));
+        }
+        let before = crate::tags::read(path).map_err(|e| op_io(path, e))?;
+        let after = crate::tags::apply(&before, add, remove);
+        if after == before {
+            return Ok(ItemResult::Skipped);
+        }
+        crate::tags::write(path, &after).map_err(|e| Stop::Failed(super::tag_error(path, e)))?;
+        let identity = identity(path).ok();
+        self.record.steps.push(Step::Tagged { path: path.clone(), before, after, identity });
+        Ok(ItemResult::Done)
     }
 
     /// An alias or symbolic link to the item's source at the planned name, or the next

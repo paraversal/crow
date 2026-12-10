@@ -3247,3 +3247,127 @@ fn link_names_keep_non_utf8_and_combining_characters() {
         vec![f.path("Cafe\u{301}.txt symlink"), f.root.join(std::ffi::OsStr::from_bytes(b"bad\xff.txt symlink"))]
     );
 }
+
+// ----- tags (M12 A1) -----
+
+fn tag(name: &str, color: u8) -> crate::tags::Tag {
+    crate::tags::Tag::new(name, color)
+}
+
+fn set_tags(paths_: Vec<PathBuf>, add: Vec<crate::tags::Tag>, remove: Vec<&str>) -> Request {
+    Request::SetTags {
+        paths: paths(paths_),
+        add: add.into(),
+        remove: remove.into_iter().map(str::to_owned).collect::<Vec<_>>().into(),
+    }
+}
+
+#[test]
+fn set_tags_adds_and_removes_and_undo_puts_them_back() {
+    use crate::tags::{BLUE, RED, read, write};
+    let f = Fixture::new("tags");
+    let a = f.file("a.txt", "a");
+    let dir = f.dir("dir");
+    let inner = f.file("dir/inner.txt", "i");
+    write(&a, &[tag("Work", BLUE)]).unwrap();
+
+    let out = f.run(set_tags(vec![a.clone(), dir.clone(), inner.clone()], vec![tag("Red", RED)], vec![]));
+    ok(&out);
+    assert_eq!(out.record.label, "Add “Red” to “a.txt”, “dir” and 1 more");
+    assert_eq!(read(&a).unwrap(), vec![tag("Work", BLUE), tag("Red", RED)]);
+    assert_eq!(read(&dir).unwrap(), vec![tag("Red", RED)]);
+    assert_eq!(read(&inner).unwrap(), vec![tag("Red", RED)], "a folder and items inside it are each tagged");
+    assert!(out.record.results().is_empty(), "tagging selects nothing new");
+    assert_eq!(out.record.items().len(), 3);
+
+    let redo = undo(&out.record, &f.trash).expect("undo");
+    assert_eq!(read(&a).unwrap(), vec![tag("Work", BLUE)]);
+    assert_eq!(read(&dir).unwrap(), Vec::new());
+    undo(&redo, &f.trash).expect("redo");
+    assert_eq!(read(&a).unwrap(), vec![tag("Work", BLUE), tag("Red", RED)]);
+}
+
+#[test]
+fn set_tags_records_only_the_items_it_changed() {
+    use crate::tags::{RED, read, write};
+    let f = Fixture::new("tags-mixed");
+    let a = f.file("a.txt", "a");
+    let b = f.file("b.txt", "b");
+    write(&a, &[tag("Red", RED)]).unwrap();
+    let out = f.run(set_tags(vec![a.clone(), b.clone()], vec![tag("Red", RED)], vec![]));
+    ok(&out);
+    assert_eq!(out.record.steps.len(), 1, "a already had Red");
+    let out = f.run(set_tags(vec![a.clone(), b.clone()], vec![], vec!["Red"]));
+    ok(&out);
+    assert_eq!(out.record.label, "Remove “Red” from “a.txt” and “b.txt”");
+    assert_eq!((read(&a).unwrap(), read(&b).unwrap()), (Vec::new(), Vec::new()));
+    let out = f.run(set_tags(vec![a.clone()], vec![], vec!["Red"]));
+    ok(&out);
+    assert!(out.record.steps.is_empty() && !out.record.is_undoable(), "nothing to remove is no History step");
+}
+
+#[test]
+fn set_tags_goes_on_past_an_item_it_cannot_write() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new("tags-fail");
+    let a = f.file("a.txt", "a");
+    let locked = f.file("locked.txt", "l");
+    let c = f.file("c.txt", "c");
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o444)).unwrap();
+    let out = f.run(set_tags(vec![a.clone(), locked.clone(), c.clone()], vec![tag("Work", 0)], vec![]));
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let error = out.error.expect("the locked item is reported");
+    assert!(matches!(&error, OpError::SomeFailed { failed: 1, .. }), "{error:?}");
+    assert!(error.to_string().starts_with("“locked.txt”"), "{error}");
+    assert_eq!(out.record.steps.len(), 2, "the others were tagged and can be undone");
+    assert_eq!(crate::tags::read(&c).unwrap(), vec![tag("Work", 0)]);
+}
+
+#[test]
+fn undo_of_tags_refuses_after_they_changed_outside_crow() {
+    use crate::tags::{read, write};
+    let f = Fixture::new("tags-changed");
+    let a = f.file("a.txt", "a");
+    let out = f.run(set_tags(vec![a.clone()], vec![tag("Work", 0)], vec![]));
+    ok(&out);
+    write(&a, &[tag("Work", 0), tag("Home", 0)]).unwrap();
+    assert!(matches!(undo(&out.record, &f.trash), Err(OpError::Changed(_))));
+    assert_eq!(read(&a).unwrap(), vec![tag("Work", 0), tag("Home", 0)], "Finder's change is kept");
+
+    // A different file under the same name is not touched either.
+    let out = f.run(set_tags(vec![a.clone()], vec![tag("Late", 0)], vec![]));
+    ok(&out);
+    std::fs::remove_file(&a).unwrap();
+    std::fs::write(&a, "new").unwrap();
+    write(
+        &a,
+        &read(&a).unwrap().into_iter().chain([tag("Work", 0), tag("Home", 0), tag("Late", 0)]).collect::<Vec<_>>(),
+    )
+    .unwrap();
+    assert!(matches!(undo(&out.record, &f.trash), Err(OpError::Changed(_))));
+}
+
+#[test]
+fn tagged_items_follow_a_later_rename() {
+    use crate::tags::read;
+    let f = Fixture::new("tags-forward");
+    let a = f.file("a.txt", "a");
+    let tagged = f.run(set_tags(vec![a.clone()], vec![tag("Work", 0)], vec![]));
+    ok(&tagged);
+    let renamed = f.run(Request::Rename { path: a.clone(), new_name: "b.txt".into() });
+    ok(&renamed);
+    let forwarded = tagged.record.forwarded([&renamed.record]).unwrap();
+    undo(&forwarded, &f.trash).expect("undo finds the renamed item");
+    assert_eq!(read(&f.path("b.txt")).unwrap(), Vec::new());
+}
+
+#[test]
+fn tag_labels_name_the_tags() {
+    let a = PathBuf::from("/x/a.png");
+    let label = |add: Vec<crate::tags::Tag>, remove: Vec<&str>| request_label(&set_tags(vec![a.clone()], add, remove));
+    assert_eq!(label(vec![tag("Red", 6)], vec![]), "Add “Red” to “a.png”");
+    assert_eq!(label(vec![tag("Red", 6), tag("Work", 0)], vec![]), "Add “Red” and “Work” to “a.png”");
+    assert_eq!(label(vec![tag("A", 0), tag("B", 0), tag("C", 0)], vec![]), "Add 3 tags to “a.png”");
+    assert_eq!(label(vec![], vec!["Work"]), "Remove “Work” from “a.png”");
+    assert_eq!(label(vec![tag("Red", 6)], vec!["Work"]), "Change Tags of “a.png”");
+}
