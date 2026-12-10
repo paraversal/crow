@@ -4,7 +4,9 @@ All notable changes to Crow are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and Crow uses
 [semantic versioning](https://semver.org/).
 
-## [0.2.0] - Unreleased
+## [Unreleased]
+
+## [0.2.0] - 2026-12-10
 
 Space, iCloud downloads, a History you can read and open, safer Undo and copies, and the
 folder-size fixes that were planned as 0.1.1.
@@ -94,5 +96,6 @@ folders, keyboard-first, and themeable. Free software under the GPL-3.0-or-later
 - No AirDrop and no iCloud Drive sharing.
 - The Intel half of the universal build is compiled but has not been run on an Intel Mac.
 
+[Unreleased]: https://github.com/paraversal/crow/compare/v0.2.0...HEAD
 [0.2.0]: https://github.com/paraversal/crow/releases/tag/v0.2.0
 [0.1.0]: https://github.com/paraversal/crow/releases/tag/v0.1.0
