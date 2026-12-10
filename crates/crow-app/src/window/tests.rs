@@ -496,6 +496,36 @@ fn layout_oracle_catches_overlapping_and_escaping_chrome(cx: &mut TestAppContext
     assert!(found.iter().any(|v| v.detail.contains("preview") && v.detail.contains("leaves the window")), "{found:?}");
 }
 
+/// fuzz_smoke seed 2 (after M11 B's ⌃⌘A reshuffled the keymap draws): hiding the
+/// sidebar as the last step judged a frame drawn mid-slide, because the settle moved
+/// the clock past the slide's end but never delivered the animation frame.
+#[gpui::test]
+fn a_settle_after_hiding_the_sidebar_judges_the_frame_at_rest(cx: &mut TestAppContext) {
+    use crate::fuzz::Step;
+    let tree = fuzz_tree("fuzz-sidebar-at-rest", 40);
+    let found = replay(cx, &tree, 40, crate::script![Step::Keys("ctrl-cmd-s".into())]);
+    assert!(found.is_empty(), "{found:?}");
+}
+
+/// fuzz_smoke seed 1 (after M11 B's ⌘R reshuffled the keymap draws): an Activity
+/// row's clickable line had no role or label.
+#[gpui::test]
+fn an_activity_rows_clickable_line_has_a_role_and_label(cx: &mut TestAppContext) {
+    use crate::fuzz::Step;
+    let tree = fuzz_tree("fuzz-activity-line-role", 40);
+    let found = replay(
+        cx,
+        &tree,
+        40,
+        crate::script![
+            Step::Keys("alt-cmd-l".into()),
+            Step::Drag("row-dir-09".into(), "row-file-004.txt".into(), 0),
+            Step::Keys("cmd-backspace".into())
+        ],
+    );
+    assert!(found.is_empty(), "{found:?}");
+}
+
 /// The sidebar-toggle and Projects oracles name a mismatch.
 #[gpui::test]
 fn sidebar_oracles_name_a_mismatch(cx: &mut TestAppContext) {
@@ -5132,7 +5162,7 @@ fn context_menu_records_entries_and_runs_a_scripted_choice(cx: &mut TestAppConte
     let root = fixture("effects-menu");
     let (view, mut cx) = open(cx, &root);
     click_selector(&mut cx, "row-notes.txt");
-    let ix = crate::context_menu::slots_for(MenuKind::Items, false)
+    let ix = crate::context_menu::slots_for(MenuKind::Items, crate::context_menu::Groups::NONE)
         .iter()
         .position(|slot| *slot == Some(CommandId::MoveToTrash))
         .expect("the trash line is in the menu");
@@ -12762,7 +12792,7 @@ fn the_icloud_lines_show_in_the_menu_only_for_an_icloud_selection_and_choices_st
     let titles = menu_titles(&effect_calls(&mut cx));
     assert!(group.iter().all(|line| !titles.contains(&line.to_string())), "{titles:?}");
     let index = titles.iter().position(|title| title == "Add to Sidebar").expect("Add to Sidebar line");
-    let slots = crate::context_menu::slots_for(crate::context_menu::MenuKind::Items, false);
+    let slots = crate::context_menu::slots_for(crate::context_menu::MenuKind::Items, crate::context_menu::Groups::NONE);
     let line = slots.iter().position(|slot| *slot == Some(CommandId::AddToSidebar)).unwrap();
     assert!(index <= line, "separators count in the index, titles alone do not: {index} {line}");
     let pane = view.read_with(&cx, |w, _| w.pane().clone());
@@ -16107,8 +16137,10 @@ fn open_menu(view: &Entity<CrowWindow>, cx: &VisualTestContext) -> Option<crate:
 /// Pick the menu line running `id`, as a click on it would.
 fn choose(view: &Entity<CrowWindow>, cx: &mut VisualTestContext, id: CommandId) {
     let kind = open_menu(view, cx).expect("a menu is open");
-    let ix =
-        crate::context_menu::slots_for(kind, false).iter().position(|slot| *slot == Some(id)).expect("in the menu");
+    let ix = crate::context_menu::slots_for(kind, crate::context_menu::Groups::NONE)
+        .iter()
+        .position(|slot| *slot == Some(id))
+        .expect("in the menu");
     let pane = pane(view, cx);
     pane.update_in(cx, |p, window, cx| p.choose_context_item(Some(ix), window, cx));
     cx.run_until_parked();
@@ -17226,7 +17258,7 @@ fn fuzzed_right_click_runs_the_chosen_item(cx: &mut TestAppContext) {
     use crate::fuzz::Step;
     use crate::palette::CommandId;
     let tree = fuzz_tree("fuzz-menu", 40);
-    let trash = crate::context_menu::slots_for(MenuKind::Items, false)
+    let trash = crate::context_menu::slots_for(MenuKind::Items, crate::context_menu::Groups::NONE)
         .iter()
         .position(|slot| *slot == Some(CommandId::MoveToTrash));
     let found = replay(
@@ -17734,6 +17766,7 @@ fn a_watcher_batch_prunes_only_the_paths_it_removed(cx: &mut TestAppContext) {
                 path: root.join(format!("file-{i:06}.txt")),
                 is_dir: false,
                 is_symlink: false,
+                is_alias: false,
                 icon_kind: crow_fs::IconKind::default(),
                 hidden: false,
                 dataless: false,
@@ -17785,6 +17818,7 @@ fn selection_totals_follow_every_selection_change(cx: &mut TestAppContext) {
         path: root.join(name),
         is_dir,
         is_symlink: false,
+        is_alias: false,
         icon_kind: crow_fs::IconKind::default(),
         hidden: false,
         dataless: false,
@@ -17861,6 +17895,7 @@ fn a_removed_selected_row_does_not_keep_the_cursor(cx: &mut TestAppContext) {
         path: root.join(name),
         is_dir: false,
         is_symlink: false,
+        is_alias: false,
         icon_kind: crow_fs::IconKind::default(),
         hidden: false,
         dataless: false,
@@ -17905,6 +17940,7 @@ fn synthetic_folder(
             path: root.join(name),
             is_dir: false,
             is_symlink: false,
+            is_alias: false,
             icon_kind: crow_fs::IconKind::default(),
             hidden: false,
             dataless: false,
@@ -18228,6 +18264,7 @@ fn a_large_select_when_present_avoids_quadratic_apply(cx: &mut TestAppContext) {
                     name,
                     is_dir: false,
                     is_symlink: false,
+                    is_alias: false,
                     icon_kind: crow_fs::IconKind::default(),
                     hidden: false,
                     dataless: false,
@@ -23195,4 +23232,187 @@ fn a_running_compress_offers_no_pause(cx: &mut TestAppContext) {
     release.store(true, std::sync::atomic::Ordering::SeqCst);
     settle(&view, &mut cx);
     assert_eq!(selected_names(&view, &cx), ["notes.txt.zip"]);
+}
+
+// ----- Make Alias and Make Symbolic Link (M11 B1) -----
+
+#[gpui::test]
+fn make_alias_and_symlink_follow_compress_in_the_context_menu(cx: &mut TestAppContext) {
+    let root = fixture("alias-menu");
+    let (view, mut cx) = open(cx, &root);
+    settle(&view, &mut cx);
+    cx.simulate_keystrokes("down down");
+    assert_eq!(selected_names(&view, &cx), ["notes.txt"]);
+    let notes = row_center(&mut cx, "row-notes.txt");
+    right_click(&mut cx, notes);
+    let titles = last_menu_titles(&mut cx);
+    let compress = titles.iter().position(|t| t.starts_with("Compress")).expect("Compress");
+    assert_eq!(titles[compress + 1..compress + 3], ["Make Alias", "Make Symbolic Link"], "{titles:?}");
+    choose(&view, &mut cx, CommandId::MakeAlias);
+    settle(&view, &mut cx);
+    let alias = root.join("notes.txt alias");
+    assert_eq!(
+        crow_macos::resolve_alias(&alias).unwrap(),
+        Some(root.join("notes.txt").canonicalize().unwrap()),
+        "a real alias"
+    );
+    assert_eq!(selected_names(&view, &cx), ["notes.txt alias"], "selected, as a duplicate is");
+    assert_eq!(history(&cx).first().map(|(label, _)| label.as_str()), Some("Make Alias of “notes.txt”"));
+}
+
+#[gpui::test]
+fn ctrl_cmd_a_makes_an_alias_and_undo_trashes_it(cx: &mut TestAppContext) {
+    let root = fixture("alias-key");
+    let (view, mut cx) = open(cx, &root);
+    settle(&view, &mut cx);
+    cx.simulate_keystrokes("down down");
+    cx.simulate_keystrokes("ctrl-cmd-a");
+    settle(&view, &mut cx);
+    let alias = root.join("notes.txt alias");
+    assert!(alias.exists());
+    assert_eq!(selected_names(&view, &cx), ["notes.txt alias"]);
+    cx.simulate_keystrokes("cmd-z");
+    settle(&view, &mut cx);
+    assert!(!alias.exists(), "Undo trashed the alias");
+    assert!(root.join("notes.txt").exists(), "and left the original");
+}
+
+#[gpui::test]
+fn make_symbolic_link_from_the_palette_stores_the_absolute_path(cx: &mut TestAppContext) {
+    let root = fixture("symlink-palette");
+    let (view, mut cx) = open(cx, &root);
+    settle(&view, &mut cx);
+    cx.simulate_keystrokes("down down");
+    cx.simulate_keystrokes("cmd-k");
+    cx.simulate_input(">make symbolic");
+    cx.simulate_keystrokes("enter");
+    settle(&view, &mut cx);
+    let link = root.join("notes.txt symlink");
+    assert_eq!(std::fs::read_link(&link).unwrap(), root.join("notes.txt"));
+    assert_eq!(selected_names(&view, &cx), ["notes.txt symlink"]);
+}
+
+#[gpui::test]
+fn make_alias_says_why_with_nothing_selected(cx: &mut TestAppContext) {
+    let root = fixture("alias-refused");
+    let (view, mut cx) = open(cx, &root);
+    settle(&view, &mut cx);
+    let empty = below_rows(&mut cx, "row-notes.txt");
+    cx.simulate_click(empty, gpui::Modifiers::default());
+    pane(&view, &cx).update_in(&mut cx, |p, window, cx| p.run_command(CommandId::MakeAlias, window, cx));
+    let message =
+        cx.read(|cx| cx.global::<Operations>().message.clone().map(|(text, error)| (text.to_string(), error)));
+    assert_eq!(message, Some(("Select the items to make aliases of".to_owned(), false)));
+}
+
+// ----- Show Original, and aliases that open in Crow (M11 B2) -----
+
+fn opened_paths(cx: &mut VisualTestContext) -> Vec<PathBuf> {
+    effect_calls(cx)
+        .into_iter()
+        .filter_map(|call| if let crate::effects::Call::OpenPath(path) = call { Some(path) } else { None })
+        .collect()
+}
+
+fn status_message(cx: &VisualTestContext) -> Option<(String, bool)> {
+    cx.read(|cx| cx.global::<Operations>().message.clone().map(|(text, error)| (text.to_string(), error)))
+}
+
+#[gpui::test]
+fn cmd_r_on_a_symlink_shows_the_original_selected_in_its_folder(cx: &mut TestAppContext) {
+    let root = fixture("show-original");
+    std::fs::write(root.join("alpha/inner/deep.txt"), "deep").unwrap();
+    std::os::unix::fs::symlink(root.join("alpha/inner/deep.txt"), root.join("link")).unwrap();
+    let (view, mut cx) = open(cx, &root);
+    settle(&view, &mut cx);
+
+    // The context menu offers Show Original for the link, and not for a plain file.
+    let notes = row_center(&mut cx, "row-notes.txt");
+    right_click(&mut cx, notes);
+    assert!(!last_menu_titles(&mut cx).iter().any(|t| t == "Show Original"), "not for a plain file");
+    let link = row_center(&mut cx, "row-link");
+    right_click(&mut cx, link);
+    let titles = last_menu_titles(&mut cx);
+    let at = titles.iter().position(|t| t == "Show Original").expect("for a link");
+    assert_eq!(titles[at - 1], "Make Symbolic Link", "{titles:?}");
+    cx.simulate_keystrokes("escape");
+
+    click_selector(&mut cx, "row-link");
+    cx.simulate_keystrokes("cmd-r");
+    settle(&view, &mut cx);
+    assert_eq!(pane(&view, &cx).read_with(&cx, |p, cx| p.current_dir(cx)), root.join("alpha/inner"));
+    assert_eq!(selected_names(&view, &cx), ["deep.txt"]);
+}
+
+#[gpui::test]
+fn cmd_r_on_a_plain_file_does_nothing(cx: &mut TestAppContext) {
+    let root = fixture("show-original-plain");
+    let (view, mut cx) = open(cx, &root);
+    settle(&view, &mut cx);
+    click_selector(&mut cx, "row-notes.txt");
+    cx.simulate_keystrokes("cmd-r");
+    settle(&view, &mut cx);
+    assert_eq!(pane(&view, &cx).read_with(&cx, |p, cx| p.current_dir(cx)), root.to_path_buf());
+    assert_eq!(selected_names(&view, &cx), ["notes.txt"]);
+    assert_eq!(status_message(&cx), None, "no error either");
+}
+
+#[gpui::test]
+fn show_original_of_a_broken_link_says_so_and_stays(cx: &mut TestAppContext) {
+    let root = fixture("show-original-broken");
+    std::os::unix::fs::symlink(root.join("gone"), root.join("broken")).unwrap();
+    let (view, mut cx) = open(cx, &root);
+    settle(&view, &mut cx);
+    click_selector(&mut cx, "row-broken");
+    cx.simulate_keystrokes("cmd-r");
+    settle(&view, &mut cx);
+    assert_eq!(status_message(&cx), Some(("The original of “broken” can't be found.".to_owned(), true)));
+    assert_eq!(pane(&view, &cx).read_with(&cx, |p, cx| p.current_dir(cx)), root.to_path_buf());
+    assert_eq!(selected_names(&view, &cx), ["broken"]);
+}
+
+#[gpui::test]
+fn opening_an_alias_to_a_folder_navigates_in_crow(cx: &mut TestAppContext) {
+    use crow_fs::ops::AliasWriter;
+    let root = fixture("open-alias");
+    crow_macos::AliasFiles.write_alias(&root.join("alpha/inner"), &root.join("inner alias")).unwrap();
+    crow_macos::AliasFiles.write_alias(&root.join("notes.txt"), &root.join("notes alias")).unwrap();
+    let (view, mut cx) = open(cx, &root);
+    settle(&view, &mut cx);
+
+    // An alias to a file still goes to the system, which opens the file.
+    click_selector(&mut cx, "row-notes alias");
+    cx.simulate_keystrokes("cmd-down");
+    settle(&view, &mut cx);
+    assert_eq!(pane(&view, &cx).read_with(&cx, |p, cx| p.current_dir(cx)), root.to_path_buf());
+    assert_eq!(opened_paths(&mut cx), [root.join("notes alias")]);
+
+    click_selector(&mut cx, "row-inner alias");
+    cx.simulate_keystrokes("cmd-down");
+    settle(&view, &mut cx);
+    assert_eq!(
+        pane(&view, &cx).read_with(&cx, |p, cx| p.current_dir(cx)),
+        root.join("alpha/inner").canonicalize().unwrap(),
+        "the folder opens here, not in Finder"
+    );
+    assert!(opened_paths(&mut cx).is_empty(), "nothing more went to the system");
+}
+
+#[gpui::test]
+fn opening_an_alias_crow_cannot_resolve_goes_to_the_system(cx: &mut TestAppContext) {
+    use crow_fs::ops::AliasWriter;
+    let root = fixture("open-alias-broken");
+    let gone = root.join("gone");
+    std::fs::create_dir(&gone).unwrap();
+    crow_macos::AliasFiles.write_alias(&gone, &root.join("gone alias")).unwrap();
+    std::fs::remove_dir(&gone).unwrap();
+    let (view, mut cx) = open(cx, &root);
+    settle(&view, &mut cx);
+    click_selector(&mut cx, "row-gone alias");
+    cx.simulate_keystrokes("cmd-down");
+    settle(&view, &mut cx);
+    // The system can mount a server alias or offer Fix Alias; Crow stays put.
+    assert_eq!(opened_paths(&mut cx), [root.join("gone alias")]);
+    assert_eq!(pane(&view, &cx).read_with(&cx, |p, cx| p.current_dir(cx)), root.to_path_buf());
+    assert_eq!(status_message(&cx), None);
 }

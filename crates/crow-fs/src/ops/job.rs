@@ -93,6 +93,9 @@ pub struct JobOptions {
     pub progress_interval: Duration,
     /// Writes Compress's archive. The default runs `/usr/bin/ditto`.
     pub archiver: Arc<dyn Archiver>,
+    /// Writes Make Alias's alias files. The default can't (it needs AppKit): the app
+    /// passes `crow-macos`'s writer.
+    pub alias_writer: Arc<dyn AliasWriter>,
     #[cfg(test)]
     pub(crate) hooks: Option<TestHooks>,
 }
@@ -105,6 +108,7 @@ impl Default for JobOptions {
             late_default: None,
             progress_interval: Duration::from_millis(33),
             archiver: Arc::new(Ditto),
+            alias_writer: Arc::new(NoAliasWriter),
             #[cfg(test)]
             hooks: None,
         }
@@ -636,7 +640,53 @@ impl<'a> Runner<'a> {
             Request::BatchRename { .. } => unreachable!("a batch runs as one commit segment"),
             Request::Duplicate { .. } | Request::Copy { .. } | Request::Move { .. } => self.transfer(item),
             Request::Compress { paths } => self.compress(item, &paths),
+            Request::MakeAlias { .. } => self.make_link(item, LinkKind::Alias),
+            Request::MakeSymlink { .. } => self.make_link(item, LinkKind::Symlink),
         }
+    }
+
+    /// An alias or symbolic link to the item's source at the planned name, or the next
+    /// free one ("a alias 2") if that was taken since planning. Never replaces anything:
+    /// a symlink is created exclusively, an alias is written in a private staging folder
+    /// and renamed into place without clobbering.
+    fn make_link(&mut self, item: &PlannedItem, kind: LinkKind) -> Result<ItemResult, Stop> {
+        let source = item.source.as_ref().ok_or_else(|| Stop::Failed(OpError::NotFound(item.target.clone())))?;
+        self.checkpoint()?;
+        if !exists(source) {
+            return failed(OpError::NotFound(source.clone()));
+        }
+        let parent = item.target.parent().ok_or_else(|| Stop::Failed(OpError::NotFound(item.target.clone())))?;
+        let name = file_name_os(source)?;
+        let candidates = std::iter::once(item.target.clone())
+            .chain(link::link_candidates(parent, name, kind).filter(|c| *c != item.target))
+            .filter(|candidate| !exists(candidate));
+        // The alias is written once, in a staging folder removed when this returns.
+        let (symlink_target, staged_alias) = match kind {
+            LinkKind::Symlink => (Some(link::symlink_target(source).map_err(|e| op_io(source, e))?), None),
+            LinkKind::Alias => {
+                let stage =
+                    Stage::create(&item.target, self.job_id, self.item_index).map_err(|e| op_io(&item.target, e))?;
+                let written = stage.container.join("alias");
+                self.options.alias_writer.write_alias(source, &written).map_err(|e| op_io(source, e))?;
+                (None, Some((stage, written)))
+            }
+        };
+        for candidate in candidates.take(MAX_COLLISION_RETRIES) {
+            let result = match (&symlink_target, &staged_alias) {
+                (Some(target), _) => std::os::unix::fs::symlink(target, &candidate),
+                (None, Some((_, written))) => rename_no_clobber(written, &candidate),
+                (None, None) => unreachable!("one of the two is set above"),
+            };
+            match result {
+                Ok(()) => {
+                    self.placed(&candidate, None);
+                    return Ok(ItemResult::Done);
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) => return failed(op_io(&candidate, e)),
+            }
+        }
+        failed(OpError::NameTaken(item.target.clone()))
     }
 
     /// Archive the items into a temporary zip inside a private staging folder beside
@@ -1275,6 +1325,7 @@ pub fn execute(
         late_default: Some(Resolution::KeepBoth),
         progress_interval: Duration::ZERO,
         archiver: Arc::new(Ditto),
+        alias_writer: Arc::new(NoAliasWriter),
         #[cfg(test)]
         hooks: None,
     };

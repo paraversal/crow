@@ -648,6 +648,12 @@ pub fn settle(view: &gpui::Entity<crate::window::CrowWindow>, cx: &mut gpui::Vis
     let mut quiet = 0;
     for _ in 0..40 {
         cx.executor().advance_clock(std::time::Duration::from_millis(150));
+        // Tests have no display link: a motion's `request_animation_frame` waits for a
+        // frame nobody delivers, so the last frame drawn would still show a panel
+        // mid-slide after the clock has run past its end. Deliver it, as the app would.
+        cx.update(|window, cx| {
+            window.simulate_next_frame(cx);
+        });
         cx.run_until_parked();
         if view.read_with(cx, |window, cx| window.is_busy(cx)) {
             quiet = 0;

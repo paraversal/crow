@@ -231,7 +231,9 @@ impl CrowWindow {
                 | Request::Move { paths, .. }
                 | Request::Copy { paths, .. }
                 | Request::Duplicate { paths }
-                | Request::Compress { paths } => Some(paths.clone()),
+                | Request::Compress { paths }
+                | Request::MakeAlias { paths }
+                | Request::MakeSymlink { paths } => Some(paths.clone()),
                 _ => None,
             }
         {
@@ -1159,6 +1161,9 @@ impl CrowWindow {
                 let head = div()
                     .id(("activity-line", i))
                     .debug_selector(move || format!("activity-line-{i}"))
+                    // Clickable, so it needs its own role and label (the entry's are the list item's).
+                    .role(Role::Button)
+                    .aria_label(aria.clone())
                     // A click on the line moves the cursor there, as the chevron does.
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.activity_click(ActivityCursor::Row(i), window, cx);

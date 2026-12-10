@@ -431,6 +431,8 @@ mod tests {
                 (CommandId::NewFolder, "⇧⌘N"),
                 (CommandId::NewFile, "⌥⌘N"),
                 (CommandId::Duplicate, "⌘D"),
+                (CommandId::MakeAlias, "⌃⌘A"),
+                (CommandId::ShowOriginal, "⌘R"),
                 (CommandId::MoveToTrash, "⌘⌫"),
                 (CommandId::DeletePermanently, "⌥⌘⌫"),
                 (CommandId::EmptyTrash, "⇧⌘⌫"),
@@ -504,11 +506,12 @@ mod tests {
                 CommandId::ShowSpaceUsed,
                 CommandId::StopScan,
                 CommandId::Compress,
+                CommandId::MakeSymlink,
             ] {
                 let command = COMMANDS.iter().find(|c| c.id == id).unwrap();
                 assert_eq!(text(command.action, command.scope, cx), None, "{id:?} has no binding");
             }
-            assert_eq!(COMMANDS.len(), expected.len() + 32, "every command is in the table");
+            assert_eq!(COMMANDS.len(), expected.len() + 33, "every command is in the table");
         });
     }
 }

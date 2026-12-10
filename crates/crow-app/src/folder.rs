@@ -3177,6 +3177,7 @@ mod tests {
             path: PathBuf::from("/").join(name),
             is_dir,
             is_symlink: false,
+            is_alias: false,
             icon_kind: crow_fs::IconKind::default(),
             hidden: false,
             dataless: false,

@@ -318,9 +318,12 @@ impl Places {
             R::NewFolder { parent } | R::NewFile { parent } => (vec![parent.clone()], None),
             R::Rename { path, .. } => (parents(&mut std::iter::once(path)), None),
             R::BatchRename { moves } => (parents(&mut moves.iter().map(|m| &m.source)), None),
-            R::Duplicate { paths } | R::Trash { paths } | R::DeletePermanently { paths } | R::Compress { paths } => {
-                (parents(&mut paths.iter()), None)
-            }
+            R::Duplicate { paths }
+            | R::Trash { paths }
+            | R::DeletePermanently { paths }
+            | R::Compress { paths }
+            | R::MakeAlias { paths }
+            | R::MakeSymlink { paths } => (parents(&mut paths.iter()), None),
             R::Copy { paths, into } | R::Move { paths, into } => (parents(&mut paths.iter()), Some(into.clone())),
         };
         Self { from, into }
@@ -637,7 +640,9 @@ fn plan_paths(plan: &Plan) -> Vec<&Path> {
         Request::Duplicate { paths }
         | Request::Trash { paths }
         | Request::DeletePermanently { paths }
-        | Request::Compress { paths } => paths.iter().map(PathBuf::as_path).collect(),
+        | Request::Compress { paths }
+        | Request::MakeAlias { paths }
+        | Request::MakeSymlink { paths } => paths.iter().map(PathBuf::as_path).collect(),
         Request::Copy { paths, into } | Request::Move { paths, into } => {
             paths.iter().map(PathBuf::as_path).chain(std::iter::once(into.as_path())).collect()
         }
@@ -822,7 +827,7 @@ fn launch_job(id: RequestId, plan: Plan, cx: &mut App) {
             active.progress.total_bytes,
         )
     };
-    let options = JobOptions { archiver, ..JobOptions::default() };
+    let options = JobOptions { archiver, alias_writer: Arc::new(crow_macos::AliasFiles), ..JobOptions::default() };
     // The worker is a plain std thread; its wakeups must not reach GPUI's
     // scheduler (the test scheduler asserts on off-thread scheduling). Drain a
     // std channel from a UI task instead; one timer runs only while a job does.

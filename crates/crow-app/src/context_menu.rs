@@ -29,6 +29,9 @@ const ITEMS: &[Slot] = &[
     Some(CommandId::Rename),
     Some(CommandId::Duplicate),
     Some(CommandId::Compress),
+    Some(CommandId::MakeAlias),
+    Some(CommandId::MakeSymlink),
+    Some(CommandId::ShowOriginal),
     Some(CommandId::Copy),
     Some(CommandId::Cut),
     Some(CommandId::Paste),
@@ -75,15 +78,18 @@ pub fn slots(kind: MenuKind) -> &'static [Slot] {
 /// not. Without one the iCloud group and its separator are left out, so a local
 /// file's menu has no greyed iCloud lines. The menu's lines and the chosen index
 /// both go through this, so they agree.
-pub fn slots_for(kind: MenuKind, cloud: bool) -> Vec<Slot> {
+pub fn slots_for(kind: MenuKind, groups: Groups) -> Vec<Slot> {
     let all = slots(kind);
     let is_cloud = |slot: &Slot| {
         matches!(slot, Some(CommandId::DownloadNow | CommandId::RemoveDownload | CommandId::KeepDownloaded))
     };
+    let cloud = groups.cloud;
     let mut out = Vec::with_capacity(all.len());
     let mut skip_separator = false;
     for slot in all {
-        if !cloud && is_cloud(slot) {
+        if !groups.link && *slot == Some(CommandId::ShowOriginal) {
+            // One line inside a run: no separator to drop.
+        } else if !cloud && is_cloud(slot) {
             skip_separator = true;
         } else if !cloud && skip_separator && slot.is_none() {
             skip_separator = false;
@@ -93,6 +99,22 @@ pub fn slots_for(kind: MenuKind, cloud: bool) -> Vec<Slot> {
         }
     }
     out
+}
+
+/// The lines of a menu that only show when they apply, the way Finder's iCloud lines
+/// only show for iCloud items: a disabled line would only be clutter there.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Groups {
+    /// Download Now, Remove Download, Keep Downloaded (and their separator).
+    pub cloud: bool,
+    /// Show Original: the item under the cursor is an alias or a symbolic link.
+    pub link: bool,
+}
+
+impl Groups {
+    pub const NONE: Groups = Groups { cloud: false, link: false };
+    #[cfg(test)]
+    pub const ALL: Groups = Groups { cloud: true, link: true };
 }
 
 /// What decides which items can act right now.
@@ -111,12 +133,19 @@ pub struct MenuState {
     pub kept: bool,
     /// The selection sits on a read-only volume: nothing new can be made beside it.
     pub read_only: bool,
+    /// The item under the cursor is an alias or a symbolic link (Show Original).
+    pub has_link: bool,
 }
 
 impl MenuState {
     /// The selection holds an iCloud item: the iCloud group is in the menu.
     pub fn has_cloud(self) -> bool {
         self.can_keep
+    }
+
+    /// Which conditional groups the menu shows.
+    pub fn groups(self) -> Groups {
+        Groups { cloud: self.has_cloud(), link: self.has_link }
     }
 }
 
@@ -134,7 +163,7 @@ pub fn enabled(id: CommandId, state: MenuState) -> bool {
         CommandId::DownloadNow => state.can_download,
         CommandId::RemoveDownload => state.can_remove_download,
         CommandId::KeepDownloaded => state.can_keep,
-        CommandId::Compress => state.selected >= 1 && !state.read_only,
+        CommandId::Compress | CommandId::MakeAlias | CommandId::MakeSymlink => state.selected >= 1 && !state.read_only,
         _ => true,
     }
 }
@@ -166,7 +195,7 @@ pub fn entries(
     selection: &[String],
     cx: &App,
 ) -> Vec<ContextMenuEntry> {
-    slots_for(kind, state.has_cloud())
+    slots_for(kind, state.groups())
         .iter()
         .map(|slot| match slot {
             None => ContextMenuEntry::Separator,
@@ -521,8 +550,8 @@ mod tests {
     #[test]
     fn the_icloud_group_is_left_out_without_an_icloud_item_and_indexes_follow() {
         let cloud = [CommandId::DownloadNow, CommandId::RemoveDownload, CommandId::KeepDownloaded];
-        let with = slots_for(MenuKind::Items, true);
-        let without = slots_for(MenuKind::Items, false);
+        let with = slots_for(MenuKind::Items, Groups::ALL);
+        let without = slots_for(MenuKind::Items, Groups { link: true, ..Groups::NONE });
         assert_eq!(with, slots(MenuKind::Items), "an iCloud selection gets every line");
         assert!(cloud.iter().all(|id| with.contains(&Some(*id))));
         assert!(cloud.iter().all(|id| !without.contains(&Some(*id))));
@@ -538,7 +567,17 @@ mod tests {
             position(&with, CommandId::MoveToTrash).unwrap() - 4,
             position(&without, CommandId::MoveToTrash).unwrap()
         );
-        assert_eq!(slots_for(MenuKind::Folder, false), slots(MenuKind::Folder));
+        assert_eq!(slots_for(MenuKind::Folder, Groups::NONE), slots(MenuKind::Folder));
+    }
+
+    #[test]
+    fn show_original_is_only_in_the_menu_for_a_link() {
+        let with = slots_for(MenuKind::Items, Groups { link: true, ..Groups::NONE });
+        let without = slots_for(MenuKind::Items, Groups::NONE);
+        let at = with.iter().position(|slot| *slot == Some(CommandId::ShowOriginal)).expect("for a link");
+        assert_eq!(with[at - 1], Some(CommandId::MakeSymlink), "after Make Symbolic Link, as in Finder");
+        assert!(!without.contains(&Some(CommandId::ShowOriginal)));
+        assert_eq!(without.len(), with.len() - 1);
     }
 
     #[test]
