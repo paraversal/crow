@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use crow_macos::{ComboDrag, ContextMenuEntry, QuickLookKey, Sound, SpotlightHit};
-use gpui::{App, Global, Window};
+use crow_macos::{ComboDrag, ContextMenuEntry, OpenWithApp, OpenWithApps, QuickLookKey, Sound, SpotlightHit};
+use gpui::{App, Bounds, Global, Pixels, Window};
 
 /// One method per escaping effect. `Send + Sync` so background tasks (opening a
 /// config file, ejecting a disk, Spotlight) can hold the same seam.
@@ -27,6 +27,16 @@ pub trait Effects: Send + Sync {
     fn open_folder_in_finder(&self, path: &Path) -> bool;
     /// Show `paths` selected in Finder windows.
     fn reveal_in_finder(&self, paths: &[PathBuf]);
+    /// The apps that open every one of `paths`, the shared default first. Blocks on
+    /// Launch Services: call it off the main thread.
+    fn apps_to_open(&self, paths: &[PathBuf]) -> OpenWithApps;
+    /// Every installed app, for Open With's chooser. Reads the disk: off the main thread.
+    fn installed_apps(&self) -> Vec<OpenWithApp>;
+    /// Open `paths` together in `app`.
+    fn open_with(&self, paths: &[PathBuf], app: &Path) -> Result<(), String>;
+    /// Share… `paths`: the system's share picker, pointing at `anchor` (window coordinates).
+    /// False when it could not open.
+    fn share(&self, window: &mut Window, paths: Vec<PathBuf>, anchor: Bounds<Pixels>) -> bool;
     /// Open `path` in the terminal app `app` (`open -a`); the folder is its document.
     fn open_terminal(&self, app: &str, path: &Path) -> Result<(), String>;
 
@@ -59,6 +69,10 @@ pub trait Effects: Send + Sync {
         entries: Vec<ContextMenuEntry>,
         done: Box<dyn FnOnce(Option<usize>)>,
     ) -> bool;
+    /// Keep the current event for a context menu whose lines are still being read off the
+    /// main thread (Open With's apps); the returned call shows it there later, as
+    /// `show_context_menu` would have. `None` when no menu can open.
+    fn hold_context_menu(&self, window: &mut Window) -> Option<HeldMenu>;
     fn show_about_panel(&self);
     fn set_app_icon(&self, png: &[u8]);
     /// Start a native drag of `drag`'s items; false to let GPUI's own drag run.
@@ -96,6 +110,9 @@ pub trait Effects: Send + Sync {
     fn as_any(&self) -> &dyn std::any::Any;
 }
 
+/// A context menu waiting for its lines: call it with them and the choice callback.
+pub type HeldMenu = Box<dyn FnOnce(Vec<ContextMenuEntry>, Box<dyn FnOnce(Option<usize>)>) -> bool>;
+
 /// The real thing: AppKit, `open(1)`, `mdfind` and `diskutil`, exactly as before.
 pub struct SystemEffects;
 
@@ -122,6 +139,32 @@ impl Effects for SystemEffects {
 
     fn reveal_in_finder(&self, paths: &[PathBuf]) {
         crow_macos::reveal_in_finder(paths);
+    }
+
+    fn apps_to_open(&self, paths: &[PathBuf]) -> OpenWithApps {
+        crow_macos::apps_to_open(paths)
+    }
+
+    fn installed_apps(&self) -> Vec<OpenWithApp> {
+        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+        crow_fs::apps::list_applications(&crow_fs::apps::application_folders(&home))
+            .into_iter()
+            .map(|path| OpenWithApp { name: crow_macos::app_name(&path), path })
+            .collect()
+    }
+
+    fn open_with(&self, paths: &[PathBuf], app: &Path) -> Result<(), String> {
+        crow_macos::open_with_app(paths, app)
+    }
+
+    fn share(&self, window: &mut Window, paths: Vec<PathBuf>, anchor: Bounds<Pixels>) -> bool {
+        let anchor = crow_macos::ShareAnchor {
+            x: f32::from(anchor.left()),
+            y: f32::from(anchor.top()),
+            width: f32::from(anchor.size.width),
+            height: f32::from(anchor.size.height),
+        };
+        crow_macos::show_share_picker(window, paths, anchor)
     }
 
     fn open_terminal(&self, app: &str, path: &Path) -> Result<(), String> {
@@ -191,6 +234,11 @@ impl Effects for SystemEffects {
         done: Box<dyn FnOnce(Option<usize>)>,
     ) -> bool {
         crow_macos::show_context_menu(window, entries, done)
+    }
+
+    fn hold_context_menu(&self, window: &mut Window) -> Option<HeldMenu> {
+        let anchor = crow_macos::capture_menu_anchor(window)?;
+        Some(Box::new(move |entries, done| anchor.show(entries, done)))
     }
 
     fn show_about_panel(&self) {
@@ -308,6 +356,11 @@ pub enum Call {
     OpenInDefaultApp(PathBuf),
     OpenFolderInFinder(PathBuf),
     RevealInFinder(Vec<PathBuf>),
+    Share(Vec<PathBuf>),
+    AppsToOpen(Vec<PathBuf>),
+    InstalledApps,
+    /// The files, then the app.
+    OpenWith(Vec<PathBuf>, PathBuf),
     OpenTerminal(String, PathBuf),
     ToggleQuickLook(PathBuf),
     UpdateQuickLook(PathBuf),
@@ -358,6 +411,10 @@ struct Script {
     written: Vec<String>,
     /// Scripted Spotlight answers, one batch queue per call. Empty means no hits.
     spotlight_hits: std::collections::VecDeque<Vec<SpotlightHit>>,
+    /// What `apps_to_open` answers.
+    open_with_apps: OpenWithApps,
+    /// What `installed_apps` answers.
+    installed_apps: Vec<OpenWithApp>,
 }
 
 /// Records every effect and answers from [`Script`]. Installed by
@@ -365,8 +422,8 @@ struct Script {
 /// the item's action to run.
 #[cfg(any(test, feature = "fuzz"))]
 pub struct RecordingEffects {
-    calls: std::sync::Mutex<Vec<Call>>,
-    script: std::sync::Mutex<Script>,
+    calls: Arc<std::sync::Mutex<Vec<Call>>>,
+    script: Arc<std::sync::Mutex<Script>>,
     /// Keep the paths of `write_file_urls` calls. Tests assert them; the live
     /// fuzzer never reads them, and a 100k copy would clone every path.
     record_file_urls: bool,
@@ -384,8 +441,8 @@ impl Default for RecordingEffects {
 impl RecordingEffects {
     pub fn new() -> Self {
         RecordingEffects {
-            calls: std::sync::Mutex::new(Vec::new()),
-            script: std::sync::Mutex::new(Script::default()),
+            calls: Arc::new(std::sync::Mutex::new(Vec::new())),
+            script: Arc::new(std::sync::Mutex::new(Script::default())),
             record_file_urls: true,
         }
     }
@@ -458,6 +515,13 @@ impl RecordingEffects {
     /// Whether native drops arrive while the button is still down.
     pub fn set_premature_drop(&self, premature: bool) {
         self.script.lock().expect("the effect script is not poisoned").premature_drop = premature;
+    }
+
+    /// What Open With offers for any files, and what its chooser lists.
+    pub fn set_open_with_apps(&self, apps: OpenWithApps, installed: Vec<OpenWithApp>) {
+        let mut script = self.script.lock().expect("the effect script is not poisoned");
+        script.open_with_apps = apps;
+        script.installed_apps = installed;
     }
 
     /// Answer the next Spotlight calls with these batches, in order.
@@ -537,6 +601,25 @@ impl Effects for RecordingEffects {
         self.record(Call::RevealInFinder(paths.to_vec()));
     }
 
+    fn share(&self, _window: &mut Window, paths: Vec<PathBuf>, _anchor: Bounds<Pixels>) -> bool {
+        self.record(Call::Share(paths));
+        true
+    }
+
+    fn apps_to_open(&self, paths: &[PathBuf]) -> OpenWithApps {
+        self.record(Call::AppsToOpen(paths.to_vec()));
+        self.script.lock().expect("the effect script is not poisoned").open_with_apps.clone()
+    }
+
+    fn installed_apps(&self) -> Vec<OpenWithApp> {
+        self.record(Call::InstalledApps);
+        self.script.lock().expect("the effect script is not poisoned").installed_apps.clone()
+    }
+
+    fn open_with(&self, paths: &[PathBuf], app: &Path) -> Result<(), String> {
+        self.open_result(Call::OpenWith(paths.to_vec(), app.to_path_buf()))
+    }
+
     fn open_terminal(&self, app: &str, path: &Path) -> Result<(), String> {
         self.open_result(Call::OpenTerminal(app.to_owned(), path.to_path_buf()))
     }
@@ -596,26 +679,15 @@ impl Effects for RecordingEffects {
         entries: Vec<ContextMenuEntry>,
         done: Box<dyn FnOnce(Option<usize>)>,
     ) -> bool {
-        self.record(Call::ContextMenu(entries));
-        let (scripted, refuse) = {
-            let script = self.script.lock().expect("the effect script is not poisoned");
-            (script.context_menu_choice, script.refuse_context_menu)
-        };
-        if refuse {
-            return false;
+        recorded_menu(&self.calls, &self.script, entries, done)
+    }
+
+    fn hold_context_menu(&self, _window: &mut Window) -> Option<HeldMenu> {
+        if self.script.lock().expect("the effect script is not poisoned").refuse_context_menu {
+            return None;
         }
-        match scripted {
-            Some(choice) => {
-                done(choice);
-                true
-            }
-            // No script: the menu "stays open" (the callback is never answered), so a
-            // test can call `choose_context_item` itself.
-            None => {
-                std::mem::forget(done);
-                true
-            }
-        }
+        let (calls, script) = (self.calls.clone(), self.script.clone());
+        Some(Box::new(move |entries, done| recorded_menu(&calls, &script, entries, done)))
     }
 
     fn show_about_panel(&self) {
@@ -684,5 +756,35 @@ impl Effects for RecordingEffects {
 
     fn as_any(&self) -> &dyn std::any::Any {
         self
+    }
+}
+
+/// The recorder's context menu: record the lines, then answer from the script.
+#[cfg(any(test, feature = "fuzz"))]
+fn recorded_menu(
+    calls: &std::sync::Mutex<Vec<Call>>,
+    script: &std::sync::Mutex<Script>,
+    entries: Vec<ContextMenuEntry>,
+    done: Box<dyn FnOnce(Option<usize>)>,
+) -> bool {
+    calls.lock().expect("the effect recorder is not poisoned").push(Call::ContextMenu(entries));
+    let (scripted, refuse) = {
+        let script = script.lock().expect("the effect script is not poisoned");
+        (script.context_menu_choice, script.refuse_context_menu)
+    };
+    if refuse {
+        return false;
+    }
+    match scripted {
+        Some(choice) => {
+            done(choice);
+            true
+        }
+        // No script: the menu "stays open" (the callback is never answered), so a
+        // test can call `choose_context_item` itself.
+        None => {
+            std::mem::forget(done);
+            true
+        }
     }
 }

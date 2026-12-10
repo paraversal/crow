@@ -223,6 +223,7 @@ struct Exits {
     git_review: Option<crate::motion_ui::Leaving<git_review::GitReview>>,
     column_picker: Option<crate::motion_ui::Leaving<column_picker::ColumnPicker>>,
     tag_picker: Option<crate::motion_ui::Leaving<tag_picker::TagPicker>>,
+    app_chooser: Option<crate::motion_ui::Leaving<app_chooser::AppChooser>>,
 }
 
 pub struct CrowWindow {
@@ -234,6 +235,8 @@ pub struct CrowWindow {
     git_review: Option<git_review::GitReview>,
     column_picker: Option<column_picker::ColumnPicker>,
     tag_picker: Option<tag_picker::TagPicker>,
+    /// Open With's app chooser (Other…, the palette's Open With…).
+    app_chooser: Option<app_chooser::AppChooser>,
     /// Benchmark runs leave Recent alone, so its saves don't land in the measurement.
     bench: bool,
     show_hidden: bool,
@@ -437,6 +440,7 @@ impl CrowWindow {
             git_review: None,
             column_picker: None,
             tag_picker: None,
+            app_chooser: None,
             bench,
             show_hidden,
             search_includes_hidden,
@@ -530,6 +534,7 @@ impl CrowWindow {
             || self.git_review.is_some()
             || self.column_picker.is_some()
             || self.tag_picker.is_some()
+            || self.app_chooser.is_some()
     }
 
     /// The focus surfaces the topmost overlay owns, in the precedence the fuzzer's
@@ -559,6 +564,8 @@ impl CrowWindow {
             }
         } else if let Some(palette) = &self.palette {
             allowed.push(("palette", palette.input.read(cx).focus_handle(cx)));
+        } else if let Some(chooser) = &self.app_chooser {
+            allowed.push(("app chooser", chooser.input.read(cx).focus_handle(cx)));
         } else if let Some(picker) = &self.picker {
             allowed.push(("picker", picker.focus.clone()));
         } else if let Some(picker) = &self.column_picker {
@@ -1471,7 +1478,14 @@ impl CrowWindow {
                     crow_core::toolbar::ToolbarItem::Pinned(id) => {
                         let Some(pin) = pins.iter().find(|pin| pin.id == id).copied() else { continue };
                         let label = crate::context_menu::title(crate::context_menu::command(pin.command));
-                        let enabled = has_folder && crate::context_menu::enabled(pin.command, state);
+                        // Share… acts on the selection, as Finder's toolbar button does; every
+                        // other pin on the folder.
+                        let enabled = has_folder
+                            && if pin.command == palette::CommandId::Share {
+                                self.pane().read(cx).selected_count(cx) > 0
+                            } else {
+                                crate::context_menu::enabled(pin.command, state)
+                            };
                         group.child(
                             nav_button(
                                 pin.selector,
@@ -1482,9 +1496,9 @@ impl CrowWindow {
                                 crate::context_menu::command(pin.command).action,
                                 cx,
                             )
-                            .on_click(cx.listener(move |this, _, window, cx| {
+                            .on_click(cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
                                 if enabled {
-                                    this.run_pinned(pin.command, window, cx);
+                                    this.run_pinned(pin.command, click_anchor(event), window, cx);
                                 }
                             }))
                             .on_mouse_down(
@@ -2280,9 +2294,20 @@ impl CrowWindow {
         cx.notify();
     }
 
-    /// A pinned button: run its command as the folder menu's line does.
-    fn run_pinned(&mut self, command: palette::CommandId, window: &mut Window, cx: &mut Context<Self>) {
-        self.run_folder_command(command, window, cx);
+    /// A pinned button: Share… shares the selection, its popover at the button; the rest
+    /// act on the folder.
+    fn run_pinned(
+        &mut self,
+        command: palette::CommandId,
+        anchor: gpui::Bounds<gpui::Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if command == palette::CommandId::Share {
+            self.pane().update(cx, |pane, cx| pane.share_at(Some(anchor), window, cx));
+        } else {
+            self.run_folder_command(command, window, cx);
+        }
     }
 
     /// Right-click on a pinned toolbar button: the one line, Unpin.
@@ -2328,6 +2353,7 @@ impl CrowWindow {
             || self.git_review.is_some()
             || self.column_picker.is_some()
             || self.tag_picker.is_some()
+            || self.app_chooser.is_some()
         {
             return None;
         }
@@ -2934,6 +2960,9 @@ impl CrowWindow {
             PaneEvent::Run(request) => self.run_request(request.clone(), window, cx),
             PaneEvent::BatchRename(entries) => self.open_batch_rename(entries.clone(), window, cx),
             PaneEvent::ChooseTags => self.open_tag_picker(window, cx),
+            PaneEvent::ChooseApp { paths, suggested } => {
+                self.open_app_chooser(paths.clone(), suggested.clone(), window, cx)
+            }
             PaneEvent::Copy { paths, cut } => self.copy_paths(paths.clone(), *cut, cx),
             PaneEvent::Entered(dir) => {
                 // A stale message would otherwise outlive the place it described (Q2).
@@ -3425,6 +3454,9 @@ impl CrowWindow {
             SearchEvent::Copy { paths, cut } => self.copy_paths(paths.clone(), *cut, cx),
             SearchEvent::Save => self.save_search(&SaveSearch, window, cx),
             SearchEvent::BatchRename(entries) => self.open_batch_rename(entries.clone(), window, cx),
+            SearchEvent::ChooseApp { paths, suggested } => {
+                self.open_app_chooser(paths.clone(), suggested.clone(), window, cx)
+            }
         }
     }
 
@@ -4193,6 +4225,7 @@ impl Render for CrowWindow {
         let column_picker = lend!(column_picker, self.render_column_picker(window, cx));
         let tag_picker = lend!(tag_picker, self.render_tag_picker(cx));
         let palette = lend!(palette, self.render_palette(window, cx));
+        let app_chooser = lend!(app_chooser, self.render_app_chooser(window, cx));
         if !behind.is_empty() {
             window.request_animation_frame();
         }
@@ -4424,6 +4457,7 @@ impl Render for CrowWindow {
             .children(column_picker)
             .children(tag_picker)
             .children(palette)
+            .children(app_chooser)
     }
 }
 
@@ -4501,6 +4535,9 @@ impl CrowWindow {
             ),
             Some(Sheet::Onboarding { .. }) => out.extend(["onboarding-no", "onboarding-show"].map(str::to_owned)),
             _ => {}
+        }
+        if self.app_chooser.is_some() {
+            out.extend((0..6).map(|index| format!("app-chooser-row-{index}")));
         }
         if self.tag_picker.is_some() {
             out.extend((0..8).map(|index| format!("tag-toggle-{index}")));
@@ -4729,6 +4766,7 @@ fn missing_focus_violation(focus_required: bool) -> Option<crate::fuzz::Violatio
 }
 
 mod activity_rows;
+mod app_chooser;
 pub(crate) mod batch_rename;
 pub(crate) mod column_picker;
 pub(crate) mod git_review;
@@ -4738,7 +4776,17 @@ mod path_edit;
 pub(crate) mod saved_query_form;
 pub(crate) mod shelf;
 pub(crate) mod side_panes;
+pub(crate) use app_chooser::open_with;
 mod tag_picker;
+
+/// A toolbar button's click as a small square to point a popover at: the button itself
+/// when it was pressed from the keyboard, the pointer otherwise.
+fn click_anchor(event: &gpui::ClickEvent) -> gpui::Bounds<gpui::Pixels> {
+    match event {
+        gpui::ClickEvent::Keyboard(event) => event.bounds,
+        _ => gpui::Bounds::centered_at(event.position(), gpui::size(px(24.), px(24.))),
+    }
+}
 
 #[cfg(test)]
 mod tests;

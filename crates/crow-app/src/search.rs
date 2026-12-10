@@ -174,6 +174,11 @@ pub enum SearchEvent {
     Save,
     /// Rename the selected results with one rule and one preview.
     BatchRename(Arc<[crow_core::batch_rename::RenameInput]>),
+    /// Open With…: choose an app for these results, the suggested apps first.
+    ChooseApp {
+        paths: Vec<PathBuf>,
+        suggested: crow_macos::OpenWithApps,
+    },
 }
 
 impl EventEmitter<SearchEvent> for SearchView {}
@@ -2820,6 +2825,65 @@ impl SearchView {
         cx.notify();
     }
 
+    /// Share… the selected results, or the cursor's row, the picker at the cursor row's icon.
+    fn share(&mut self, _: &crate::actions::Share, window: &mut Window, cx: &mut Context<Self>) {
+        let mut paths = self.selected_paths();
+        if paths.is_empty()
+            && let Some(row) = self.results.get(self.cursor)
+        {
+            paths.push(row.path.clone());
+        }
+        if paths.is_empty() {
+            return;
+        }
+        // Out of sight: the list's top-left corner, as in a folder.
+        let anchor = self.cursor_anchor().unwrap_or_else(|| {
+            let origin = self.list_bounds.get().map(|bounds| bounds.origin).unwrap_or_default();
+            Bounds::new(origin + gpui::point(px(RESULT_INSET), px(0.)), gpui::size(px(ROW_HEIGHT), px(ROW_HEIGHT)))
+        });
+        if !crate::effects::effects(cx).share(window, paths, anchor) {
+            crate::operations::message("Share isn't available here", false, cx);
+        }
+    }
+
+    /// Open With…: the chooser for the selected results (or the cursor's), when none is a
+    /// plain folder.
+    fn open_with(&mut self, _: &crate::actions::OpenWith, _: &mut Window, cx: &mut Context<Self>) {
+        let selected: Vec<&Row> = self.results.iter().filter(|row| self.selection.contains(&row.path)).collect();
+        let rows = if selected.is_empty() { self.results.get(self.cursor).into_iter().collect() } else { selected };
+        if rows.is_empty() {
+            crate::operations::message("Select the files to open", false, cx);
+            return;
+        }
+        if rows.iter().any(|row| row.is_dir && !row.is_package) {
+            crate::operations::message("Folders open in Crow", false, cx);
+            return;
+        }
+        let targets: Vec<PathBuf> = rows.iter().map(|row| row.path.clone()).collect();
+        let effects = crate::effects::effects(cx);
+        let lookup = {
+            let targets = targets.clone();
+            cx.background_spawn(async move { effects.apps_to_open(&targets) })
+        };
+        cx.spawn(async move |this, cx| {
+            let suggested = lookup.await;
+            this.update(cx, |_, cx| cx.emit(SearchEvent::ChooseApp { paths: targets, suggested })).ok();
+        })
+        .detach();
+    }
+
+    /// The cursor row's icon in the window, for a popover to point at; `None` when the row
+    /// is out of sight.
+    fn cursor_anchor(&self) -> Option<Bounds<Pixels>> {
+        let bounds = self.list_bounds.get()?;
+        let offset = f32::from(self.scroll.0.borrow().base_handle.offset().y);
+        let top = bounds.top() + px(offset + self.cursor as f32 * ROW_HEIGHT);
+        let row =
+            Bounds::new(gpui::point(bounds.left() + px(RESULT_INSET), top), gpui::size(px(ROW_HEIGHT), px(ROW_HEIGHT)));
+        let clipped = row.intersect(&bounds);
+        (clipped.size.height > px(0.)).then_some(clipped)
+    }
+
     fn move_to_trash(&mut self, _: &MoveToTrash, _: &mut Window, cx: &mut Context<Self>) {
         self.trash_selected(false, cx);
     }
@@ -2841,6 +2905,8 @@ impl SearchView {
             CommandId::Copy => self.copy_selected(false, cx),
             CommandId::Cut => self.copy_selected(true, cx),
             CommandId::CopyPath => self.copy_path(&CopyPath, window, cx),
+            CommandId::Share => self.share(&crate::actions::Share, window, cx),
+            CommandId::OpenWith => self.open_with(&crate::actions::OpenWith, window, cx),
             CommandId::MoveToTrash => self.trash_selected(false, cx),
             CommandId::DeletePermanently => self.trash_selected(true, cx),
             CommandId::SelectAll => self.select_all(&SelectAll, window, cx),
@@ -3636,6 +3702,8 @@ impl SearchView {
             .on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::cut))
             .on_action(cx.listener(Self::copy_path))
+            .on_action(cx.listener(Self::share))
+            .on_action(cx.listener(Self::open_with))
             .on_action(cx.listener(Self::move_to_trash))
             .on_action(cx.listener(Self::delete_permanently))
             .on_action(cx.listener(Self::close_action))
