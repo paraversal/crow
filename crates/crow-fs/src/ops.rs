@@ -1662,16 +1662,11 @@ fn undo_step(
 
 /// A failed tag write, with a read-only volume said plainly.
 pub(crate) fn tag_error(path: &Path, error: io::Error) -> OpError {
-    if error.raw_os_error() == Some(libc_erofs()) {
+    if error.raw_os_error() == Some(libc::EROFS) {
         OpError::ReadOnly(path.to_path_buf())
     } else {
         OpError::Io(path.to_path_buf(), Arc::new(error))
     }
-}
-
-/// `EROFS` (30 on macOS and Linux).
-const fn libc_erofs() -> i32 {
-    30
 }
 
 #[cfg(test)]
