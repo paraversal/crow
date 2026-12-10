@@ -44,8 +44,11 @@ Both skills are generic. The Crow specifics are in the next section and win wher
 ## Docs that must follow the code
 A change that adds or removes a feature updates `docs/features.md` in the same commit. `docs/keys.md` and `docs/configuration.md` are generated and checked by tests: after a keymap or config-default change run `CROW_UPDATE_DOCS=1 cargo test -p crow-app keys_doc` and `CROW_UPDATE_DOCS=1 cargo test -p crow-core --test docs`.
 
+## Commands
+`just --list` shows the commands below as recipes: `just check` before every commit, `just app` for the hand-test build, `just docs` after a keymap or config-default change, `just bench`. Add a recipe when you add a command.
+
 ## Before every commit
-`cargo fmt --check` · `cargo clippy --workspace --all-targets -- -D warnings` · `cargo test --workspace`. CI runs the same on macOS.
+`just check`, which runs `cargo fmt --check` · `cargo clippy --workspace --all-targets -- -D warnings` · `cargo test --workspace`. CI runs the same on macOS.
 
 ## Git
 One branch and PR per milestone or fix list; squash-merged to `main` by the user after CI is green and they've hand-tested. Don't merge yourself. `./scripts/bundle.sh` builds `target/bundle/Crow.app` for hand tests.

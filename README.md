@@ -93,7 +93,7 @@ From source:
 
 ## Status
 
-Version 0.1.0, the first public release. Crow is a daily driver for its author, but young: expect rough edges, and please [open an issue](https://github.com/paraversal/crow/issues) for any you find.
+Version 0.2.0. Crow is a daily driver for its author, but young: expect rough edges, and please [open an issue](https://github.com/paraversal/crow/issues) for any you find.
 
 ## Development
 

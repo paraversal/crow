@@ -1129,7 +1129,7 @@ checksum = "a31eee39dddec8330830986fcd7625edb5a24ec90ea038215273bbc3adb08ac6"
 
 [[package]]
 name = "crow-app"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1160,7 +1160,7 @@ dependencies = [
 
 [[package]]
 name = "crow-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "crow-fs",
  "crow-theme",
@@ -1177,7 +1177,7 @@ dependencies = [
 
 [[package]]
 name = "crow-fs"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "libc",
  "notify",
@@ -1192,7 +1192,7 @@ dependencies = [
 
 [[package]]
 name = "crow-macos"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "block2 0.6.2",
  "crow-fs",
@@ -1215,7 +1215,7 @@ dependencies = [
 
 [[package]]
 name = "crow-plugin"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "crow-core",
  "libc",
@@ -1230,7 +1230,7 @@ dependencies = [
 
 [[package]]
 name = "crow-plugin-git"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "crow-fs",
  "gix",
@@ -1239,7 +1239,7 @@ dependencies = [
 
 [[package]]
 name = "crow-search"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "crow-core",
  "crow-fs",
@@ -1257,7 +1257,7 @@ dependencies = [
 
 [[package]]
 name = "crow-theme"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "notify",
  "serde",
