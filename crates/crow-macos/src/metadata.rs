@@ -22,7 +22,7 @@ use objc2_quick_look_thumbnailing::{
     QLThumbnailGenerationRequest, QLThumbnailGenerationRequestRepresentationTypes, QLThumbnailGenerator,
     QLThumbnailRepresentation,
 };
-use objc2_uniform_type_identifiers::{UTType, UTTypeFolder};
+use objc2_uniform_type_identifiers::{UTType, UTTypeDirectory, UTTypeFolder, UTTypePackage};
 
 use crate::ns_url;
 
@@ -35,6 +35,26 @@ static KINDS: LazyLock<KindCache> = LazyLock::new(Default::default);
 type TypeCache = Mutex<HashMap<(String, bool), Option<Arc<[Arc<str>]>>>>;
 
 static TYPES: LazyLock<TypeCache> = LazyLock::new(Default::default);
+
+/// Whether Launch Services declares this directory extension to be a package.
+/// Call off the main thread. The lookup takes an extension, so it never reads
+/// the item itself or follows its links.
+pub fn package_type(ext: &str) -> bool {
+    autoreleasepool(|_| {
+        // SAFETY: the UTType constants are immutable for the process lifetime.
+        let (directory, package) = unsafe { (UTTypeDirectory, UTTypePackage) };
+        UTType::typeWithFilenameExtension_conformingToType(&NSString::from_str(ext), directory)
+            .is_some_and(|kind| kind.conformsToType(package))
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn launch_services_recognizes_directory_packages() {
+    assert!(package_type("rtfd"));
+    assert!(package_type("app"));
+    assert!(!package_type("xcassets"));
+}
 
 /// Finder's "Kind" for a file extension (`"Markdown Document"`, `"Folder"`, …),
 /// localized by the system and cached per extension.

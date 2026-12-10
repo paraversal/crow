@@ -708,7 +708,7 @@ impl<'a> Runner<'a> {
             for path in paths {
                 self.checkpoint()?;
                 let name = file_name_os(path)?;
-                let is_dir = path.symlink_metadata().is_ok_and(|meta| meta.is_dir());
+                let is_dir = path.symlink_metadata().is_ok_and(|meta| meta.is_dir()) && !read_package_path(path);
                 // Two selected items with one name (from search results) both go in.
                 let dest = std::iter::once(items.join(name))
                     .chain(keep_both_candidates(&items, name, is_dir))
@@ -940,7 +940,8 @@ impl<'a> Runner<'a> {
                 Decision::KeepBoth => {
                     let parent = target.parent().ok_or_else(|| Stop::Failed(OpError::NotFound(target.clone())))?;
                     let name = file_name_os(&item.target)?;
-                    let is_dir = item.source_identity.as_ref().is_some_and(|source| source.kind == EntryKind::Dir);
+                    let is_dir = item.source_identity.as_ref().is_some_and(|source| source.kind == EntryKind::Dir)
+                        && !read_package_path(source);
                     // Names already taken do not use up the retry budget; it is for
                     // names that appear while the copy is being placed.
                     let free = keep_both_candidates(parent, name, is_dir).filter(|candidate| !exists(candidate));

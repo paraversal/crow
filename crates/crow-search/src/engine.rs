@@ -180,6 +180,7 @@ pub struct Query {
 pub struct Hit {
     pub path: PathBuf,
     pub is_dir: bool,
+    pub is_package: bool,
     /// A dot name, or the macOS Finder hidden flag (`UF_HIDDEN`).
     pub hidden: bool,
     /// Higher is a better fuzzy name match; content hits score 0.
@@ -464,11 +465,12 @@ pub fn search(root: &Path, query: &Query, mut sink: impl FnMut(Vec<Hit>), contro
                     let name = name.to_string_lossy();
                     let hidden = is_hidden(name.as_ref(), metadata.as_ref());
                     let path = entry.path();
+                    let is_package = is_dir && crow_fs::read_package_path(path);
                     // These folders can match themselves, but a predicate miss
                     // must still prune their descendants.
                     let skip_reason = if is_dir && !enter_hidden && name.starts_with('.') {
                         Some(SkipReason::HiddenFolder)
-                    } else if is_dir && !enter_packages && crow_fs::is_package_name(name.as_ref()) {
+                    } else if is_package && !enter_packages {
                         Some(SkipReason::Package)
                     } else {
                         None
@@ -510,6 +512,7 @@ pub fn search(root: &Path, query: &Query, mut sink: impl FnMut(Vec<Hit>), contro
                         let hit = Hit {
                             path: path.to_path_buf(),
                             is_dir,
+                            is_package,
                             hidden,
                             score: 0,
                             kind: HitKind::Metadata { kind: predicates.kind.clone() },
@@ -534,6 +537,7 @@ pub fn search(root: &Path, query: &Query, mut sink: impl FnMut(Vec<Hit>), contro
                         let _ = tx.send(vec![Hit {
                             path: path.to_path_buf(),
                             is_dir,
+                            is_package,
                             hidden,
                             score,
                             kind: HitKind::Name { ranges },
@@ -923,6 +927,7 @@ impl Sink for ContentSink<'_> {
         self.hits.push(Hit {
             path: self.path.to_path_buf(),
             is_dir: false,
+            is_package: false,
             hidden: self.hidden,
             score: 0,
             kind: HitKind::Content { line: mat.line_number().unwrap_or(0), text: text.to_owned(), ranges, more: 0 },
@@ -1595,6 +1600,7 @@ mod tests {
         Hit {
             path: PathBuf::from(path),
             is_dir: false,
+            is_package: false,
             hidden: false,
             score: 1,
             kind: HitKind::Name { ranges: Vec::new() },

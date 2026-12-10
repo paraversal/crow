@@ -888,6 +888,7 @@ mod tests {
             is_dir: true,
             is_symlink: true,
             is_alias: false,
+            package: Default::default(),
             icon_kind: crow_fs::IconKind::Path,
             hidden: false,
             dataless: false,

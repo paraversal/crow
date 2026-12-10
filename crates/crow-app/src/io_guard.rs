@@ -29,6 +29,9 @@ const PATTERNS: &[&str] = &[
     "crow_macos::icon_png(",
     "crow_macos::permissions(",
     "crow_macos::resolve_alias(",
+    "crow_fs::read_package_path(",
+    "entry.resolve_package(",
+    "entry.resolve_package_in_kind_order(",
     "symlink_original(",
     "write_atomic(",
     // Config and theme loaders: each reads a file, so the call hides disk work

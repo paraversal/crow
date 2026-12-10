@@ -141,7 +141,8 @@ fn walk_tree(
 #[cfg(target_os = "macos")]
 mod imp {
     use super::{Cancel, Visit, Walk, walk_tree};
-    use crate::listing::{is_package_path, is_unsupported, list_raw};
+    use crate::listing::{is_unsupported, list_raw};
+    use crate::packages::Package;
     use std::path::{Path, PathBuf};
 
     pub(super) fn walk_dir(
@@ -175,7 +176,7 @@ mod imp {
                     walk.symlink(entry.size, count);
                 } else if entry.is_dir() {
                     let path = entry.path();
-                    let package = is_package_path(&path);
+                    let package = Package::resolve(&path, entry.finder_flags) != Package::Ordinary;
                     walk.dir(count);
                     subdirs.push((path, count && !package));
                 } else {
@@ -202,7 +203,7 @@ mod imp {
 
 mod portable {
     use super::{Cancel, Visit, Walk};
-    use crate::listing::is_package_path;
+    use crate::listing::read_package_path;
     use std::os::unix::fs::MetadataExt;
     use std::path::{Path, PathBuf};
 
@@ -245,7 +246,7 @@ mod portable {
             if kind.is_symlink() {
                 walk.symlink(meta.len(), count);
             } else if kind.is_dir() {
-                let package = is_package_path(&entry.path());
+                let package = read_package_path(&entry.path());
                 walk.dir(count);
                 subdirs.push((entry.path(), count && !package));
             } else {

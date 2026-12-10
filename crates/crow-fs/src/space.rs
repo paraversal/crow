@@ -225,6 +225,7 @@ pub struct ChildProgress {
 struct Item {
     name: OsString,
     kind: ItemKind,
+    finder_flags: u16,
     dev: u64,
     fileid: u64,
     nlink: u32,
@@ -607,7 +608,12 @@ impl Scan<'_> {
                     return;
                 }
                 let kind = match frame.kind {
-                    Kind::Folder if crate::is_package_path(&path) => Kind::Package,
+                    Kind::Folder
+                        if crate::packages::Package::resolve(&path, item.finder_flags)
+                            != crate::packages::Package::Ordinary =>
+                    {
+                        Kind::Package
+                    }
                     Kind::Folder => Kind::Folder,
                     Kind::Package | Kind::InPackage => Kind::InPackage,
                 };
@@ -696,6 +702,7 @@ fn list_items(dir: &Path, on_batch: &mut dyn FnMut(Vec<Item>) -> bool) -> std::i
                     size: entry.size,
                     alloc: entry.alloc,
                     dataless: crate::cloud::dataless_flags(entry.flags),
+                    finder_flags: entry.finder_flags,
                     name: entry.name,
                 })
                 .collect();
@@ -731,6 +738,7 @@ fn portable_items(dir: &Path, on_batch: &mut dyn FnMut(Vec<Item>) -> bool) -> st
             size: if kind.is_dir() { 0 } else { meta.len() },
             alloc: if kind.is_dir() { 0 } else { meta.blocks() * 512 },
             dataless: crate::cloud::dataless_metadata(&meta),
+            finder_flags: if kind.is_dir() { crate::listing::finder_flags(&entry.path()) } else { 0 },
         });
     }
     on_batch(items);

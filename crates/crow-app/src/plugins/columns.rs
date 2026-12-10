@@ -96,6 +96,7 @@ mod tests {
             is_dir: false,
             is_symlink: false,
             is_alias: false,
+            package: Default::default(),
             icon_kind: crow_fs::IconKind::default(),
             hidden: false,
             dataless: false,

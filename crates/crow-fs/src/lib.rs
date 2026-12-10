@@ -5,6 +5,7 @@
 mod cloud;
 mod listing;
 pub mod ops;
+mod packages;
 pub mod sizes;
 mod snapshot;
 mod sort;
@@ -20,9 +21,10 @@ pub use cloud::{
     status_age_limit,
 };
 pub use listing::{
-    Entry, FolderSample, IconKind, SampleIncomplete, is_package_name, is_package_path, list_dir, list_sample,
-    stat_entry,
+    Entry, FolderSample, IconKind, SampleIncomplete, is_package_name, is_package_path, list_dir, list_dir_cached,
+    list_sample, read_package_path, stat_entry,
 };
+pub use packages::{Package, install_package_types};
 pub use snapshot::{KindOf, Snapshot, apply_changes, apply_stats, read_dir, stat_changes};
 pub use sort::{Sort, SortKey, compare, natural_cmp, sort_entries};
 pub use watch::{FolderChange, FolderWatcher, watch_folder};

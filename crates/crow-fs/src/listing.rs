@@ -7,6 +7,8 @@ use std::os::macos::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+use crate::packages::{HAS_BUNDLE, Package, cached_extension};
+
 /// Whether an item's native icon can be shared by type.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum IconKind {
@@ -26,7 +28,11 @@ impl IconKind {
         }
         if is_dir {
             // Preserve Finder's special folder icons, including packages.
-            return if path.extension().is_some() { Self::Path } else { Self::Folder };
+            return if path.extension().is_some() || finder_flags & HAS_BUNDLE != 0 {
+                Self::Path
+            } else {
+                Self::Folder
+            };
         }
         match mode {
             Some(mode) if mode & 0o111 != 0 => {
@@ -60,6 +66,7 @@ pub struct Entry {
     /// A Finder alias file (the kIsAlias Finder flag, read with the listing). Its
     /// original is only found by resolving it (`crow_macos::resolve_alias`).
     pub is_alias: bool,
+    pub package: Package,
     /// Starts with a dot, or carries the Finder "hidden" flag (like ~/Library).
     pub hidden: bool,
     /// The file is a cloud placeholder (`SF_DATALESS`); reading it would hydrate.
@@ -79,27 +86,46 @@ impl Entry {
 
     /// Application bundles and other packages open rather than navigate.
     pub fn is_package(&self) -> bool {
-        self.is_dir && is_package_name(&self.name)
+        matches!(self.package, Package::Extension | Package::Bundle | Package::ExtensionSortedAsFolder)
+    }
+
+    /// Use the key that placed this row when merging changes into a Kind sort.
+    pub fn sorts_as_package(&self) -> bool {
+        matches!(self.package, Package::Extension | Package::Bundle | Package::FolderSortedAsExtension)
+    }
+
+    /// A new sort can use the current package classification.
+    pub fn reset_package_sort(&mut self) {
+        self.package = match self.package {
+            Package::ExtensionSortedAsFolder => Package::Extension,
+            Package::FolderSortedAsExtension => Package::Ordinary,
+            package => package,
+        };
+    }
+
+    /// Resolve an uncached extension after the initial listing. Run on a worker.
+    pub fn resolve_package(&mut self) {
+        if self.is_dir && !self.is_symlink && self.package != Package::Bundle {
+            self.package = Package::resolve(&self.path, 0);
+        }
+    }
+
+    /// Refresh the displayed package kind and keep the existing Kind sort key.
+    /// Run on a worker.
+    pub fn resolve_package_in_kind_order(&mut self) {
+        let was_package = self.sorts_as_package();
+        self.resolve_package();
+        self.package = match (was_package, self.package) {
+            (false, Package::Extension) => Package::ExtensionSortedAsFolder,
+            (true, Package::Ordinary) => Package::FolderSortedAsExtension,
+            (_, package) => package,
+        };
     }
 }
 
 /// Application bundles and other packages open rather than navigate.
 pub fn is_package_name(name: &str) -> bool {
-    Path::new(name).extension().and_then(|e| e.to_str()).is_some_and(is_package_ext)
-}
-
-/// Extensions of folders that open as one item. The single list for listing,
-/// sizes, rename and duplicate, so they never disagree.
-const PACKAGE_EXTS: [&str; 5] = ["app", "bundle", "framework", "photoslibrary", "pkg"];
-
-/// Whether a folder with this extension is a package. Case-insensitive, like Finder.
-pub(crate) fn is_package_ext(ext: &str) -> bool {
-    PACKAGE_EXTS.iter().any(|known| known.eq_ignore_ascii_case(ext))
-}
-
-/// `is_package_ext` over raw bytes, for names that are not UTF-8.
-pub(crate) fn is_package_ext_bytes(ext: &[u8]) -> bool {
-    PACKAGE_EXTS.iter().any(|known| known.as_bytes().eq_ignore_ascii_case(ext))
+    is_package_path(Path::new(name))
 }
 
 /// The error `getattrlistbulk` gives on volumes that cannot do bulk listing
@@ -109,14 +135,40 @@ pub(crate) fn is_unsupported(error: &std::io::Error) -> bool {
     matches!(error.raw_os_error(), Some(code) if code == libc::ENOTSUP || code == libc::EOPNOTSUPP)
 }
 
-/// The same test for a path, for the size walk.
+/// The cached answer for a directory path when listing metadata isn't available.
 pub fn is_package_path(path: &Path) -> bool {
-    path.file_name().and_then(|name| name.to_str()).is_some_and(is_package_name)
+    path.extension().and_then(|ext| ext.to_str()).is_some_and(cached_extension)
+}
+
+/// Read a known directory's package type and bundle flag. Call on a worker.
+pub fn read_package_path(path: &Path) -> bool {
+    Package::resolve(path, 0) != Package::Ordinary || finder_flags(path) & HAS_BUNDLE != 0
+}
+
+pub(crate) fn finder_flags(path: &Path) -> u16 {
+    #[cfg(target_os = "macos")]
+    {
+        bulk::item_attributes(path).2
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = path;
+        0
+    }
 }
 
 /// List `dir`, calling `on_batch` with entries as they are read (unsorted).
 /// Unreadable entries are skipped rather than failing the whole folder.
 pub fn list_dir(dir: &Path, show_hidden: bool, mut on_batch: impl FnMut(Vec<Entry>)) -> std::io::Result<()> {
+    list_dir_cached(dir, show_hidden, |mut batch| {
+        batch.iter_mut().for_each(Entry::resolve_package);
+        on_batch(batch);
+    })
+}
+
+/// List with cached types and Finder flags so the first batch can paint
+/// without waiting for Launch Services. The caller resolves the rows later.
+pub fn list_dir_cached(dir: &Path, show_hidden: bool, mut on_batch: impl FnMut(Vec<Entry>)) -> std::io::Result<()> {
     #[cfg(target_os = "macos")]
     {
         match bulk::list(dir, show_hidden, &mut on_batch) {
@@ -161,6 +213,18 @@ pub fn list_sample(
     max_examined: Option<usize>,
     cancel: &crate::sizes::Cancel,
 ) -> std::io::Result<FolderSample> {
+    let mut sample = list_sample_cached(dir, show_hidden, max_entries, max_examined, cancel)?;
+    sample.entries.iter_mut().for_each(Entry::resolve_package);
+    Ok(sample)
+}
+
+fn list_sample_cached(
+    dir: &Path,
+    show_hidden: bool,
+    max_entries: usize,
+    max_examined: Option<usize>,
+    cancel: &crate::sizes::Cancel,
+) -> std::io::Result<FolderSample> {
     #[cfg(target_os = "macos")]
     {
         match bulk::sample(dir, show_hidden, max_entries, max_examined, cancel) {
@@ -174,13 +238,22 @@ pub fn list_sample(
 /// Read one item, for applying a single change without relisting its folder.
 /// `Ok(None)`: it no longer exists.
 pub fn stat_entry(path: &Path) -> std::io::Result<Option<Entry>> {
+    let mut entry = stat_entry_cached(path)?;
+    if let Some(entry) = &mut entry {
+        entry.resolve_package();
+    }
+    Ok(entry)
+}
+
+fn stat_entry_cached(path: &Path) -> std::io::Result<Option<Entry>> {
     let meta = match std::fs::symlink_metadata(path) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
     };
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let is_dir = meta.is_dir() || (meta.file_type().is_symlink() && path.is_dir());
+    let is_symlink = meta.file_type().is_symlink();
+    let is_dir = meta.is_dir() || (is_symlink && path.is_dir());
     #[cfg(target_os = "macos")]
     let (hidden_flag, added, finder_flags) = bulk::item_attributes(path);
     #[cfg(not(target_os = "macos"))]
@@ -198,10 +271,11 @@ pub fn stat_entry(path: &Path) -> std::io::Result<Option<Entry>> {
         path: path.to_path_buf(),
         name,
         is_dir,
-        is_symlink: meta.file_type().is_symlink(),
-        is_alias: !meta.file_type().is_symlink() && alias_flag(is_dir, finder_flags),
+        is_symlink,
+        is_alias: !is_symlink && alias_flag(is_dir, finder_flags),
+        package: if is_dir && !is_symlink { Package::cached(path, finder_flags) } else { Package::Ordinary },
         dataless,
-        icon_kind: IconKind::classify(path, is_dir, meta.file_type().is_symlink(), mode, finder_flags),
+        icon_kind: IconKind::classify(path, is_dir, is_symlink, mode, finder_flags),
         size: if is_dir { 0 } else { meta.len() },
         modified: meta.modified().ok(),
         created: meta.created().ok(),
@@ -216,7 +290,7 @@ mod portable {
     pub fn list(dir: &Path, show_hidden: bool, on_batch: &mut dyn FnMut(Vec<Entry>)) -> std::io::Result<()> {
         let mut batch = Vec::with_capacity(1024);
         for dirent in std::fs::read_dir(dir)?.filter_map(Result::ok) {
-            let Ok(Some(entry)) = super::stat_entry(&dirent.path()) else { continue };
+            let Ok(Some(entry)) = super::stat_entry_cached(&dirent.path()) else { continue };
             if entry.hidden && !show_hidden {
                 continue;
             }
@@ -247,7 +321,7 @@ mod portable {
                 return Ok(sample);
             }
             sample.examined += 1;
-            let Ok(Some(entry)) = super::stat_entry(&dirent.path()) else { continue };
+            let Ok(Some(entry)) = super::stat_entry_cached(&dirent.path()) else { continue };
             if entry.hidden {
                 sample.hidden_examined += 1;
                 if !show_hidden {
@@ -269,7 +343,7 @@ pub(crate) use bulk::{list_raw, list_raw_alloc};
 
 #[cfg(target_os = "macos")]
 mod bulk {
-    use super::{Entry, FolderSample, IconKind, SampleIncomplete};
+    use super::{Entry, FolderSample, IconKind, Package, SampleIncomplete};
     use std::ffi::CString;
     use std::ffi::OsString;
     use std::os::unix::ffi::OsStrExt;
@@ -284,14 +358,12 @@ mod bulk {
             | libc::ATTR_CMN_NAME
             | libc::ATTR_CMN_DEVID
             | libc::ATTR_CMN_OBJTYPE
+            | libc::ATTR_CMN_FNDRINFO
             | libc::ATTR_CMN_FLAGS
             | libc::ATTR_CMN_FILEID;
         if times {
-            common |= libc::ATTR_CMN_CRTIME
-                | libc::ATTR_CMN_MODTIME
-                | libc::ATTR_CMN_FNDRINFO
-                | libc::ATTR_CMN_ACCESSMASK
-                | libc::ATTR_CMN_ADDEDTIME;
+            common |=
+                libc::ATTR_CMN_CRTIME | libc::ATTR_CMN_MODTIME | libc::ATTR_CMN_ACCESSMASK | libc::ATTR_CMN_ADDEDTIME;
         }
         common
     }
@@ -376,7 +448,7 @@ mod bulk {
         /// Allocated bytes (`ATTR_FILE_ALLOCSIZE`); 0 unless the listing asked for them.
         pub alloc: u64,
         pub flags: u32,
-        finder_flags: u16,
+        pub finder_flags: u16,
         mode: Option<u32>,
         pub created: Option<SystemTime>,
         pub modified: Option<SystemTime>,
@@ -416,6 +488,11 @@ mod bulk {
             let is_symlink = self.is_symlink();
             let path = self.path();
             Some(Entry {
+                package: if is_dir && !is_symlink {
+                    Package::cached(&path, self.finder_flags)
+                } else {
+                    Package::Ordinary
+                },
                 icon_kind: IconKind::classify(&path, is_dir, is_symlink, self.mode, self.finder_flags),
                 hidden,
                 name: self.name.to_string_lossy().into_owned(),
@@ -693,6 +770,23 @@ mod tests {
         assert!(!collect(&dir, false).contains_key(".dot"));
     }
 
+    #[test]
+    fn a_directory_symlink_is_not_a_package() {
+        let dir = temp_dir("package-link");
+        let link = dir.join("Link.rtfd");
+        std::fs::create_dir(dir.join("ordinary")).unwrap();
+        std::os::unix::fs::symlink("ordinary", &link).unwrap();
+        crate::packages::with_test_types(
+            |extension| extension == "rtfd",
+            || {
+                for entry in [collect(&dir, true)["Link.rtfd"].clone(), stat_entry(&link).unwrap().unwrap()] {
+                    assert!(entry.is_dir && entry.is_symlink);
+                    assert!(!entry.is_package());
+                }
+            },
+        );
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn native_icon_kinds_agree_between_bulk_and_single_item_updates() {
@@ -705,8 +799,9 @@ mod tests {
         }
         std::fs::set_permissions(dir.join("run"), std::fs::Permissions::from_mode(0o755)).unwrap();
         std::fs::create_dir(dir.join("Test.app")).unwrap();
+        std::fs::create_dir(dir.join("marked")).unwrap();
 
-        for (name, flags) in [("alias.txt", 0x8000u16), ("custom.txt", 0x0400u16)] {
+        for (name, flags) in [("alias.txt", 0x8000u16), ("custom.txt", 0x0400u16), ("marked", HAS_BUNDLE)] {
             let path = std::ffi::CString::new(dir.join(name).as_os_str().as_bytes()).unwrap();
             let mut finder_info = [0u8; 32];
             finder_info[8..10].copy_from_slice(&flags.to_be_bytes());
@@ -724,10 +819,13 @@ mod tests {
             ("alias.txt", IconKind::Path),
             ("custom.txt", IconKind::Path),
             ("Test.app", IconKind::Path),
+            ("marked", IconKind::Path),
         ] {
             assert_eq!(listed[name].icon_kind, expected, "{name} from bulk listing");
             assert_eq!(stat_entry(&dir.join(name)).unwrap().unwrap().icon_kind, expected, "{name} from stat");
         }
+        assert!(listed["marked"].is_package());
+        assert!(stat_entry(&dir.join("marked")).unwrap().unwrap().is_package());
         for name in [".localized", "run", "alias.txt", "custom.txt", "Test.app"] {
             let alias = name == "alias.txt";
             assert_eq!(listed[name].is_alias, alias, "{name} from bulk listing");

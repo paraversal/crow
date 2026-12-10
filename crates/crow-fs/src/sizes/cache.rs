@@ -9,7 +9,8 @@ use serde::{Deserialize, Serialize};
 
 use super::Measured;
 
-const VERSION: u32 = 1;
+// Older item counts used the fixed package extension list.
+const VERSION: u32 = 2;
 
 /// Keep the cache bounded; the least recently measured entries go first.
 pub const MAX_ENTRIES: usize = 20_000;

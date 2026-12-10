@@ -323,6 +323,12 @@ fn build(root: &Path, kind: EdgeKind) -> io::Result<()> {
                 b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict/></plist>\n",
             )?;
             std::fs::write(app.join("MacOS/CrowTest"), b"#!/bin/sh\n")?;
+            for name in ["Notes.rtfd", "Project.xcodeproj", "Workspace.xcworkspace", "Assets.xcassets", "Kit.framework"]
+            {
+                let folder = root.join(name);
+                std::fs::create_dir_all(&folder)?;
+                std::fs::write(folder.join("inside.txt"), b"inside\n")?;
+            }
         }
         EdgeKind::Hardlinks => {
             std::fs::write(root.join("hard-a"), b"hardlink\n")?;
@@ -686,7 +692,7 @@ mod tests {
             EdgeKind::SymlinkLoop => 2,
             EdgeKind::DanglingSymlink => 1,
             EdgeKind::Unreadable => 2,
-            EdgeKind::Package => 1,
+            EdgeKind::Package => 6,
             EdgeKind::Hardlinks => 2,
             EdgeKind::EmptyFolder => 1,
             EdgeKind::HugeFile => 1,
