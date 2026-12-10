@@ -461,6 +461,7 @@ fn open_paths(urls: Vec<String>, cx: &mut App) {
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    crow_fs::install_package_types(crow_macos::package_type);
 
     #[cfg(feature = "fuzz")]
     if args.first().map(String::as_str) == Some("--fuzz") {

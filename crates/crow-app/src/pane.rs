@@ -38,7 +38,7 @@ use crate::actions::{
     DownloadNow, Duplicate, EnterRow, ExtendDown, ExtendToFirst, ExtendToLast, ExtendUp, FilterFocusField,
     FilterFocusResults, KeepDownloaded, MakeAlias, MakeSymlink, MoveDown, MoveLeft, MoveRight, MoveToFirst, MoveToLast,
     MoveToTrash, MoveUp, NewFile, NewFolder, OpenSelection, OpenTerminal, PasteFiles, PasteMoveFiles, QuickLook,
-    RemoveDownload, Rename, SelectAll, ShowInFinder, ShowOriginal, StartFilter,
+    RemoveDownload, Rename, SelectAll, ShowInFinder, ShowOriginal, ShowPackageContents, StartFilter,
 };
 use crate::chrome::with_tooltip;
 use crate::cloud_status::{self, CloudSource, CloudStatusService};
@@ -1256,6 +1256,7 @@ impl Pane {
                 is_dir: true,
                 is_symlink: false,
                 is_alias: false,
+                package: Default::default(),
                 icon_kind: crow_fs::IconKind::default(),
                 hidden: false,
                 dataless: false,
@@ -1856,6 +1857,7 @@ impl Pane {
             CommandId::MakeAlias => self.make_alias(&MakeAlias, window, cx),
             CommandId::MakeSymlink => self.make_symlink(&MakeSymlink, window, cx),
             CommandId::ShowOriginal => self.show_original(&ShowOriginal, window, cx),
+            CommandId::ShowPackageContents => self.show_package_contents(&ShowPackageContents, window, cx),
             CommandId::MoveToTrash => self.move_to_trash(&MoveToTrash, window, cx),
             CommandId::DeletePermanently => self.delete_permanently(&DeletePermanently, window, cx),
             CommandId::Copy => self.copy_files(&CopyFiles, window, cx),
@@ -2552,19 +2554,19 @@ impl Pane {
     fn open_selected(&mut self, cx: &mut Context<Self>) {
         // With several items selected, open them all, like Finder: files in their apps.
         // Folders open only when they are all there is (the cursor's folder is entered).
-        let selected = self.selected_entries(cx);
-        if selected.len() > 1 && selected.iter().any(|(_, is_dir)| !is_dir) {
-            let packages: Vec<PathBuf> = selected
-                .iter()
-                .filter(|(path, is_dir)| {
-                    !is_dir || path.file_name().is_some_and(|name| crow_fs::is_package_name(&name.to_string_lossy()))
-                })
-                .map(|(path, _)| path.clone())
+        let folder = self.focused_folder().read(cx);
+        if folder.selected_count() > 1 {
+            let files: Vec<PathBuf> = folder
+                .selected_rows()
+                .filter(|entry| !entry.is_dir || entry.is_package())
+                .map(|entry| entry.path.clone())
                 .collect();
-            for path in packages {
-                self.open_file(path, cx);
+            if !files.is_empty() {
+                for path in files {
+                    self.open_file(path, cx);
+                }
+                return;
             }
-            return;
         }
         let Some(entry) = self.cursor_entry(cx) else { return };
         if entry.is_dir && !entry.is_package() {
@@ -3022,31 +3024,33 @@ impl Pane {
             return;
         }
         if let Some(entry) = self.cursor_entry(cx) {
-            self.begin_rename(entry.path, entry.is_dir, window, cx);
+            let plain_dir = entry.is_dir && !entry.is_package();
+            self.begin_rename(entry.path, plain_dir, window, cx);
         }
     }
 
     /// The selected rows frozen in display order for the batch sheet.
     fn batch_rename_inputs(&self, cx: &App) -> Vec<crow_core::batch_rename::RenameInput> {
         let mut seen = HashSet::new();
-        self.selected_entries(cx)
-            .iter()
-            .filter(|(path, _)| seen.insert(path.clone()))
-            .map(|(path, is_dir)| crow_core::batch_rename::RenameInput {
-                source: path.clone(),
-                name: path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default(),
-                is_dir: *is_dir,
+        self.focused_folder()
+            .read(cx)
+            .selected_rows()
+            .filter(|entry| seen.insert(entry.path.clone()))
+            .map(|entry| crow_core::batch_rename::RenameInput {
+                source: entry.path.clone(),
+                name: entry.name.clone(),
+                is_dir: entry.is_dir && !entry.is_package(),
             })
             .collect()
     }
 
     /// Replace the item's name with a text field; the name without its extension is selected.
-    /// `is_dir` comes from the listing, so the main thread never stats the path.
-    fn begin_rename(&mut self, path: PathBuf, is_dir: bool, window: &mut Window, cx: &mut Context<Self>) {
+    /// The listing supplies whether the item is a plain directory.
+    fn begin_rename(&mut self, path: PathBuf, plain_dir: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.cancel_type_select(cx);
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let stem_end = match name.rfind('.') {
-            Some(i) if i > 0 && !is_dir => i,
+            Some(i) if i > 0 && !plain_dir => i,
             _ => name.len(),
         };
         let input = cx.new(|cx| TextInput::new(name.clone(), "Name", cx));
@@ -3088,10 +3092,15 @@ impl Pane {
         if cx.global::<Ui>().settings.folder_target != crow_core::FolderTarget::Selected {
             return shown;
         }
-        match self.focused_folder().read(cx).selected_entries().as_slice() {
-            [(path, true)] if !crow_fs::is_package_path(path) => path.clone(),
-            _ => shown,
+        self.selected_plain_folder(cx).unwrap_or(shown)
+    }
+
+    fn selected_plain_folder(&self, cx: &App) -> Option<PathBuf> {
+        let folder = self.focused_folder().read(cx);
+        if folder.selected_count() != 1 {
+            return None;
         }
+        folder.cursor_entry().filter(|entry| entry.is_dir && !entry.is_package()).map(|entry| entry.path.clone())
     }
 
     fn new_folder(&mut self, _: &NewFolder, _: &mut Window, cx: &mut Context<Self>) {
@@ -3158,6 +3167,12 @@ impl Pane {
         .detach();
     }
 
+    fn show_package_contents(&mut self, _: &ShowPackageContents, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(entry) = self.cursor_entry(cx).filter(Entry::is_package) {
+            self.navigate(entry.path, cx);
+        }
+    }
+
     /// Open an alias: one to a folder (not a package) navigates here, like the folder
     /// would; anything else opens through the system as before, which resolves it. So
     /// does an alias Crow can't resolve without mounting or asking (a server alias, a
@@ -3169,7 +3184,7 @@ impl Pane {
                 .background_spawn(async move {
                     link_original(&lookup, true).map(|original| {
                         // io-ok: inside background_spawn
-                        let folder = original.is_dir() && !crow_fs::is_package_path(&original);
+                        let folder = original.is_dir() && !crow_fs::read_package_path(&original);
                         (original, folder)
                     })
                 })
@@ -3457,6 +3472,7 @@ impl Pane {
                 .and_then(|path| path.parent())
                 .is_some_and(|parent| read_only_volume(parent, cx).is_some()),
             has_link: folder.cursor_entry().is_some_and(|entry| entry.is_alias || entry.is_symlink),
+            has_package: folder.cursor_entry().is_some_and(Entry::is_package),
             ..self.folder_menu_state(true, cx)
         }
     }
@@ -6591,12 +6607,12 @@ impl Render for Pane {
         let pending_rename = self.rename_when_present.clone().and_then(|path| {
             let folder = self.focused_folder().read(cx);
             let ix = folder.row_of_path(&path)?;
-            folder.row(ix).map(|(entry, _)| (path, entry.is_dir))
+            folder.row(ix).map(|(entry, _)| (path, entry.is_dir && !entry.is_package()))
         });
-        if let Some((path, is_dir)) = pending_rename {
+        if let Some((path, plain_dir)) = pending_rename {
             self.rename_when_present = None;
             // Focus can't move during a render; start the rename right after it.
-            cx.defer_in(window, move |this, window, cx| this.begin_rename(path, is_dir, window, cx));
+            cx.defer_in(window, move |this, window, cx| this.begin_rename(path, plain_dir, window, cx));
         }
         let (title, total, shown, filtered) = {
             let focused = self.focused_folder().read(cx);
@@ -6841,6 +6857,7 @@ impl Render for Pane {
                     .on_action(cx.listener(Self::make_alias))
                     .on_action(cx.listener(Self::make_symlink))
                     .on_action(cx.listener(Self::show_original))
+                    .on_action(cx.listener(Self::show_package_contents))
                     .on_action(cx.listener(Self::move_to_trash))
                     .on_action(cx.listener(Self::delete_permanently))
                     .on_action(cx.listener(Self::copy_files))

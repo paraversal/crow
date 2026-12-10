@@ -40,7 +40,7 @@ impl crow_search::TagReader for TagMap {
 
 /// A synthetic hit for `add_test_hits`.
 fn test_hit(path: PathBuf, kind: HitKind, score: u32) -> Hit {
-    Hit { path, is_dir: false, hidden: false, score, kind, modified: None, size: 0 }
+    Hit { path, is_dir: false, is_package: false, hidden: false, score, kind, modified: None, size: 0 }
 }
 
 fn content_hit(path: PathBuf) -> Hit {
@@ -6262,6 +6262,7 @@ fn search_selects_the_best_first_row_until_the_user_moves(cx: &mut TestAppContex
     let hit = |path: PathBuf, kind: HitKind, score| Hit {
         path,
         is_dir: false,
+        is_package: false,
         hidden: false,
         score,
         kind,
@@ -6306,6 +6307,7 @@ fn search_keeps_the_users_row_when_better_rows_arrive(cx: &mut TestAppContext) {
     let hit = |path: PathBuf, kind: HitKind, score| Hit {
         path,
         is_dir: false,
+        is_package: false,
         hidden: false,
         score,
         kind,
@@ -6355,6 +6357,7 @@ fn search_contiguous_name_hits_come_before_contents_and_weak_names(cx: &mut Test
     let hit = |path: PathBuf, kind: HitKind, score| Hit {
         path,
         is_dir: false,
+        is_package: false,
         hidden: false,
         score,
         kind,
@@ -7115,8 +7118,7 @@ fn search_result_menu_lists_its_items_and_runs_them(cx: &mut TestAppContext) {
     );
 
     // Copy Path writes the row's path.
-    let ix = crate::context_menu::search_slots()
-        .iter()
+    let ix = crate::context_menu::search_slots(false)
         .position(|slot| slot.is_some_and(|(id, _)| id == CommandId::CopyPath))
         .expect("Copy Path is in the menu");
     search.update_in(&mut cx, |search, window, cx| search.choose_menu_item(Some(ix), window, cx));
@@ -7130,8 +7132,7 @@ fn search_result_menu_lists_its_items_and_runs_them(cx: &mut TestAppContext) {
     let at = row_center(&mut cx, "search-row-0");
     right_click(&mut cx, at);
     cx.run_until_parked();
-    let ix = crate::context_menu::search_slots()
-        .iter()
+    let ix = crate::context_menu::search_slots(false)
         .position(|slot| slot.is_some_and(|(id, _)| id == CommandId::ShowInfo))
         .expect("Show Info is in the menu");
     search.update_in(&mut cx, |search, window, cx| search.choose_menu_item(Some(ix), window, cx));
@@ -7147,8 +7148,7 @@ fn search_result_menu_lists_its_items_and_runs_them(cx: &mut TestAppContext) {
     cx.simulate_click(at, gpui::Modifiers { control: true, ..Default::default() });
     cx.run_until_parked();
     assert_eq!(search.read_with(&cx, |s, _| s.menu()), Some(0), "Ctrl-click opens the menu");
-    let ix = crate::context_menu::search_slots()
-        .iter()
+    let ix = crate::context_menu::search_slots(false)
         .position(|slot| slot.is_some_and(|(id, _)| id == CommandId::MoveToTrash))
         .expect("Move to Trash is in the menu");
     search.update_in(&mut cx, |search, window, cx| search.choose_menu_item(Some(ix), window, cx));
@@ -17767,6 +17767,7 @@ fn a_watcher_batch_prunes_only_the_paths_it_removed(cx: &mut TestAppContext) {
                 is_dir: false,
                 is_symlink: false,
                 is_alias: false,
+                package: Default::default(),
                 icon_kind: crow_fs::IconKind::default(),
                 hidden: false,
                 dataless: false,
@@ -17819,6 +17820,7 @@ fn selection_totals_follow_every_selection_change(cx: &mut TestAppContext) {
         is_dir,
         is_symlink: false,
         is_alias: false,
+        package: Default::default(),
         icon_kind: crow_fs::IconKind::default(),
         hidden: false,
         dataless: false,
@@ -17896,6 +17898,7 @@ fn a_removed_selected_row_does_not_keep_the_cursor(cx: &mut TestAppContext) {
         is_dir: false,
         is_symlink: false,
         is_alias: false,
+        package: Default::default(),
         icon_kind: crow_fs::IconKind::default(),
         hidden: false,
         dataless: false,
@@ -17941,6 +17944,7 @@ fn synthetic_folder(
             is_dir: false,
             is_symlink: false,
             is_alias: false,
+            package: Default::default(),
             icon_kind: crow_fs::IconKind::default(),
             hidden: false,
             dataless: false,
@@ -18265,6 +18269,7 @@ fn a_large_select_when_present_avoids_quadratic_apply(cx: &mut TestAppContext) {
                     is_dir: false,
                     is_symlink: false,
                     is_alias: false,
+                    package: Default::default(),
                     icon_kind: crow_fs::IconKind::default(),
                     hidden: false,
                     dataless: false,
@@ -18695,7 +18700,13 @@ fn tag_destination_searches_spotlight_and_survives_history(cx: &mut TestAppConte
         ),
     );
     assert_eq!(view.read_with(&cx, |_, cx| cx.global::<Ui>().tags.all()), ["Work"]);
-    let hit = crow_macos::SpotlightHit { path: root.join("notes.txt"), is_dir: false, modified: None, size: 0 };
+    let hit = crow_macos::SpotlightHit {
+        path: root.join("notes.txt"),
+        is_dir: false,
+        is_package: false,
+        modified: None,
+        size: 0,
+    };
     cx.update(|_, cx| {
         crate::effects::recording(cx).expect("recording effects").set_spotlight_hits(vec![vec![hit.clone()]])
     });
@@ -18723,7 +18734,8 @@ fn tag_destination_searches_spotlight_and_survives_history(cx: &mut TestAppConte
     );
 
     // A batch from an older folder/title or spec cannot change this snapshot.
-    let stale = crow_macos::SpotlightHit { path: root.join("alpha"), is_dir: true, modified: None, size: 0 };
+    let stale =
+        crow_macos::SpotlightHit { path: root.join("alpha"), is_dir: true, is_package: false, modified: None, size: 0 };
     session.update(&mut cx, |search, cx| search.inject_stale_spotlight_for_test(vec![stale], cx));
     assert_eq!(session.read_with(&cx, |search, _| search.result_paths()), [root.join("notes.txt")]);
 
@@ -18783,7 +18795,13 @@ fn saved_query_tags_and_text_use_one_spotlight_expression(cx: &mut TestAppContex
         "saved-queries.toml",
         "[[query]]\nid = \"work-notes\"\nname = \"Work notes\"\nscope = \"this-mac\"\ntext = \"note\"\nmatch = \"names\"\ntags = [\"Work\"]\n",
     );
-    let hit = crow_macos::SpotlightHit { path: root.join("notes.txt"), is_dir: false, modified: None, size: 0 };
+    let hit = crow_macos::SpotlightHit {
+        path: root.join("notes.txt"),
+        is_dir: false,
+        is_package: false,
+        modified: None,
+        size: 0,
+    };
     cx.update(|_, cx| crate::effects::recording(cx).expect("recording effects").set_spotlight_hits(vec![vec![hit]]));
     cx.simulate_keystrokes("tab down down enter");
     wait_for_pane_search(&view, &mut cx);
@@ -20139,7 +20157,13 @@ fn spotlight_gap(cx: &mut VisualTestContext) {
 fn spotlight_reports(cx: &mut VisualTestContext, paths: &[PathBuf]) {
     let hits = paths
         .iter()
-        .map(|path| crow_macos::SpotlightHit { path: path.clone(), is_dir: false, modified: None, size: 0 })
+        .map(|path| crow_macos::SpotlightHit {
+            path: path.clone(),
+            is_dir: false,
+            is_package: false,
+            modified: None,
+            size: 0,
+        })
         .collect();
     cx.update(|_, cx| crate::effects::recording(cx).expect("recording effects").set_spotlight_hits(vec![hits]));
 }
@@ -23232,6 +23256,76 @@ fn a_running_compress_offers_no_pause(cx: &mut TestAppContext) {
     release.store(true, std::sync::atomic::Ordering::SeqCst);
     settle(&view, &mut cx);
     assert_eq!(selected_names(&view, &cx), ["notes.txt.zip"]);
+}
+
+#[gpui::test]
+fn show_package_contents_from_the_palette_is_a_history_step(cx: &mut TestAppContext) {
+    let root = fixture("package-palette");
+    let package = root.join("Test.app");
+    std::fs::create_dir_all(package.join("Contents")).unwrap();
+    let (view, mut cx) = open(cx, &root);
+    settle(&view, &mut cx);
+    click_selector(&mut cx, "row-Test.app");
+
+    cx.simulate_keystrokes("cmd-k");
+    cx.simulate_input(">show package contents");
+    cx.simulate_keystrokes("enter");
+    settle(&view, &mut cx);
+    assert_eq!(dir(&view, &cx), package);
+    assert!(cx.debug_bounds("row-Contents").is_some());
+
+    cx.simulate_keystrokes("cmd-[");
+    settle(&view, &mut cx);
+    assert_eq!(dir(&view, &cx), root.to_path_buf());
+    assert_eq!(selected_names(&view, &cx), ["Test.app"]);
+}
+
+#[gpui::test]
+fn show_package_contents_only_appears_in_a_package_context_menu(cx: &mut TestAppContext) {
+    use crate::context_menu::{Groups, MenuKind, slots_for};
+
+    let root = fixture("package-menu");
+    let package = root.join("Test.app");
+    std::fs::create_dir(&package).unwrap();
+    let (view, mut cx) = open(cx, &root);
+    settle(&view, &mut cx);
+    let folder_row = row_center(&mut cx, "row-alpha");
+    right_click(&mut cx, folder_row);
+    assert!(!last_menu_titles(&mut cx).iter().any(|title| title.starts_with("Show Package Contents")));
+    pane(&view, &cx).update_in(&mut cx, |p, window, cx| p.choose_context_item(None, window, cx));
+
+    let package_row = row_center(&mut cx, "row-Test.app");
+    right_click(&mut cx, package_row);
+    assert!(last_menu_titles(&mut cx).iter().any(|title| title == "Show Package Contents"));
+    let index = slots_for(MenuKind::Items, Groups { has_package: true, ..Groups::NONE })
+        .iter()
+        .position(|slot| *slot == Some(CommandId::ShowPackageContents))
+        .unwrap();
+    pane(&view, &cx).update_in(&mut cx, |p, window, cx| p.choose_context_item(Some(index), window, cx));
+    settle(&view, &mut cx);
+    assert_eq!(dir(&view, &cx), package);
+}
+
+#[gpui::test]
+fn show_package_contents_opens_a_search_result_in_the_pane(cx: &mut TestAppContext) {
+    let root = fixture("package-search");
+    let package = root.join("Test.app");
+    std::fs::create_dir_all(package.join("Contents")).unwrap();
+    let (view, mut cx) = open(cx, &root);
+    cx.simulate_keystrokes("cmd-f");
+    cx.simulate_input("Test.app");
+    wait_for_search(&view, &mut cx);
+
+    let search = view.read_with(&cx, |w, _| w.search.clone()).expect("search open");
+    let row = row_center(&mut cx, "search-row-0");
+    right_click(&mut cx, row);
+    assert!(last_menu_titles(&mut cx).iter().any(|title| title == "Show Package Contents"));
+    let index = crate::context_menu::search_slots(true)
+        .position(|slot| slot.is_some_and(|(id, _)| id == CommandId::ShowPackageContents))
+        .unwrap();
+    search.update_in(&mut cx, |search, window, cx| search.choose_menu_item(Some(index), window, cx));
+    settle(&view, &mut cx);
+    assert_eq!(dir(&view, &cx), package);
 }
 
 // ----- Make Alias and Make Symbolic Link (M11 B1) -----

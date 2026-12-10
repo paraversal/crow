@@ -282,10 +282,7 @@ impl Pane {
 
     /// Show Space Used: the selected folder, or the folder shown.
     pub fn show_space_used(&mut self, cx: &mut Context<Self>) {
-        let target = match self.selected_entries(cx).as_slice() {
-            [(path, true)] if !crow_fs::is_package_path(path) => path.clone(),
-            _ => self.current_dir(cx),
-        };
+        let target = self.selected_plain_folder(cx).unwrap_or_else(|| self.current_dir(cx));
         self.show_space(target, cx);
     }
 

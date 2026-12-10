@@ -23,7 +23,7 @@ use gpui::{
 
 use crate::folder_sizes::FolderSizes;
 use crate::info_pane::{SelectionSummary, SelectionSummaryBuilder};
-use crate::style::kind;
+use crate::style::{kind, kind_for_sort};
 
 /// Candidates whose tags are read in one background batch.
 const TAG_SCAN_CHUNK: usize = 256;
@@ -709,7 +709,16 @@ impl Folder {
         self.selection.len()
     }
 
-    /// The selected entries, in display order.
+    pub fn selected_rows(&self) -> impl Iterator<Item = &Entry> {
+        self.rows
+            .iter()
+            .filter_map(|row| match row {
+                FlatRow::Own(i) => self.entries.get(*i),
+                FlatRow::Child(entry, _) => Some(entry),
+            })
+            .filter(|entry| self.selection.contains(&entry.path))
+    }
+
     /// The selected rows as (path, is a folder), in display order; used for dragging.
     /// Cached: scanning a 100k folder per frame would show up in the scroll bench.
     pub fn selected_entries(&self) -> SelectionEntries {
@@ -719,15 +728,7 @@ impl Folder {
             return entries.clone();
         }
         let entries = Arc::new(
-            self.rows
-                .iter()
-                .filter_map(|row| match row {
-                    FlatRow::Own(i) => self.entries.get(*i),
-                    FlatRow::Child(entry, _) => Some(entry),
-                })
-                .filter(|entry| self.selection.contains(&entry.path))
-                .map(|entry| (entry.path.clone(), entry.is_dir))
-                .collect::<Vec<(PathBuf, bool)>>(),
+            self.selected_rows().map(|entry| (entry.path.clone(), entry.is_dir)).collect::<Vec<(PathBuf, bool)>>(),
         );
         *self.selection_entries.borrow_mut() = Some((self.selection_generation, entries.clone()));
         entries
@@ -1667,6 +1668,9 @@ impl Folder {
                     if let Some(sizes) = &sizes_for_task {
                         apply_folder_sizes(&mut entries, sizes);
                     }
+                    if sort.key == crow_fs::SortKey::Kind {
+                        entries.iter_mut().for_each(Entry::reset_package_sort);
+                    }
                     crow_fs::sort_entries(&mut entries, &sort, &kind);
                     entries
                 })
@@ -2462,7 +2466,7 @@ impl Folder {
             let (paths, stats, updated) = cx
                 .background_spawn(async move {
                     let stats = crow_fs::stat_changes(&dir, &paths, hidden);
-                    let updated = crow_fs::apply_stats(&snapshot, &stats, &sort, &kind);
+                    let updated = crow_fs::apply_stats(&snapshot, &stats, &sort, &kind_for_sort);
                     (paths, stats, updated)
                 })
                 .await;
@@ -2548,7 +2552,7 @@ impl Folder {
                     let updated = stats
                         .iter()
                         .any(|(_, entry)| entry.is_none())
-                        .then(|| crow_fs::apply_stats(&snapshot, &stats, &sort, &kind));
+                        .then(|| crow_fs::apply_stats(&snapshot, &stats, &sort, &kind_for_sort));
                     (stats, updated)
                 })
                 .await;
@@ -3027,7 +3031,7 @@ fn list_in_stages(
 ) {
     let mut all: Vec<Entry> = Vec::new();
     let mut last_partial = started;
-    let result = crow_fs::list_dir(dir, hidden, |batch| {
+    let result = crow_fs::list_dir_cached(dir, hidden, |batch| {
         all.extend(batch);
         if cancel.load(Ordering::Relaxed) {
             return;
@@ -3046,6 +3050,17 @@ fn list_in_stages(
     }
     let done = result.map(|()| {
         crow_fs::sort_entries(&mut all, &sort, &kind);
+        // Package kinds may change as Launch Services answers. Keep the order
+        // already shown, including when the folder is sorted by Kind.
+        for entry in &mut all {
+            if sort.key == crow_fs::SortKey::Kind {
+                // io-ok: list_in_stages runs on the background executor.
+                entry.resolve_package_in_kind_order();
+            } else {
+                // io-ok: list_in_stages runs on the background executor.
+                entry.resolve_package();
+            }
+        }
         (all, started.elapsed().as_secs_f64() * 1000.0)
     });
     tx.unbounded_send(Load::Done(done)).ok();
@@ -3178,6 +3193,7 @@ mod tests {
             is_dir,
             is_symlink: false,
             is_alias: false,
+            package: Default::default(),
             icon_kind: crow_fs::IconKind::default(),
             hidden: false,
             dataless: false,

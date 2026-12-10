@@ -313,6 +313,7 @@ mod tests {
                 "New Folder",
                 "New File",
                 "Open",
+                "Show Package Contents",
                 "—",
                 "Rename",
                 "Duplicate",

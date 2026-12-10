@@ -109,6 +109,7 @@ actions!(
         MakeSymlink,
         /// ⌘R on an alias or symbolic link: its original, selected in its folder.
         ShowOriginal,
+        ShowPackageContents,
         MoveToTrash,
         DeletePermanently,
         /// ⌘⇧⌫: ask, then permanently empty every Trash folder.

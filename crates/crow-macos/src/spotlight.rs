@@ -16,6 +16,7 @@ const BATCH: usize = 64;
 pub struct SpotlightHit {
     pub path: PathBuf,
     pub is_dir: bool,
+    pub is_package: bool,
     pub modified: Option<SystemTime>,
     pub size: u64,
 }
@@ -121,9 +122,10 @@ fn run_mdfind(args: Vec<OsString>, mut sink: impl FnMut(Vec<SpotlightHit>), canc
         let Some(path) = next_path(&mut reader, &mut line) else { break };
         let metadata = std::fs::metadata(&path).ok();
         let is_dir = metadata.as_ref().is_some_and(|meta| meta.is_dir());
+        let is_package = is_dir && crow_fs::read_package_path(&path);
         let modified = metadata.as_ref().and_then(|meta| meta.modified().ok());
         let size = metadata.as_ref().map_or(0, |meta| meta.len());
-        batch.push(SpotlightHit { path, is_dir, modified, size });
+        batch.push(SpotlightHit { path, is_dir, is_package, modified, size });
         if batch.len() >= BATCH {
             sink(std::mem::take(&mut batch));
         }

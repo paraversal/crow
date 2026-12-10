@@ -173,6 +173,7 @@ mod sort_tests {
             is_dir,
             is_symlink: false,
             is_alias: false,
+            package: Default::default(),
             icon_kind: crate::IconKind::default(),
             hidden: false,
             dataless: false,

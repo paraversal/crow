@@ -19,9 +19,9 @@ use crate::actions::{
     NewWindow, OpenParent, OpenSelection, OpenSettings, OpenTerminal, PasteFiles, PasteMoveFiles, QuickLook, Quit,
     Redo, RemoveDownload, RemoveFromSidebar, RemoveSavedSearch, Rename, ResetFolderView, SaveSearch, SearchEverything,
     SearchHome, SearchReveal, SelectAll, ShowCommandPalette, ShowFolderMenu, ShowInFinder, ShowInfo, ShowOriginal,
-    ShowSearch, ShowSpaceUsed, ShowThemePicker, StartFilter, StopScan, SwitchFocus, ToggleActivity, ToggleHiddenFiles,
-    TogglePreview, ToggleSidebar, Undo, UseViewAsDefaults, ViewAsColumns, ViewAsGallery, ViewAsIcons, ViewAsList,
-    ViewAsSpace,
+    ShowPackageContents, ShowSearch, ShowSpaceUsed, ShowThemePicker, StartFilter, StopScan, SwitchFocus,
+    ToggleActivity, ToggleHiddenFiles, TogglePreview, ToggleSidebar, Undo, UseViewAsDefaults, ViewAsColumns,
+    ViewAsGallery, ViewAsIcons, ViewAsList, ViewAsSpace,
 };
 use crate::keys::KeyScope;
 
@@ -113,6 +113,7 @@ pub enum CommandId {
     MakeAlias,
     MakeSymlink,
     ShowOriginal,
+    ShowPackageContents,
     MoveToTrash,
     DeletePermanently,
     EmptyTrash,
@@ -245,6 +246,7 @@ impl CommandId {
             CommandId::MakeAlias => "make-alias",
             CommandId::MakeSymlink => "make-symbolic-link",
             CommandId::ShowOriginal => "show-original",
+            CommandId::ShowPackageContents => "show-package-contents",
             CommandId::MoveToTrash => "move-to-trash",
             CommandId::DeletePermanently => "delete-permanently",
             CommandId::EmptyTrash => "empty-trash",
@@ -356,6 +358,14 @@ pub const COMMANDS: &[Command] = &[
         action: &OpenSelection,
         scope: KeyScope::List,
         menu: Some(MenuSlot { menu: MenuName::File, section: 0, title: "Open" }),
+        palette: true,
+    },
+    Command {
+        id: CommandId::ShowPackageContents,
+        label: "Show Package Contents",
+        action: &ShowPackageContents,
+        scope: KeyScope::List,
+        menu: Some(MenuSlot { menu: MenuName::File, section: 0, title: "Show Package Contents" }),
         palette: true,
     },
     Command {

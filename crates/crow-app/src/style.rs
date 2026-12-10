@@ -350,8 +350,17 @@ pub fn display_path(path: &Path, home: &Path) -> String {
 
 /// Finder's kind for an entry, from the system's type descriptions (cached per extension).
 pub fn kind(entry: &crow_fs::Entry) -> Arc<str> {
-    let ext = if entry.is_dir && !entry.is_package() { "" } else { entry.ext() };
-    crow_macos::kind_name(ext, entry.is_dir && !entry.is_package())
+    kind_name(entry, entry.is_package())
+}
+
+pub fn kind_for_sort(entry: &crow_fs::Entry) -> Arc<str> {
+    kind_name(entry, entry.sorts_as_package())
+}
+
+fn kind_name(entry: &crow_fs::Entry, is_package: bool) -> Arc<str> {
+    let plain_folder = entry.is_dir && !is_package;
+    let ext = if plain_folder { "" } else { entry.ext() };
+    crow_macos::kind_name(ext, plain_folder)
 }
 
 /// Middle-truncated text, with the byte offsets needed to map highlight ranges back.

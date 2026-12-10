@@ -16,7 +16,8 @@
 //! - A move across volumes retires a fully copied source through the Trash.
 //! - Undo refuses to overwrite anything that appeared in the meantime.
 
-use crate::listing::{is_package_ext, is_package_ext_bytes};
+use crate::listing::read_package_path;
+use crate::packages::cached_extension;
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fmt;
@@ -747,7 +748,7 @@ fn io_err(path: &Path) -> impl FnOnce(io::Error) -> OpError + '_ {
 /// transform in `crow-core`, so both preserve exactly the same extension.
 pub fn split_name(name: &str, is_dir: bool) -> (&str, &str) {
     match name.rfind('.') {
-        Some(i) if i > 0 && (!is_dir || is_package_ext(&name[i + 1..])) => (&name[..i], &name[i..]),
+        Some(i) if i > 0 && (!is_dir || cached_extension(&name[i + 1..])) => (&name[..i], &name[i..]),
         _ => (name, ""),
     }
 }
@@ -756,7 +757,9 @@ pub fn split_name(name: &str, is_dir: bool) -> (&str, &str) {
 /// The split point is an ASCII dot, so both halves are whole names.
 fn split_name_bytes(name: &[u8], is_dir: bool) -> (&[u8], &[u8]) {
     match name.iter().rposition(|&b| b == b'.') {
-        Some(i) if i > 0 && (!is_dir || is_package_ext_bytes(&name[i + 1..])) => (&name[..i], &name[i..]),
+        Some(i) if i > 0 && (!is_dir || std::str::from_utf8(&name[i + 1..]).is_ok_and(cached_extension)) => {
+            (&name[..i], &name[i..])
+        }
         _ => (name, &[]),
     }
 }
@@ -1201,7 +1204,7 @@ pub fn plan_cancellable(request: Request, cancel: &AtomicBool) -> Result<Plan, O
                 }
                 let source = identity(path).map_err(io_err(path))?;
                 let parent = path.parent().ok_or_else(|| OpError::NotFound(path.clone()))?;
-                let is_dir = source.kind == EntryKind::Dir;
+                let is_dir = source.kind == EntryKind::Dir && !read_package_path(path);
                 let target = copy_name_avoiding(parent, file_name_os(path)?, is_dir, &reserved);
                 reserved.insert(target.clone(), ());
                 items.push(PlannedItem {
@@ -1240,7 +1243,8 @@ pub fn plan_cancellable(request: Request, cancel: &AtomicBool) -> Result<Plan, O
                 }
                 // Copying into its own folder makes a copy, as Duplicate does.
                 let target = if target == *source || same_parent {
-                    copy_name_avoiding(into, name, source_meta.kind == EntryKind::Dir, &reserved)
+                    let is_dir = source_meta.kind == EntryKind::Dir && !read_package_path(source);
+                    copy_name_avoiding(into, name, is_dir, &reserved)
                 } else {
                     target
                 };

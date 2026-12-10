@@ -297,7 +297,7 @@ pub struct SearchView {
     resize: Option<ResizeDrag>,
     show_skipped: bool,
     /// The row whose context menu is open, while it is.
-    menu: Option<usize>,
+    menu: Option<(usize, bool)>,
     /// Plugin commands appended to the open context menu.
     menu_plugins: Vec<crate::actions::PluginCommand>,
     _subscription: Subscription,
@@ -918,7 +918,7 @@ impl SearchView {
                 path: row.path.clone(),
                 version: self.plugin_row_version(row),
                 name: row.name.clone(),
-                is_dir: row.is_dir,
+                is_dir: row.is_dir && !row.is_package,
                 size: 0,
                 kind: if row.is_dir { "Folder".into() } else { "File".into() },
                 selected: self.selection.contains(&row.path),
@@ -2409,7 +2409,8 @@ impl SearchView {
     }
 
     fn open_menu(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let mut entries = crate::context_menu::search_entries(cx);
+        let has_package = self.results.get(ix).is_some_and(|row| row.is_package);
+        let mut entries = crate::context_menu::search_entries(has_package, cx);
         let selected: Vec<(PathBuf, bool)> = self
             .results
             .iter()
@@ -2427,7 +2428,7 @@ impl SearchView {
                 checked: false,
             }));
         }
-        self.menu = Some(ix);
+        self.menu = Some((ix, has_package));
         cx.notify();
         let (sender, receiver) = futures::channel::oneshot::channel();
         // Off the main thread (tests) the recorder answers at once; in the app the
@@ -2450,12 +2451,12 @@ impl SearchView {
 
     /// The menu closed with the line at `chosen` picked (an index into its slots), or none.
     fn menu_closed(&mut self, chosen: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
-        if self.menu.take().is_none() {
+        let Some((_, has_package)) = self.menu.take() else {
             self.menu_plugins.clear();
             return;
-        }
+        };
         cx.notify();
-        let builtins = crate::context_menu::search_slots().len();
+        let builtins = crate::context_menu::search_slots(has_package).count();
         let plugin =
             chosen.and_then(|ix| ix.checked_sub(builtins + 1)).and_then(|ix| self.menu_plugins.get(ix)).cloned();
         self.menu_plugins.clear();
@@ -2465,7 +2466,8 @@ impl SearchView {
             window.dispatch_action(Box::new(action), cx);
             return;
         }
-        let Some((id, _)) = chosen.and_then(|ix| crate::context_menu::search_slots().get(ix).copied().flatten()) else {
+        let Some((id, _)) = chosen.and_then(|ix| crate::context_menu::search_slots(has_package).nth(ix).flatten())
+        else {
             return;
         };
         window.dispatch_action(crate::context_menu::command(id).action.boxed_clone(), cx);
@@ -2473,7 +2475,7 @@ impl SearchView {
 
     #[cfg(test)]
     pub fn menu(&self) -> Option<usize> {
-        self.menu
+        self.menu.map(|(ix, _)| ix)
     }
 
     #[cfg(test)]
@@ -2556,6 +2558,17 @@ impl SearchView {
     fn open_selected(&mut self, cx: &mut Context<Self>) {
         if let Some(row) = self.results.get(self.cursor) {
             cx.emit(SearchEvent::Open { path: row.path.clone(), is_dir: row.is_dir && !row.is_package });
+        }
+    }
+
+    fn show_package_contents(
+        &mut self,
+        _: &crate::actions::ShowPackageContents,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(row) = self.results.get(self.cursor).filter(|row| row.is_package) {
+            cx.emit(SearchEvent::Open { path: row.path.clone(), is_dir: true });
         }
     }
 
@@ -2819,6 +2832,9 @@ impl SearchView {
         use crate::palette::CommandId;
         match command {
             CommandId::Open => self.open_selected(cx),
+            CommandId::ShowPackageContents => {
+                self.show_package_contents(&crate::actions::ShowPackageContents, window, cx)
+            }
             CommandId::Rename => self.rename(&Rename, window, cx),
             CommandId::SearchReveal => self.reveal_selected(cx),
             CommandId::QuickLook => self.quick_look_selected(window, cx),
@@ -3611,6 +3627,7 @@ impl SearchView {
             .on_action(cx.listener(Self::extend_to_last))
             .on_action(cx.listener(Self::move_to_last))
             .on_action(cx.listener(Self::open))
+            .on_action(cx.listener(Self::show_package_contents))
             .on_action(cx.listener(Self::rename))
             .on_action(cx.listener(Self::reveal))
             .on_action(cx.listener(Self::quick_look))
@@ -3703,7 +3720,7 @@ impl SearchView {
             return None;
         }
         let row = self.results.get(row.floor() as usize)?;
-        (row.is_dir && !crow_fs::is_package_path(&row.path))
+        (row.is_dir && !row.is_package)
             .then(|| crate::drag_drop::DropHit::folder(row.path.clone(), self.generation, true))
     }
 
@@ -4367,6 +4384,7 @@ impl Row {
         Self::new(
             hit.path,
             hit.is_dir,
+            hit.is_package,
             hit.hidden,
             hit.modified,
             hit.score,
@@ -4384,13 +4402,14 @@ impl Row {
         let ranges = ascii_match_ranges(&name, query);
         // Spotlight carries no Finder hidden flag; a dot name is all it can tell.
         let hidden = name.starts_with('.');
-        Self::new(hit.path, hit.is_dir, hidden, hit.modified, 0, true, true, ranges, None, home, None)
+        Self::new(hit.path, hit.is_dir, hit.is_package, hidden, hit.modified, 0, true, true, ranges, None, home, None)
     }
 
     #[allow(clippy::too_many_arguments)]
     fn new(
         path: PathBuf,
         is_dir: bool,
+        is_package: bool,
         hidden: bool,
         modified: Option<SystemTime>,
         score: u32,
@@ -4408,7 +4427,6 @@ impl Row {
             None => path.parent().map_or_else(String::new, |parent| crate::style::display_path(parent, home)),
         };
         let folder = display_text(&folder).into_owned();
-        let is_package = is_dir && crow_fs::is_package_name(&name);
         let mut row = Row {
             path,
             name,

@@ -23,6 +23,7 @@ pub type Slot = Option<CommandId>;
 
 const ITEMS: &[Slot] = &[
     Some(CommandId::Open),
+    Some(CommandId::ShowPackageContents),
     Some(CommandId::QuickLook),
     Some(CommandId::ShowInfo),
     None,
@@ -74,10 +75,8 @@ pub fn slots(kind: MenuKind) -> &'static [Slot] {
     }
 }
 
-/// The slots of `kind` for a menu on a selection that has an iCloud item (`cloud`) or
-/// not. Without one the iCloud group and its separator are left out, so a local
-/// file's menu has no greyed iCloud lines. The menu's lines and the chosen index
-/// both go through this, so they agree.
+/// The menu's visible slots. Building the menu and dispatching a chosen index
+/// both use this list.
 pub fn slots_for(kind: MenuKind, groups: Groups) -> Vec<Slot> {
     let all = slots(kind);
     let is_cloud = |slot: &Slot| {
@@ -87,7 +86,9 @@ pub fn slots_for(kind: MenuKind, groups: Groups) -> Vec<Slot> {
     let mut out = Vec::with_capacity(all.len());
     let mut skip_separator = false;
     for slot in all {
-        if !groups.link && *slot == Some(CommandId::ShowOriginal) {
+        if (!groups.link && *slot == Some(CommandId::ShowOriginal))
+            || (!groups.has_package && *slot == Some(CommandId::ShowPackageContents))
+        {
             // One line inside a run: no separator to drop.
         } else if !cloud && is_cloud(slot) {
             skip_separator = true;
@@ -109,12 +110,14 @@ pub struct Groups {
     pub cloud: bool,
     /// Show Original: the item under the cursor is an alias or a symbolic link.
     pub link: bool,
+    /// Show Package Contents: the item under the cursor is a package.
+    pub has_package: bool,
 }
 
 impl Groups {
-    pub const NONE: Groups = Groups { cloud: false, link: false };
+    pub const NONE: Groups = Groups { cloud: false, link: false, has_package: false };
     #[cfg(test)]
-    pub const ALL: Groups = Groups { cloud: true, link: true };
+    pub const ALL: Groups = Groups { cloud: true, link: true, has_package: true };
 }
 
 /// What decides which items can act right now.
@@ -135,6 +138,7 @@ pub struct MenuState {
     pub read_only: bool,
     /// The item under the cursor is an alias or a symbolic link (Show Original).
     pub has_link: bool,
+    pub has_package: bool,
 }
 
 impl MenuState {
@@ -145,7 +149,7 @@ impl MenuState {
 
     /// Which conditional groups the menu shows.
     pub fn groups(self) -> Groups {
-        Groups { cloud: self.has_cloud(), link: self.has_link }
+        Groups { cloud: self.has_cloud(), link: self.has_link, has_package: self.has_package }
     }
 }
 
@@ -471,6 +475,7 @@ pub fn path_entries(slots: &[TitledSlot], shown: bool, can_paste: bool, cx: &App
 /// closes search and shows the result in its folder.
 const SEARCH: &[TitledSlot] = &[
     Some((CommandId::Open, None)),
+    Some((CommandId::ShowPackageContents, None)),
     Some((CommandId::SearchReveal, Some("Reveal in Folder"))),
     Some((CommandId::QuickLook, None)),
     Some((CommandId::ShowInfo, None)),
@@ -482,18 +487,17 @@ const SEARCH: &[TitledSlot] = &[
     Some((CommandId::MoveToTrash, None)),
 ];
 
-pub fn search_slots() -> &'static [TitledSlot] {
-    SEARCH
+pub fn search_slots(has_package: bool) -> impl Iterator<Item = TitledSlot> {
+    SEARCH.iter().copied().filter(move |slot| has_package || *slot != Some((CommandId::ShowPackageContents, None)))
 }
 
 /// The native menu's lines for a search result.
-pub fn search_entries(cx: &App) -> Vec<ContextMenuEntry> {
-    SEARCH
-        .iter()
+pub fn search_entries(has_package: bool, cx: &App) -> Vec<ContextMenuEntry> {
+    search_slots(has_package)
         .map(|slot| match slot {
             None => ContextMenuEntry::Separator,
             Some((id, own_title)) => {
-                let command = command(*id);
+                let command = command(id);
                 ContextMenuEntry::Item {
                     title: own_title.unwrap_or_else(|| title(command)).to_owned(),
                     shortcut: shortcut(command, KeyScope::SearchResults, cx),
@@ -551,7 +555,7 @@ mod tests {
     fn the_icloud_group_is_left_out_without_an_icloud_item_and_indexes_follow() {
         let cloud = [CommandId::DownloadNow, CommandId::RemoveDownload, CommandId::KeepDownloaded];
         let with = slots_for(MenuKind::Items, Groups::ALL);
-        let without = slots_for(MenuKind::Items, Groups { link: true, ..Groups::NONE });
+        let without = slots_for(MenuKind::Items, Groups { cloud: false, ..Groups::ALL });
         assert_eq!(with, slots(MenuKind::Items), "an iCloud selection gets every line");
         assert!(cloud.iter().all(|id| with.contains(&Some(*id))));
         assert!(cloud.iter().all(|id| !without.contains(&Some(*id))));

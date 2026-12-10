@@ -333,6 +333,7 @@ fn merging_subtrees_counts_a_shared_link_and_icloud_bytes_once() {
     let item = |size, dataless| Item {
         name: "f".into(),
         kind: ItemKind::File,
+        finder_flags: 0,
         dev: 1,
         fileid: 42,
         nlink: 2,
