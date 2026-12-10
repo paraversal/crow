@@ -318,6 +318,9 @@ tag Documents/Notes/Ideas.md $'Home\n4'
 tag "Pictures/Trips/Jagged peaks.jpg" $'Travel\n6'
 tag "Pictures/Trips/Lake at dusk.jpg" $'Travel\n6'
 
+# --- Sizes for the Space shot (a few GB of clones) ---------------------
+"$root/scripts/demo/add-weight.sh" "$home"
+
 # --- Fixed dates -----------------------------------------------------------
 # Spread over a few days so the Date column reads like a real folder; Git's own files keep theirs.
 i=0

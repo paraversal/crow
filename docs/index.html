@@ -114,9 +114,9 @@ h2 { margin: 0 0 40px; font-size: clamp(28px, 4vw, 44px); line-height: 1.1; lett
 
 /* Keys */
 .pair { display: grid; grid-template-columns: 1fr 1fr; gap: 40px; }
-.pair figure { margin: 0; }
-.pair .key { display: flex; align-items: baseline; gap: 14px; margin-bottom: 18px; font-size: 22px; font-weight: 600; }
-.pair .key kbd { font-size: 20px; }
+.pair figure, .wrap > figure { margin: 0; }
+.key { display: flex; align-items: baseline; gap: 14px; margin-bottom: 18px; font-size: 22px; font-weight: 600; }
+.key kbd { font-size: 20px; }
 .rows { margin: 0; padding: 0; list-style: none; display: grid; grid-template-columns: repeat(2, 1fr); column-gap: 48px; }
 .rows li { display: flex; align-items: baseline; gap: 16px; padding: 14px 0; border-bottom: 1px solid var(--line); }
 .rows .k { flex: none; width: 7.5em; display: inline-flex; flex-wrap: wrap; gap: 4px; font-weight: 600; }
@@ -242,7 +242,7 @@ footer nav { gap: 22px; }
   .views { grid-template-columns: 1fr 1fr; }
   .numbers { grid-template-columns: 1fr; gap: 28px; }
   section.block { padding-top: 88px; }
-  .pair .key { font-size: 19px; }
+  .key { font-size: 19px; }
 }
 </style>
 </head>
@@ -339,6 +339,16 @@ footer nav { gap: 22px; }
         <video class="shot" src="media/big-folder.mp4" width="1280" height="800" autoplay muted loop playsinline preload="metadata" aria-label="A folder of 100,000 files scrolled flat out, six rows a frame, every frame drawn."></video>
         <video class="shot" src="media/search-speed.mp4" width="1280" height="800" autoplay muted loop playsinline preload="metadata" aria-label="Typing “unsafe impl Send” over 54,000 source files: 11,912 matching lines in 1,262 files arrive while it is typed."></video>
       </div>
+    </div>
+  </section>
+
+  <section class="block" id="space" aria-labelledby="space-h">
+    <div class="wrap">
+      <h2 id="space-h">See what fills the disk.</h2>
+      <figure>
+        <div class="key"><kbd>⌘5</kbd>Any folder or drive</div>
+        <button class="zoom" type="button" aria-label="Enlarge the Space shot"><picture><source srcset="media/space-dark.webp" media="(prefers-color-scheme: dark)"><img class="shot" loading="lazy" src="media/space-light.webp" width="2560" height="1600" alt="Space view of a home folder: 7.3 GB on disk, Movies at 6 GB and 82 percent on top, then Pictures and Music, each with a bar and its share."></picture></button>
+      </figure>
     </div>
   </section>
 
