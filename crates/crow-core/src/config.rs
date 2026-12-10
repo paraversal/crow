@@ -1,6 +1,7 @@
 //! Shared plumbing for Crow's config files: where they live, writing them without
 //! losing the user's comments, and `~` in paths.
 
+use std::collections::BTreeSet;
 use std::env;
 use std::fs;
 use std::io;
@@ -62,8 +63,40 @@ pub fn abbreviate_home(path: &Path, home: &Path) -> String {
     }
 }
 
+/// The file a write to `path` should replace: `path` itself, or the end of its chain of
+/// symlinks, which need not exist yet.
+fn link_target(path: &Path) -> io::Result<PathBuf> {
+    let mut target = path.to_path_buf();
+    // macOS gives up after 32 links, so a longer chain is a loop.
+    for _ in 0..32 {
+        let Ok(next) = fs::read_link(&target) else { return Ok(target) };
+        // A relative link starts at its own folder; `join` keeps an absolute one as is.
+        target = target.parent().unwrap_or(Path::new("")).join(next);
+    }
+    Err(io::Error::other("too many levels of symbolic links"))
+}
+
+/// The folders outside `dir` that hold the targets of its symlinked files (dotfiles
+/// managed with stow, say). A watcher on `dir` does not see edits made there.
+pub fn linked_dirs(dir: &Path) -> BTreeSet<PathBuf> {
+    let Ok(entries) = fs::read_dir(dir) else { return BTreeSet::new() };
+    let own = dir.canonicalize().ok();
+    entries
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_symlink()))
+        .map(|entry| entry.path())
+        // A linked folder is not a config file.
+        .filter(|path| !path.is_dir())
+        .filter_map(|path| link_target(&path).ok()?.parent()?.canonicalize().ok())
+        .filter(|parent| Some(parent) != own.as_ref())
+        .collect()
+}
+
 /// Write via a temp file and rename, so a watcher (or a crash) never sees half a file.
+/// A symlinked `path` stays a link: its target is the file replaced.
 pub fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
+    let target = link_target(path)?;
+    let path = target.as_path();
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
@@ -153,6 +186,65 @@ mod tests {
         assert!(std::fs::read_to_string(&path).unwrap().contains('-'));
         let leftovers = std::fs::read_dir(&*dir).unwrap().count();
         assert_eq!(leftovers, 1, "no temp files are left behind");
+    }
+
+    #[test]
+    fn saves_through_a_symlink_and_keeps_it() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let (config, dotfiles) = (dir.path().join("config"), dir.path().join("dotfiles"));
+        fs::create_dir_all(&config).unwrap();
+        fs::create_dir_all(&dotfiles).unwrap();
+        fs::write(dotfiles.join("sidebar.toml"), "old").unwrap();
+        // A relative link to a link, as stow and hand-made setups leave them.
+        symlink("../dotfiles/sidebar.toml", config.join("hop.toml")).unwrap();
+        symlink("hop.toml", config.join("sidebar.toml")).unwrap();
+
+        write_atomic(&config.join("sidebar.toml"), "new").unwrap();
+
+        assert!(config.join("sidebar.toml").is_symlink());
+        assert!(config.join("hop.toml").is_symlink());
+        assert_eq!(fs::read_to_string(dotfiles.join("sidebar.toml")).unwrap(), "new");
+        assert_eq!(fs::read_dir(&dotfiles).unwrap().count(), 1, "no temp files are left behind");
+    }
+
+    #[test]
+    fn saving_through_a_dangling_symlink_creates_its_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("views.toml");
+        std::os::unix::fs::symlink("missing/views.toml", &path).unwrap();
+
+        write_atomic(&path, "new").unwrap();
+
+        assert!(path.is_symlink());
+        assert_eq!(fs::read_to_string(dir.path().join("missing/views.toml")).unwrap(), "new");
+    }
+
+    #[test]
+    fn a_symlink_loop_is_an_error_and_stays_a_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("keys.toml");
+        std::os::unix::fs::symlink("keys.toml", &path).unwrap();
+
+        assert!(write_atomic(&path, "new").is_err());
+        assert!(path.is_symlink());
+    }
+
+    #[test]
+    fn linked_dirs_are_the_outside_folders_behind_symlinked_files() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let (config, dotfiles) = (dir.path().join("config"), dir.path().join("dotfiles"));
+        fs::create_dir_all(&config).unwrap();
+        fs::create_dir_all(dotfiles.join("icon-packs")).unwrap();
+        fs::write(dotfiles.join("views.toml"), "").unwrap();
+        fs::write(config.join("keys.toml"), "").unwrap();
+        symlink("../dotfiles/views.toml", config.join("views.toml")).unwrap();
+        symlink("keys.toml", config.join("inside.toml")).unwrap();
+        symlink("../dotfiles/icon-packs", config.join("icon-packs")).unwrap();
+        symlink("../gone/sidebar.toml", config.join("sidebar.toml")).unwrap();
+
+        assert_eq!(linked_dirs(&config), BTreeSet::from([dotfiles.canonicalize().unwrap()]));
     }
 
     #[test]
