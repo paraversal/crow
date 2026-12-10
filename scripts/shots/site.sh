@@ -23,6 +23,9 @@ command -v cwebp >/dev/null || { echo "cwebp missing: brew install webp" >&2; ex
 BIG=${CROW_DEMO_BIG:-/Users/Shared/Demo-big}
 
 export CROW_SHOT_HOME=$D
+# Crow's own cache in the demo home (folder sizes the Space shot measures) would turn up in
+# the search shot: start each run without it.
+rm -rf "$D/Library/Caches/crow"
 preview_on='show_preview = true
 show_hidden_files = false'
 preview_off='show_preview = false
@@ -64,10 +67,15 @@ CROW_SHOT_SETTINGS=$preview_off \
   both view-gallery view-gallery "$D/Pictures/Trips" finder-light finder-dark "wait:0.6|cmd:4|$down9|wait:0.8"
 both palette palette "$D/Projects/tidepool" finder-light finder-dark 'wait:0.6|cmd:k|wait:0.6|text:pro|wait:0.6'
 both search search "$D" finder-light finder-dark 'wait:0.6|cmd:f|wait:0.5|text:raven|wait:0.8'
+# Space (⌘5) on the whole demo home: the scan's bars, Movies on top (scripts/demo/add-weight.sh
+# gives the home its few GB). After search, because the scan writes Crow's folder-size cache
+# into the home. The wait lets the scan finish and sort before the cursor moves.
+CROW_SHOT_SETTINGS=$preview_off \
+  both space space "$D" finder-light finder-dark 'wait:0.6|cmd:5|wait:3|key:down|wait:1'
 # The Git plugin at work: the Changed column and the Git Diff tab beside the selected file.
 CROW_SHOT_VIEWS='columns = ["modified", "git.lines-changed"]' CROW_SHOT_SETTINGS=$preview_on \
   both git-list git-list "$D/Projects/tidepool/src" finder-light finder-dark \
-  'wait:0.6|cmd:2|wait:0.5|key:down|key:down|wait:0.6|cmd:k|wait:0.6|text:>show git diff|wait:1|key:return|wait:0.8'
+  'wait:0.6|cmd:2|wait:0.5|key:down|key:end|wait:0.6|cmd:k|wait:0.6|text:>show git diff|wait:1|key:return|wait:0.8'
 
 # "Make it yours": four people, four setups (scripts/demo/personas/), each in a light and a dark theme.
 persona() { # <persona> <home> <start under home> <light theme> <dark theme> <keys>
