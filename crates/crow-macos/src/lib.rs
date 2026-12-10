@@ -13,6 +13,7 @@ mod fonts;
 mod fsevents;
 mod icons;
 mod input_diag;
+mod labels;
 mod metadata;
 mod names;
 mod open_with;
@@ -39,6 +40,7 @@ pub use fonts::available_font_families;
 pub use fsevents::{Event, EventFlags, FsEvents, current_event_id, volume_uuid, watch, watch_under};
 pub use icons::{icon_png, symbol_png, type_icon_png};
 pub use input_diag::{InputSnapshot, input_snapshot};
+pub use labels::file_labels;
 pub use metadata::{
     Permissions, kind_name, package_type, permissions, tags, tags_checked, thumbnail_png, type_identifiers,
 };

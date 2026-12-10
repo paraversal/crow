@@ -520,6 +520,10 @@ pub fn init_at(cx: &mut App, config_dir: PathBuf, state_dir: PathBuf, home: Path
     crate::folder_sizes::init_at(cx, cache_dir, true);
     crate::cloud_status::init_at(cx);
     crate::row_tags::init(cx);
+    // Colour tags go by the system's names ("Rot" in German), as Finder's do.
+    if let Some(names) = crow_macos::file_labels() {
+        crow_fs::tags::set_label_names(names);
+    }
     crate::thumbnails::init(cx);
     crate::git::init_at(cx);
     crate::icon_packs::install(cx);
