@@ -132,6 +132,9 @@ pub struct Ui {
     pub volumes_refresh: u64,
     pub themes_dir: PathBuf,
     pub themes_state_dir: PathBuf,
+    /// Where mood-engine records what it applied (`applied_dir()`): a fade or a scheduled mood
+    /// has no id in the index, so an app set to "System" follows the record.
+    pub themes_applied_dir: PathBuf,
     /// The saved theme id last reported as missing, so the notice shows once.
     pub missing_theme_notice: Option<String>,
     /// Whether windows are blurred and the sidebar translucent right now.
@@ -256,6 +259,7 @@ impl Ui {
             volumes_refresh: 0,
             themes_dir: crow_theme::themes_dir(),
             themes_state_dir: crow_theme::state_dir(),
+            themes_applied_dir: crow_theme::applied_dir(),
             missing_theme_notice: None,
             translucent: false,
             sidebar_hidden: false,
@@ -503,7 +507,13 @@ pub fn init_at(cx: &mut App, config_dir: PathBuf, state_dir: PathBuf, home: Path
     // io-ok: startup: the pack folder must exist before it is watched
     std::fs::create_dir_all(&icon_packs_dir).ok();
     let mut ui = Ui::new(config_dir.clone(), state_dir, home, crow_theme::fallback(), true);
-    let theme = crow_theme::current(ui.settings.theme_id(), variant_of(cx.window_appearance()));
+    let appearance = variant_of(cx.window_appearance());
+    let saved = ui.settings.theme_id();
+    let (themes_dir, themes_state, applied) =
+        (ui.themes_dir.clone(), ui.themes_state_dir.clone(), ui.themes_applied_dir.clone());
+    // io-ok: startup, before the first window, like the theme loader it falls back to
+    let theme = crow_theme::applied_theme(saved, appearance, &themes_dir, &themes_state, &applied)
+        .unwrap_or_else(|| crow_theme::current(saved, appearance));
     let theme = resolve_system_colors(theme);
     tracing::info!(theme = %theme.name, "starting");
     ui.target = theme.clone();
@@ -710,6 +720,7 @@ pub fn init_for_tests(cx: &mut App) -> PathBuf {
     let mut ui = Ui::new(config_dir.clone(), state_dir, crow_core::home(), crow_theme::fallback(), false);
     ui.themes_dir = themes_dir;
     ui.themes_state_dir = themes_state_dir;
+    ui.themes_applied_dir = root.path().join("no-mood-engine");
     cx.set_global(ui);
     cx.default_global::<TestRoots>().0.push(root);
     crate::extensions::init(cx);
@@ -1274,7 +1285,7 @@ pub fn reload_theme(cx: &mut App) {
     let ui = cx.global_mut::<Ui>();
     ui.theme_reload_generation += 1;
     let generation = ui.theme_reload_generation;
-    let (dir, state) = (ui.themes_dir.clone(), ui.themes_state_dir.clone());
+    let (dir, state, record) = (ui.themes_dir.clone(), ui.themes_state_dir.clone(), ui.themes_applied_dir.clone());
     let saved = match &ui.preview_theme {
         Some(id) => Some(id.clone()),
         None => ui.settings.theme_id().map(str::to_owned),
@@ -1285,7 +1296,9 @@ pub fn reload_theme(cx: &mut App) {
         // io-ok: background task
         let missing = crow_theme::missing_saved(saved.as_deref(), &dir).map(str::to_owned);
         // io-ok: background task
-        (missing, crow_theme::load_theme(&dir, &id))
+        let applied = crow_theme::applied_theme(saved.as_deref(), variant, &dir, &state, &record);
+        // io-ok: background task
+        (missing, applied.map_or_else(|| crow_theme::load_theme(&dir, &id), Ok))
     });
     cx.spawn(async move |cx| {
         let (missing, loaded) = task.await;

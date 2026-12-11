@@ -22,6 +22,10 @@ All notable changes to Crow are listed here. The format follows
 ### Changed
 - Crow follows Finder's package rule: folders whose type macOS calls a package (applications,
   `.rtfd`, Logic and Xcode projects, sparse bundles…) open as single items instead of as folders.
+- **System** follows what mood-engine applied, not only the selection in
+  `~/.local/state/themes/current.json`: a scheduled mood and a fade between a dark and a light
+  theme never write that selection, so Crow stayed on the previous theme. It reads
+  `~/.local/state/mood-engine/applied.json` now, and a theme picked in Crow still wins.
 
 ## [0.2.0] - 2026-12-10
 
