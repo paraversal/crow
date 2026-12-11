@@ -53,6 +53,7 @@ Everything Crow does today, by area. A change that adds or removes a feature upd
 
 ## Make it yours
 - Ten built-in themes: Finder Light and Dark, Catppuccin Latte and Mocha, Gruvbox Light and Dark, Solarized Light and Dark, Rosé Pine and Rosé Pine Dawn; "System" follows macOS. Any Base24 theme in `~/.config/themes` is listed too, and Apply to All Apps sets it for every program reading that index.
+- "System" follows a scheduled mood and a fade from [mood-engine](https://github.com/paraversal/mood-engine) too: one that crosses from a dark to a light theme has no id in the index, so Crow reads what mood-engine applied (`~/.local/state/mood-engine/applied.json`) instead of the unchanged selection, and the window follows the fade. A theme you pick yourself is never overridden.
 - Icon style (Outline or Colored) with icon packs (SVG and PNG) layered over them in order; a font and size; a translucent sidebar.
 - Motion (off, low, full), Finder-style or Crow sounds, respecting Reduce Motion.
 - Plain TOML config with live reload and comments kept (symlinked files, as stow makes them, stay links); a Settings window over the same files with search, its sections (General, Appearance, Browsing, Previews, Keyboard, Search, Plugins, Advanced) laid out as grouped cards.

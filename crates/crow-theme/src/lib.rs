@@ -307,6 +307,12 @@ pub fn state_dir() -> PathBuf {
     from_env_or("THEMES_STATE_DIR", "XDG_STATE_HOME", &[".local", "state"], "themes")
 }
 
+/// `$MOOD_ENGINE_STATE_DIR`, else `$XDG_STATE_HOME/mood-engine`, else
+/// `~/.local/state/mood-engine`: where mood-engine records what it has applied.
+pub fn applied_dir() -> PathBuf {
+    from_env_or("MOOD_ENGINE_STATE_DIR", "XDG_STATE_HOME", &[".local", "state"], "mood-engine")
+}
+
 /// Theme ids (file stems in `schemes/`), sorted. Unreadable directory = empty.
 pub fn list_themes(dir: &Path) -> Vec<String> {
     let Ok(entries) = fs::read_dir(dir.join("schemes")) else {
@@ -435,6 +441,123 @@ pub fn missing_saved<'a>(saved: Option<&'a str>, dir: &Path) -> Option<&'a str> 
     saved.filter(|s| *s != "system" && !theme_exists(dir, s))
 }
 
+/// mood-engine's record of what it has applied: `applied.json` in `applied_dir()`.
+#[derive(Deserialize)]
+struct AppliedFile {
+    theme: AppliedTheme,
+    provenance: Provenance,
+    #[serde(default)]
+    appearance: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct AppliedTheme {
+    id: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    variant: String,
+    #[serde(default)]
+    palette: HashMap<String, String>,
+    #[serde(default)]
+    roles: HashMap<String, String>,
+}
+
+#[derive(Deserialize, Default)]
+struct Provenance {
+    #[serde(default)]
+    scheme: Option<String>,
+    #[serde(default)]
+    blend: Option<Vec<String>>,
+}
+
+impl AppliedFile {
+    fn read(path: &Path) -> Option<AppliedFile> {
+        serde_json::from_str(&fs::read_to_string(path).ok()?).ok()
+    }
+
+    /// The theme ids the record was resolved from: one scheme, or the two ends of a fade.
+    fn sources(&self) -> Vec<&str> {
+        match &self.provenance.blend {
+            Some(blend) => blend.iter().map(String::as_str).collect(),
+            None => self.provenance.scheme.as_deref().into_iter().collect(),
+        }
+    }
+
+    /// A record older than the files it was resolved from shows a theme the index has since
+    /// moved past; resolution wins then. Same file set mood-engine hashes into `intent`.
+    fn is_current(&self, path: &Path, dir: &Path, state: &Path) -> bool {
+        let Ok(record) = fs::metadata(path).and_then(|m| m.modified()) else {
+            return false;
+        };
+        let mut inputs = [state.join("current.json"), dir.join("defaults.json"), dir.join("roles.json")]
+            .into_iter()
+            .chain(self.sources().into_iter().map(|id| dir.join("schemes").join(format!("{id}.json"))));
+        inputs.all(|f| fs::metadata(f).and_then(|m| m.modified()).map(|t| t <= record).unwrap_or(true))
+    }
+
+    fn to_theme(&self) -> Option<Theme> {
+        let colors = |m: &HashMap<String, String>| -> HashMap<String, Rgb> {
+            m.iter().filter_map(|(k, v)| Some((k.clone(), Rgb::parse(v)?))).collect()
+        };
+        let (palette, roles) = (colors(&self.theme.palette), colors(&self.theme.roles));
+        // A record with no usable colours is no answer at all.
+        if palette.is_empty() || roles.is_empty() {
+            return None;
+        }
+        let name = if self.theme.name.is_empty() { self.theme.id.clone() } else { self.theme.name.clone() };
+        Some(Theme {
+            id: self.theme.id.clone(),
+            name,
+            variant: variant_of(&self.theme.variant),
+            palette,
+            roles,
+            system: HashMap::new(),
+        })
+    }
+}
+
+/// The theme mood-engine has applied, when the index cannot name it: a fade between two
+/// themes (a blend has no id) or a scheduled mood (which mood-engine applies without touching
+/// the selection in `current.json`). An app whose own choice is an explicit id never reads the
+/// record: that is the user's pick, and the record is what mood-engine is moving toward.
+///
+/// `record` is the mood-engine state directory (`applied_dir()`). The record's scheme id is
+/// loaded from the index, so edits to that theme still show up; only a blend, which no file
+/// describes, is taken from the record's own palette.
+pub fn applied_theme(
+    saved: Option<&str>,
+    appearance: Variant,
+    dir: &Path,
+    state: &Path,
+    record: &Path,
+) -> Option<Theme> {
+    if saved.is_some_and(|s| s != "system") || !index_exists(dir) {
+        return None;
+    }
+    let path = record.join("applied.json");
+    let applied = AppliedFile::read(&path)?;
+    if applied.appearance.as_deref().is_some_and(|a| a != appearance.key()) {
+        return None;
+    }
+    let sources = applied.sources();
+    if sources.is_empty() || !applied.is_current(&path, dir, state) {
+        return None;
+    }
+    if applied.provenance.blend.is_some() {
+        // Both ends have to still be there for the record to be a fade between real themes.
+        if sources.iter().all(|id| theme_exists(dir, id)) {
+            return applied.to_theme();
+        }
+        return None;
+    }
+    match load_theme(dir, sources[0]) {
+        Ok(theme) => Some(theme),
+        // The index lost the scheme the record names; it is still what is on screen.
+        Err(_) => applied.to_theme(),
+    }
+}
+
 /// Resolve and load in one step, falling back to Finder on any failure.
 pub fn current(saved: Option<&str>, appearance: Variant) -> Theme {
     let (dir, state) = (themes_dir(), state_dir());
@@ -474,6 +597,11 @@ pub fn watch_dirs() -> BTreeSet<PathBuf> {
     if index_exists(&dir) {
         dirs.extend([dir.clone(), dir.join("schemes")]);
         if let Some(ancestor) = state.ancestors().find(|a| a.is_dir()) {
+            dirs.insert(ancestor.to_path_buf());
+        }
+        // A drift step or a scheduled mood writes mood-engine's record and nothing in the
+        // index, so the nearest folder that exists on that side is watched too.
+        if let Some(ancestor) = applied_dir().ancestors().find(|a| a.is_dir()) {
             dirs.insert(ancestor.to_path_buf());
         }
         let files = ["roles.json".to_owned(), "defaults.json".to_owned()]
@@ -815,6 +943,113 @@ mod tests {
         // an absent index and state dir stay absent after listing and resolving.
         let _ = (list_theme_infos(&dir), resolve_theme_id(None, Variant::Dark, &dir, &state));
         assert!(!dir.exists() && !state.exists());
+    }
+
+    /// mood-engine's `applied.json`, in the shape its `applied.py` writes.
+    fn write_applied(record: &Path, body: &str) {
+        write(record, "applied.json", body);
+    }
+
+    fn blend_record() -> String {
+        // A fade two thirds of the way from FireBox to Light One, mid-cross: the mixed colours
+        // are not either theme's, and no file in the index describes them.
+        let bg = fallback_for(Variant::Dark).role("bg").mix(fallback_for(Variant::Light).role("bg"), 0.66).0;
+        let fg = fallback_for(Variant::Dark).role("fg").mix(fallback_for(Variant::Light).role("fg"), 0.66).0;
+        format!(
+            r##"{{"theme": {{"id": "blend:firebox:light-one:0.66", "name": "FireBox → Light One (66%)",
+                 "variant": "dark", "author": "", "palette": {{"base00": "#{bg:06x}"}},
+                 "roles": {{"bg": "#{bg:06x}", "fg": "#{fg:06x}"}}}},
+               "provenance": {{"blend": ["firebox", "light-one"], "x": 0.66}},
+               "appearance": "dark", "intent": "0000", "at": "2026-12-12T10:00:00+00:00"}}"##
+        )
+    }
+
+    fn scheme_record(id: &str) -> String {
+        format!(
+            r##"{{"theme": {{"id": "{id}", "name": "Whatever", "variant": "light",
+                 "palette": {{"base00": "#010203"}}, "roles": {{"bg": "#010203", "fg": "#ffffff"}}}},
+               "provenance": {{"scheme": "{id}"}},
+               "appearance": "dark", "intent": "0000", "at": "2026-12-12T10:00:00+00:00"}}"##
+        )
+    }
+
+    #[test]
+    fn a_fade_is_read_from_mood_engines_record() {
+        let (_root, dir, state) = fixture();
+        let record = _root.path().join("mood-engine");
+        write_applied(&record, &blend_record());
+        let theme = applied_theme(None, Variant::Dark, &dir, &state, &record).expect("the record is a fade");
+        assert_eq!(theme.id, "blend:firebox:light-one:0.66");
+        assert!(theme.name.contains("FireBox"));
+        let mixed = fallback_for(Variant::Dark).role("bg").mix(fallback_for(Variant::Light).role("bg"), 0.66);
+        assert_eq!(theme.role("bg"), mixed);
+        assert_ne!(theme.role("bg"), load_theme(&dir, "firebox").unwrap().role("bg"), "not a theme file");
+        // The same record is still what a "System" app shows.
+        assert!(applied_theme(Some("system"), Variant::Dark, &dir, &state, &record).is_some());
+    }
+
+    #[test]
+    fn an_explicit_saved_choice_never_reads_the_record() {
+        let (_root, dir, state) = fixture();
+        let record = _root.path().join("mood-engine");
+        write_applied(&record, &blend_record());
+        assert!(applied_theme(Some("firebox"), Variant::Dark, &dir, &state, &record).is_none());
+    }
+
+    #[test]
+    fn a_scheduled_mood_is_loaded_from_the_index() {
+        // mood-engine applies a mood without writing `current.json`, so the record names a
+        // theme resolution would not pick. The scheme file is read, so edits still show up.
+        let (_root, dir, state) = fixture();
+        let record = _root.path().join("mood-engine");
+        write_applied(&record, &scheme_record("light-one"));
+        let theme = applied_theme(None, Variant::Dark, &dir, &state, &record).expect("the mood is applied");
+        assert_eq!(theme.id, "light-one");
+        assert_eq!(theme.name, "Light One", "the index file, not the record's name");
+        assert!(theme.same_colors(&load_theme(&dir, "light-one").unwrap()));
+    }
+
+    #[test]
+    fn a_record_older_than_the_index_is_not_used() {
+        let (_root, dir, state) = fixture();
+        let record = _root.path().join("mood-engine");
+        write_applied(&record, &scheme_record("light-one"));
+        // An edit to any file resolution reads makes the record a theme the index has moved past.
+        write(&dir, "schemes/light-one.json", &FIREBOX.replace("\"dark\"", "\"light\""));
+        assert!(applied_theme(None, Variant::Dark, &dir, &state, &record).is_none());
+    }
+
+    #[test]
+    fn a_record_for_the_other_appearance_is_ignored() {
+        let (_root, dir, state) = fixture();
+        let record = _root.path().join("mood-engine");
+        write_applied(&record, &blend_record().replace("\"appearance\": \"dark\"", "\"appearance\": \"light\""));
+        assert!(applied_theme(None, Variant::Dark, &dir, &state, &record).is_none());
+        assert!(applied_theme(None, Variant::Light, &dir, &state, &record).is_some());
+    }
+
+    #[test]
+    fn a_broken_record_or_a_missing_one_is_no_theme() {
+        let (_root, dir, state) = fixture();
+        let record = _root.path().join("mood-engine");
+        assert!(applied_theme(None, Variant::Dark, &dir, &state, &record).is_none(), "nothing written");
+        write_applied(&record, "{not json");
+        assert!(applied_theme(None, Variant::Dark, &dir, &state, &record).is_none());
+        write_applied(&record, r#"{"theme": {"id": "x"}, "provenance": {}}"#);
+        assert!(applied_theme(None, Variant::Dark, &dir, &state, &record).is_none(), "no colours, no source");
+        // Without an index there is no theme index story at all: Finder's built-ins.
+        let (_root2, nowhere, state2) = no_index();
+        write_applied(&record, &blend_record());
+        assert!(applied_theme(None, Variant::Dark, &nowhere, &state2, &record).is_none());
+    }
+
+    #[test]
+    fn a_fade_whose_theme_was_removed_falls_back_to_resolution() {
+        let (_root, dir, state) = fixture();
+        let record = _root.path().join("mood-engine");
+        write_applied(&record, &blend_record());
+        fs::remove_file(dir.join("schemes/light-one.json")).unwrap();
+        assert!(applied_theme(None, Variant::Dark, &dir, &state, &record).is_none());
     }
 
     #[test]
