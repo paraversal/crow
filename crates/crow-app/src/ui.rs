@@ -8,9 +8,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crow_core::motion::{Effective, MotionMode, SoundSet};
 use crow_core::{
-    EnterAction, Exclude, FolderSizesMode, HintsMode, KeymapLayer, PathBarMode, Recent, RecentCommands, SavedQueries,
-    SavedQueryId, SearchMatch, Settings, SidebarConfig, TipsMode, Views, load_saved_queries, load_settings,
-    load_sidebar, load_views,
+    EnterAction, Exclude, FolderSizesMode, HintsMode, KeymapLayer, PathBarMode, Recent, RecentCommands, RecentServers,
+    SavedQueries, SavedQueryId, SearchMatch, ServerAddress, Servers, Settings, SidebarConfig, TipsMode, Views,
+    load_saved_queries, load_servers, load_settings, load_sidebar, load_views,
 };
 use crow_theme::Theme;
 use futures::{FutureExt, future::Shared};
@@ -28,6 +28,7 @@ enum ConfigSnapshot {
     Settings(Settings),
     Views(Views),
     SavedQueries(SavedQueries),
+    Servers(Servers),
 }
 
 type ConfigWrite = Shared<Task<Result<ConfigSnapshot, String>>>;
@@ -113,6 +114,10 @@ pub struct Ui {
     pub recent: Recent,
     /// Commands run from the palette, newest first (state, not config).
     pub recent_commands: RecentCommands,
+    /// Favorite servers (`servers.toml`); a broken file keeps the last good set.
+    pub servers: Servers,
+    /// Servers connected to, newest first (state, not config).
+    pub recent_servers: RecentServers,
     zoxide: Vec<(f64, PathBuf)>,
     /// The folders Recent shows, best first (computed off the main thread).
     pub recent_list: Vec<PathBuf>,
@@ -147,8 +152,8 @@ pub struct Ui {
     /// The last theme load error shown, so it isn't repeated on every reload.
     pub theme_error: Option<String>,
     pub config_dir: PathBuf,
-    config_writes: [Option<ConfigWrite>; SAVED_QUERIES + 1],
-    config_write_revision: [u64; SAVED_QUERIES + 1],
+    config_writes: [Option<ConfigWrite>; SERVERS + 1],
+    config_write_revision: [u64; SERVERS + 1],
     pub state_dir: PathBuf,
     pub home: PathBuf,
     /// The Settings category last chosen, read once at startup. The window maps
@@ -162,7 +167,7 @@ pub struct Ui {
     /// same file waits for it instead of racing it.
     file_writes: HashMap<&'static str, Shared<Task<Result<(), String>>>>,
     /// One message per config file that doesn't load; shown in the status line until fixed.
-    errors: [Option<SharedString>; 6],
+    errors: [Option<SharedString>; 7],
 }
 
 /// A config file problem as the Settings window lists it, with the config
@@ -209,8 +214,8 @@ pub fn config_error_file(cx: &App) -> Option<(SharedString, PathBuf)> {
     Some((issue.message, issue.path))
 }
 
-const CONFIG_FILES: [&str; 6] =
-    ["settings.toml", "views.toml", "sidebar.toml", "exclude.toml", "saved-queries.toml", "keys.toml"];
+const CONFIG_FILES: [&str; 7] =
+    ["settings.toml", "views.toml", "sidebar.toml", "exclude.toml", "saved-queries.toml", "servers.toml", "keys.toml"];
 
 impl Global for Ui {}
 
@@ -219,13 +224,15 @@ const VIEWS: usize = 1;
 const SIDEBAR: usize = 2;
 const EXCLUDE: usize = 3;
 const SAVED_QUERIES: usize = 4;
-const KEYS: usize = 5;
+const SERVERS: usize = 5;
+const KEYS: usize = 6;
 
 impl Ui {
     fn new(config_dir: PathBuf, state_dir: PathBuf, home: PathBuf, theme: Theme, fade_enabled: bool) -> Ui {
         let recent = Recent::load(&state_dir.join("recent.json"));
         let shelf = crow_core::Shelf::load(&state_dir.join("shelf.json"));
         let recent_commands = RecentCommands::load(&state_dir.join("palette-commands.json"));
+        let recent_servers = RecentServers::load(&state_dir.join("recent-servers.json"));
         // io-ok: startup: the last Settings category is one small read before the first window
         let settings_category = std::fs::read_to_string(state_dir.join("settings-category"))
             .ok()
@@ -251,6 +258,8 @@ impl Ui {
             keys: Default::default(),
             recent,
             recent_commands,
+            servers: Servers::default(),
+            recent_servers,
             zoxide: Vec::new(),
             recent_list: Vec::new(),
             shelf,
@@ -289,6 +298,7 @@ impl Ui {
         ui.load_sidebar(); // io-ok: startup
         ui.load_exclude(); // io-ok: startup
         ui.load_keys(); // io-ok: startup
+        ui.apply_loaded_servers(load_servers(&ui.config_dir)); // io-ok: startup
         ui.apply_loaded_saved_queries(load_saved_queries(&ui.config_dir, &ui.home));
         ui.feedback = Feedback::read(&ui.settings);
         ui
@@ -461,6 +471,18 @@ impl Ui {
                 changed
             }
             Err(e) => self.set_error(SAVED_QUERIES, Err(e)),
+        }
+    }
+
+    /// Reload `servers.toml`; a broken file keeps the last good set.
+    fn apply_loaded_servers(&mut self, result: Result<Servers, String>) -> bool {
+        match result {
+            Ok(servers) => {
+                let changed = servers != self.servers;
+                self.servers = servers;
+                self.set_error(SERVERS, Ok(())) || changed
+            }
+            Err(e) => self.set_error(SERVERS, Err(e)),
         }
     }
 
@@ -874,6 +896,7 @@ struct LoadedConfig {
     sidebar: Result<SidebarConfig, String>,
     exclude: Result<crow_core::Exclude, String>,
     keys: Result<crow_core::keymap_edit::KeyOverrides, String>,
+    servers: Result<Servers, String>,
     links: BTreeSet<PathBuf>,
     /// `Ui::write_epoch` when the read started.
     epochs: [u64; KEYS + 1],
@@ -901,6 +924,8 @@ pub fn reload_config(cx: &mut App) {
             exclude: crow_core::load_exclude(&config),
             // io-ok: background task
             keys: read_keys(&config),
+            // io-ok: background task
+            servers: load_servers(&config),
             // io-ok: background task
             links: crow_core::linked_dirs(&config),
             epochs,
@@ -949,6 +974,7 @@ fn apply_loaded_config(loaded: LoadedConfig, cx: &mut App) {
         sidebar: new_sidebar,
         exclude: new_exclude,
         keys: new_keys,
+        servers: new_servers,
         epochs,
         links: _,
     } = loaded;
@@ -962,7 +988,8 @@ fn apply_loaded_config(loaded: LoadedConfig, cx: &mut App) {
     let sidebar = fresh(SIDEBAR) && ui.apply_loaded_sidebar(new_sidebar);
     let exclude = fresh(EXCLUDE) && ui.apply_loaded_exclude(new_exclude);
     let keys = fresh(KEYS) && ui.apply_loaded_keys(new_keys);
-    if settings || sidebar || exclude || keys {
+    let servers = fresh(SERVERS) && ui.config_writes[SERVERS].is_none() && ui.apply_loaded_servers(new_servers);
+    if settings || sidebar || exclude || keys || servers {
         tracing::info!("config reloaded");
     }
     if sidebar {
@@ -1594,6 +1621,25 @@ fn read_settings_category(path: PathBuf) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 
+/// Add `address` to the favorite servers in `servers.toml`, or take it out.
+pub fn set_favorite_server(address: ServerAddress, favorite: bool, cx: &mut App) {
+    write_config(SERVERS, move |config, _| crow_core::set_favorite_server(config, &address, favorite), cx);
+}
+
+/// Remember a server connected to, and save the list to the state folder.
+pub fn record_server(address: &ServerAddress, cx: &mut App) {
+    let ui = cx.global_mut::<Ui>();
+    ui.recent_servers.push(address);
+    let (recent, file) = (ui.recent_servers.clone(), ui.state_dir.join("recent-servers.json"));
+    queue_state_save(
+        "recent-servers.json",
+        file,
+        move |file| recent.save(file).map_err(|e| format!("{}: {e}", file.display())),
+        cx,
+    );
+    cx.refresh_windows();
+}
+
 /// Recompute Recent's list off the main thread (it checks each folder still exists)
 /// and save the visit history.
 pub fn refresh_recent(cx: &mut App) {
@@ -1741,7 +1787,7 @@ fn write_config_with_completion(
     cx.global_mut::<Ui>().write_epoch[which] += 1;
     let ui = cx.global::<Ui>();
     let (config_dir, home) = (ui.config_dir.clone(), ui.home.clone());
-    if matches!(which, SETTINGS | VIEWS | SAVED_QUERIES) {
+    if matches!(which, SETTINGS | VIEWS | SAVED_QUERIES | SERVERS) {
         let ui = cx.global_mut::<Ui>();
         let previous = ui.config_writes[which].take();
         ui.config_write_revision[which] += 1;
@@ -1761,6 +1807,8 @@ fn write_config_with_completion(
                     VIEWS => load_views(&config_dir, &home).map(ConfigSnapshot::Views),
                     // io-ok: background task
                     SAVED_QUERIES => load_saved_queries(&config_dir, &home).map(ConfigSnapshot::SavedQueries),
+                    // io-ok: background task
+                    SERVERS => load_servers(&config_dir).map(ConfigSnapshot::Servers),
                     _ => unreachable!("queued config file"),
                 }
             })
@@ -1778,6 +1826,7 @@ fn write_config_with_completion(
                         Ok(ConfigSnapshot::Settings(settings)) => ui.apply_loaded_settings(Ok(settings)),
                         Ok(ConfigSnapshot::Views(views)) => ui.apply_loaded_views(Ok(views)),
                         Ok(ConfigSnapshot::SavedQueries(queries)) => ui.apply_loaded_saved_queries(Ok(queries)),
+                        Ok(ConfigSnapshot::Servers(servers)) => ui.apply_loaded_servers(Ok(servers)),
                         Err(error) if completion.is_none() || which == SAVED_QUERIES => ui.set_error(which, Err(error)),
                         Err(_) => false,
                     };

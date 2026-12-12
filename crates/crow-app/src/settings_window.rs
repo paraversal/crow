@@ -746,13 +746,14 @@ enum FocusTarget {
 
 /// The files the error region covers. `plugins.toml` comes from the plugin
 /// inventory and `pack.toml` from the icon pack loader; the rest from the config loader.
-const ERROR_FILES: [&str; 8] = [
+const ERROR_FILES: [&str; 9] = [
     "settings.toml",
     "views.toml",
     "sidebar.toml",
     "exclude.toml",
     "plugins.toml",
     "saved-queries.toml",
+    "servers.toml",
     "keys.toml",
     "pack.toml",
 ];

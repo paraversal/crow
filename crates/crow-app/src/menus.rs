@@ -419,6 +419,7 @@ mod tests {
                 "Go to…",
                 "Go to Folder…",
                 "Edit Path",
+                "Connect to Server…",
                 "Reveal Result",
                 "Reveal Activity Item"
             ]

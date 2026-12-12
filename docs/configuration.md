@@ -371,6 +371,28 @@ Live search destinations in the sidebar. Predicates combine with AND; every list
 ```
 <!-- /defaults -->
 
+## servers.toml
+
+Favorite servers for Go ▸ Connect to Server…. The sheet's + and − buttons write it. Recent servers are kept separately, in Crow's state folder (`recent-servers.json`), and neither ever holds a user name or password.
+
+<!-- defaults:servers.toml -->
+```toml
+# Favorite servers, listed in Go ▸ Connect to Server…. The sheet's + and −
+# buttons edit this file and keep your comments.
+#
+# Each entry is a [[server]] table with one key:
+#
+#   address   smb://, afp://, nfs://, http:// or https:// (WebDAV). Without a
+#             scheme it means smb://. A user name or password written here is
+#             ignored: macOS asks for them and can keep them in your Keychain.
+#
+# Example:
+#
+# [[server]]
+# address = "smb://nas.local/media"
+```
+<!-- /defaults -->
+
 ## keys.toml
 
 Your keyboard shortcuts: `[finder]` and `[vim]` tables map a command id to a list of keys such as `["cmd-shift-g"]`; a Vim sequence is `["y y"]`. A command you do not list keeps its default and `[]` removes its shortcut. Every id is in [keys.md](keys.md).

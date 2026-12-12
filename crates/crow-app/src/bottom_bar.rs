@@ -18,7 +18,7 @@ use gpui::{
 use crate::actions::{
     CancelOperation, ClearFilter, EditPath, Eject, MoveFavoriteDown, MoveFavoriteUp, NextGroup, OpenSelection,
     PathHover, PathUnhover, PreviousGroup, QuickLook, RemoveFromSidebar, SearchReveal, ShowSearch, StartFilter,
-    StopScan, SwitchFocus,
+    StopConnecting, StopScan, SwitchFocus,
 };
 use crate::chrome::{Keycap, KeycapWeight, with_action_tooltip, with_tooltip};
 use crate::icons::{self, Glyph};
@@ -124,6 +124,8 @@ pub struct BarState {
     pub downloading: Option<usize>,
     /// A Space scan in this pane: the words, and the fraction done when the total is known.
     pub scan: Option<(String, Option<f32>)>,
+    /// "Connecting to …" while this window mounts a server.
+    pub connecting: Option<SharedString>,
     /// The first nonempty plugin Status value and its descriptor title.
     pub status: Option<SharedString>,
     pub status_spoken: Option<SharedString>,
@@ -157,19 +159,35 @@ const RING: f32 = 14.;
 const RING_GAP: f32 = 7.;
 
 /// One background job's line in the bar: faint words and a small ring whose border fills (an
-/// arc turns when there is no total). One slot serves them all, in this order: a Space scan,
-/// a folder download, folder sizing.
+/// arc turns when there is no total). One slot serves them all, in this order: a server
+/// connection, a Space scan, a folder download, folder sizing.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Activity {
     pub id: &'static str,
     pub label: SharedString,
     pub spoken: SharedString,
     pub fraction: Option<f32>,
-    /// The ring is a Stop button (a Space scan).
-    pub stoppable: bool,
+    /// The ring is a Stop button.
+    pub stop: Option<Stop>,
+}
+
+/// What an [`Activity`]'s Stop button stops.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stop {
+    Scan,
+    Connection,
 }
 
 pub fn activity(state: &BarState) -> Option<Activity> {
+    if let Some(label) = &state.connecting {
+        return Some(Activity {
+            id: "bar-connect",
+            label: label.clone(),
+            spoken: label.clone(),
+            fraction: None,
+            stop: Some(Stop::Connection),
+        });
+    }
     if let Some((label, fraction)) = &state.scan {
         let spoken = label.replace(" · ", ", ").replace('%', " percent");
         return Some(Activity {
@@ -177,18 +195,12 @@ pub fn activity(state: &BarState) -> Option<Activity> {
             label: label.clone().into(),
             spoken: spoken.into(),
             fraction: *fraction,
-            stoppable: true,
+            stop: Some(Stop::Scan),
         });
     }
     if let Some(items) = state.downloading {
         let label = downloading_label(items);
-        return Some(Activity {
-            id: "bar-downloading",
-            spoken: label.clone(),
-            label,
-            fraction: None,
-            stoppable: false,
-        });
+        return Some(Activity { id: "bar-downloading", spoken: label.clone(), label, fraction: None, stop: None });
     }
     state.sizing.map(|(done, total)| {
         let label = sizing_label(done, total);
@@ -197,7 +209,7 @@ pub fn activity(state: &BarState) -> Option<Activity> {
             spoken: label.clone(),
             label,
             fraction: Some(if total == 0 { 0.0 } else { done as f32 / total as f32 }),
-            stoppable: false,
+            stop: None,
         }
     })
 }
@@ -1358,7 +1370,11 @@ pub fn render(
             still.into_any_element()
         };
         let slot = div().relative().w(px(RING)).h(px(RING)).flex_none().child(ring_el);
-        let slot: AnyElement = if activity.stoppable {
+        let slot: AnyElement = if let Some(what) = activity.stop {
+            let (id, label, action): (&'static str, &'static str, Box<dyn gpui::Action>) = match what {
+                Stop::Scan => ("bar-stop-scan", "Stop scan", StopScan.boxed_clone()),
+                Stop::Connection => ("bar-stop-connect", "Cancel connection", StopConnecting.boxed_clone()),
+            };
             let stop = div()
                 .absolute()
                 .left(px(4.5))
@@ -1367,17 +1383,22 @@ pub fn render(
                 .rounded(px(1.))
                 .bg(fill)
                 .opacity(0.)
-                .group_hover("bar-stop-scan", |style| style.opacity(1.));
-            let keys = keys::text(&CancelOperation, KeyScope::Window, cx);
+                .group_hover(id, |style| style.opacity(1.));
+            // Stop scan has its own command; a connection is cancelled by Esc.
+            let shortcut: &dyn gpui::Action = match what {
+                Stop::Scan => &StopScan,
+                Stop::Connection => &CancelOperation,
+            };
+            let keys = keys::text(shortcut, KeyScope::Window, cx);
             with_tooltip(
                 slot.child(stop)
-                    .id("bar-stop-scan")
-                    .debug_selector(|| "bar-stop-scan".into())
-                    .group("bar-stop-scan")
+                    .id(id)
+                    .debug_selector(move || id.into())
+                    .group(id)
                     .role(Role::Button)
-                    .aria_label("Stop scan")
-                    .on_click(|_, window, cx| window.dispatch_action(StopScan.boxed_clone(), cx)),
-                "Stop scan",
+                    .aria_label(label)
+                    .on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx)),
+                label,
                 keys,
             )
             .into_any_element()

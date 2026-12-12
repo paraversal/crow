@@ -18,14 +18,15 @@ use gpui::{
 };
 
 use crate::actions::{
-    AddToShelf, AddToSidebar, ApplyThemeEverywhere, CalculateFolderSizes, ClearShelf, CloseTab, CopyShelfHere,
-    CycleRightSidebar, EditPath, EditSavedSearch, EmptyTrash, GoBack, GoForward, GoToFolder, GoToRecents, GoToTrash,
-    IconCaptionLines, IconCaptionOff, IconSizeCompact, IconSizeLarge, IconSizeStandard, KeyboardShortcuts, Minimize,
-    MoveDown, MoveShelfHere, MoveUp, NewTab, NewWindow, NextTab, OpenParent, PaletteOpenInTab, PathHover, PathUnhover,
-    PluginCommand, PluginCommandResult, PreviousTab, RemoveSavedSearch, ResetFolderView, SaveSearch, SearchEverything,
-    SearchHome, ShowCommandPalette, ShowFolderMenu, ShowInfo, ShowSearch, ShowSpaceUsed, ShowThemePicker, StopScan,
-    SwitchFocus, ToggleHiddenFiles, TogglePreview, ToggleSidebar, UseViewAsDefaults, ViewAsColumns, ViewAsGallery,
-    ViewAsIcons, ViewAsList, ViewAsSpace, Zoom,
+    AddToShelf, AddToSidebar, ApplyThemeEverywhere, CalculateFolderSizes, ClearShelf, CloseTab, ConnectToServer,
+    CopyShelfHere, CycleRightSidebar, EditPath, EditSavedSearch, EmptyTrash, GoBack, GoForward, GoToFolder,
+    GoToRecents, GoToTrash, IconCaptionLines, IconCaptionOff, IconSizeCompact, IconSizeLarge, IconSizeStandard,
+    KeyboardShortcuts, Minimize, MoveDown, MoveShelfHere, MoveUp, NewTab, NewWindow, NextTab, OpenParent,
+    PaletteOpenInTab, PathHover, PathUnhover, PluginCommand, PluginCommandResult, PreviousTab, RemoveSavedSearch,
+    ResetFolderView, SaveSearch, SearchEverything, SearchHome, ShowCommandPalette, ShowFolderMenu, ShowInfo,
+    ShowSearch, ShowSpaceUsed, ShowThemePicker, StopConnecting, StopScan, SwitchFocus, ToggleHiddenFiles,
+    TogglePreview, ToggleSidebar, UseViewAsDefaults, ViewAsColumns, ViewAsGallery, ViewAsIcons, ViewAsList,
+    ViewAsSpace, Zoom,
 };
 use crate::bottom_bar::{
     self, BarError, BarFocus, BarState, Count, Path as BarPath, Primary, RunningView, search_count, sidebar_count,
@@ -247,6 +248,7 @@ struct Exits {
     tag_picker: Option<crate::motion_ui::Leaving<tag_picker::TagPicker>>,
     app_chooser: Option<crate::motion_ui::Leaving<app_chooser::AppChooser>>,
     tag_editor: Option<crate::motion_ui::Leaving<tag_editor::TagEditor>>,
+    connect_sheet: Option<crate::motion_ui::Leaving<connect::ConnectSheet>>,
 }
 
 pub struct CrowWindow {
@@ -264,6 +266,10 @@ pub struct CrowWindow {
     app_chooser: Option<app_chooser::AppChooser>,
     /// Tags…: the selection's Finder tags.
     tag_editor: Option<tag_editor::TagEditor>,
+    /// Go ▸ Connect to Server….
+    connect_sheet: Option<connect::ConnectSheet>,
+    /// The server this window is mounting; dropping it cancels.
+    connecting: Option<connect::Connecting>,
     /// Benchmark runs leave Recent alone, so its saves don't land in the measurement.
     bench: bool,
     show_hidden: bool,
@@ -472,6 +478,8 @@ impl CrowWindow {
             tag_picker: None,
             app_chooser: None,
             tag_editor: None,
+            connect_sheet: None,
+            connecting: None,
             bench,
             show_hidden,
             search_includes_hidden,
@@ -568,6 +576,7 @@ impl CrowWindow {
             || self.tag_picker.is_some()
             || self.app_chooser.is_some()
             || self.tag_editor.is_some()
+            || self.connect_sheet.is_some()
     }
 
     /// The focus surfaces the topmost overlay owns, in the precedence the fuzzer's
@@ -601,6 +610,8 @@ impl CrowWindow {
             allowed.push(("app chooser", chooser.input.read(cx).focus_handle(cx)));
         } else if let Some(editor) = &self.tag_editor {
             allowed.extend(editor.focus_surfaces(cx).into_iter().map(|focus| ("tag editor", focus)));
+        } else if let Some(sheet) = &self.connect_sheet {
+            allowed.extend(sheet.focus_surfaces(cx).into_iter().map(|focus| ("connect sheet", focus)));
         } else if let Some(picker) = &self.picker {
             allowed.push(("picker", picker.focus.clone()));
         } else if let Some(picker) = &self.column_picker {
@@ -2196,6 +2207,7 @@ impl CrowWindow {
                 .filter(|_| ui.settings.folder_sizes == crow_core::FolderSizesMode::Visible),
             downloading: crate::cloud_commands::downloading(cx),
             scan: self.pane().read(cx).space_scan_activity(),
+            connecting: self.connecting_label(),
             status: None,
             status_spoken: None,
         };
@@ -2487,6 +2499,7 @@ impl CrowWindow {
             || self.tag_picker.is_some()
             || self.app_chooser.is_some()
             || self.tag_editor.is_some()
+            || self.connect_sheet.is_some()
         {
             return None;
         }
@@ -3994,6 +4007,7 @@ impl CrowWindow {
             CommandId::Quit => operation_ui::quit(cx),
             CommandId::GoToTrash => self.go_to_trash(&GoToTrash, window, cx),
             CommandId::GoToRecents => self.go_to_recents(&GoToRecents, window, cx),
+            CommandId::ConnectToServer => self.open_connect_sheet(window, cx),
             CommandId::Paste | CommandId::PasteMove | CommandId::NewFolder | CommandId::NewFile
                 if self.pane().read(cx).folder().is_none() || self.pane().read(cx).in_trash() =>
             {
@@ -4463,6 +4477,7 @@ impl Render for CrowWindow {
         let palette = lend!(palette, self.render_palette(window, cx));
         let app_chooser = lend!(app_chooser, self.render_app_chooser(window, cx));
         let tag_editor = lend!(tag_editor, self.render_tag_editor(window, cx));
+        let connect_sheet = lend!(connect_sheet, self.render_connect_sheet(window, cx));
         if !behind.is_empty() {
             window.request_animation_frame();
         }
@@ -4538,6 +4553,10 @@ impl Render for CrowWindow {
             .on_action(cx.listener(Self::open_parent))
             .on_action(cx.listener(Self::go_back))
             .on_action(cx.listener(Self::go_to_trash))
+            .on_action(cx.listener(|this, _: &ConnectToServer, window, cx| this.open_connect_sheet(window, cx)))
+            .on_action(cx.listener(|this, _: &StopConnecting, _, cx| {
+                this.cancel_connect(cx);
+            }))
             .on_action(cx.listener(Self::go_to_recents))
             .on_action(cx.listener(Self::go_forward))
             .on_action(cx.listener(Self::go_to_folder))
@@ -4582,6 +4601,8 @@ impl Render for CrowWindow {
                 // from wherever focus is (the sidebar, say).
                 if cx.global::<Operations>().has_active() {
                     operations::cancel_active(cx);
+                } else if this.cancel_connect(cx) {
+                    // Esc stopped waiting for a server; the next one does the rest.
                 } else if let Some(search) = &this.search
                     && search.update(cx, |search, cx| {
                         let closed = search.close_skipped();
@@ -4698,6 +4719,7 @@ impl Render for CrowWindow {
             .children(palette)
             .children(app_chooser)
             .children(tag_editor)
+            .children(connect_sheet)
     }
 }
 
@@ -4783,6 +4805,10 @@ impl CrowWindow {
             out.extend((0..8).map(|index| format!("tag-line-{index}")));
             out.extend(["tag-editor-cancel", "tag-editor-done"].map(str::to_owned));
         }
+        if self.connect_sheet.is_some() {
+            out.extend((0..8).map(|index| format!("server-row-{index}")));
+            out.extend(["server-add", "server-remove", "connect-cancel", "connect-submit"].map(str::to_owned));
+        }
         if self.tag_picker.is_some() {
             out.extend((0..8).map(|index| format!("tag-toggle-{index}")));
             out.extend(["tags-clear", "tags-cancel", "tags-done"].map(str::to_owned));
@@ -4817,6 +4843,9 @@ impl CrowWindow {
         }
         if let Some(edit) = &self.path_edit {
             return edit.input.read(cx).focus_handle(cx).is_focused(window);
+        }
+        if let Some(sheet) = &self.connect_sheet {
+            return sheet.input.read(cx).focus_handle(cx).is_focused(window);
         }
         match &self.sheet {
             Some(Sheet::SavedQuery(form)) => {
@@ -5015,6 +5044,7 @@ mod activity_rows;
 mod app_chooser;
 pub(crate) mod batch_rename;
 pub(crate) mod column_picker;
+mod connect;
 pub(crate) mod git_review;
 pub(crate) mod operation_ui;
 mod palette_view;

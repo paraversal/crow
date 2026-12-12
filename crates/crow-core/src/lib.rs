@@ -19,6 +19,7 @@ mod recent;
 mod recent_commands;
 mod saved_queries;
 mod selection;
+mod servers;
 mod settings;
 pub mod shelf;
 mod sidebar;
@@ -62,6 +63,10 @@ pub use saved_queries::{
     TagId, load_saved_queries, remove_saved_query, save_saved_query, saved_queries_path,
 };
 pub use selection::{Selection, TypeSelect};
+pub use servers::{
+    DEFAULT_SERVERS, RECENT_SERVERS, RecentServers, ServerAddress, Servers, load_servers, servers_path,
+    set_favorite_server,
+};
 pub use settings::{
     DEFAULT_SETTINGS, EnterAction, FolderSizesMode, FolderTarget, HintsMode, IconStyle, KeymapLayer, PathBarMode,
     SearchMatch, Settings, SettingsError, SidebarStyle, TipsMode, ViewMode, WindowDefaults, config_dir, load_settings,

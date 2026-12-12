@@ -15,6 +15,7 @@ mod icons;
 mod input_diag;
 mod labels;
 mod metadata;
+mod mount;
 mod names;
 mod open_with;
 mod quick_look;
@@ -44,6 +45,7 @@ pub use labels::file_labels;
 pub use metadata::{
     Permissions, kind_name, package_type, permissions, tags, tags_checked, thumbnail_png, type_identifiers,
 };
+pub use mount::{MountError, MountRequest, mount_url};
 pub use names::{display_component_paths, display_components, display_name_at, localized_display_name_at};
 pub use open_with::{
     OpenWithApp, OpenWithApps, app_name, apps_to_open, open_with_app, open_with_value, set_default_app,
