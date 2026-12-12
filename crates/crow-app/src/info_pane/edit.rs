@@ -554,7 +554,8 @@ impl InfoPane {
                 window,
                 cx,
             );
-            rows.push(div().flex().py_1().child(self.revealing(Control::Enclosed, button)).into_any_element());
+            // In the value column, under the popups it applies, like the checkboxes.
+            rows.push(control_field("", self.revealing(Control::Enclosed, button), theme).into_any_element());
         }
         let locked = editable.map_or(Shared::All(false), |e| e.locked);
         let locked = self.checkbox(Control::Locked, "info-locked", "Locked", locked, &usable, theme, window, cx);
