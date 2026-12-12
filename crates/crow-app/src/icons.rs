@@ -1,7 +1,7 @@
 //! Embedded Lucide stroke icons, tinted with a theme role.
 //!
-//! Icons are Lucide 1.72.0 (https://lucide.dev), unmodified, except the two wide chevrons
-//! (Lucide's with a flatter angle). Lucide is ISC-licensed; the notice is `assets/icons/LICENSE` and ships in the app
+//! Icons are Lucide 1.72.0 (https://lucide.dev), unmodified, except the two sidebar
+//! toggles (a panel with a short bar, drawn in Lucide's style). Lucide is ISC-licensed; the notice is `assets/icons/LICENSE` and ships in the app
 //! bundle's Resources.
 
 use std::borrow::Cow;
@@ -16,9 +16,9 @@ use crate::style::color;
 pub enum Glyph {
     Back,
     Forward,
-    /// Wider-angled chevrons for the sidebar controls, so they don't read as Back and Forward.
-    CollapseLeft,
-    CollapseRight,
+    /// The sidebar toggles: a panel with a short bar on the side it hides or shows.
+    SidebarLeft,
+    SidebarRight,
     Grid,
     List,
     Columns,
@@ -78,8 +78,8 @@ impl Glyph {
     pub const ALL: &'static [Glyph] = &[
         Glyph::Back,
         Glyph::Forward,
-        Glyph::CollapseLeft,
-        Glyph::CollapseRight,
+        Glyph::SidebarLeft,
+        Glyph::SidebarRight,
         Glyph::Grid,
         Glyph::List,
         Glyph::Columns,
@@ -132,8 +132,8 @@ impl Glyph {
         match self {
             Glyph::Back => "icons/chevron-left.svg",
             Glyph::Forward => "icons/chevron-right.svg",
-            Glyph::CollapseLeft => "icons/chevron-wide-left.svg",
-            Glyph::CollapseRight => "icons/chevron-wide-right.svg",
+            Glyph::SidebarLeft => "icons/panel-left-bar.svg",
+            Glyph::SidebarRight => "icons/panel-right-bar.svg",
             Glyph::Grid => "icons/layout-grid.svg",
             Glyph::List => "icons/list.svg",
             Glyph::Columns => "icons/columns-3.svg",
@@ -271,8 +271,8 @@ pub struct Assets;
 const FILES: &[(&str, &[u8])] = &[
     ("icons/chevron-left.svg", include_bytes!("../assets/icons/chevron-left.svg")),
     ("icons/chevron-right.svg", include_bytes!("../assets/icons/chevron-right.svg")),
-    ("icons/chevron-wide-left.svg", include_bytes!("../assets/icons/chevron-wide-left.svg")),
-    ("icons/chevron-wide-right.svg", include_bytes!("../assets/icons/chevron-wide-right.svg")),
+    ("icons/panel-left-bar.svg", include_bytes!("../assets/icons/panel-left-bar.svg")),
+    ("icons/panel-right-bar.svg", include_bytes!("../assets/icons/panel-right-bar.svg")),
     ("icons/layout-grid.svg", include_bytes!("../assets/icons/layout-grid.svg")),
     ("icons/list.svg", include_bytes!("../assets/icons/list.svg")),
     ("icons/columns-3.svg", include_bytes!("../assets/icons/columns-3.svg")),

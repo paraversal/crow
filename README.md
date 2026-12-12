@@ -31,7 +31,7 @@ It’s native Rust on [GPUI](https://github.com/zed-industries/zed/tree/main/cra
 <td><picture><source srcset="docs/media/persona-photographer-dark.webp" media="(prefers-color-scheme: dark)"><img src="docs/media/persona-photographer-light.webp" alt="Crow set up for a photographer"></picture><br><b>Same app, another look.</b> A photographer’s setup: a floating-panel sidebar, Lucide icons and Rosé Pine, all from settings.</td>
 </tr>
 <tr>
-<td><picture><source srcset="docs/media/sidebars-closed-dark.webp" media="(prefers-color-scheme: dark)"><img src="docs/media/sidebars-closed-light.webp" alt="Both sidebars closed"></picture><br><b>Two sidebars, both closable.</b> A chevron at each edge (or ⌃⌘S and ⇧⌘P) hides favorites on the left and Preview, Info and Git Diff on the right.</td>
+<td><picture><source srcset="docs/media/sidebars-closed-dark.webp" media="(prefers-color-scheme: dark)"><img src="docs/media/sidebars-closed-light.webp" alt="Both sidebars closed"></picture><br><b>Two sidebars, both closable.</b> A button at each edge (or ⌃⌘S and ⇧⌘P) hides favorites on the left and Preview, Info and Git Diff on the right.</td>
 <td><picture><source srcset="docs/media/info-dark.webp" media="(prefers-color-scheme: dark)"><img src="docs/media/info-light.webp" alt="The Info tab for two selected photos"></picture><br><b>Details on demand.</b> Preview, Info and a Git diff in the right sidebar, with totals and shared tags for a multi-selection.</td>
 </tr>
 </table>
@@ -39,7 +39,7 @@ It’s native Rust on [GPUI](https://github.com/zed-industries/zed/tree/main/cra
 ## Crow vs Finder
 
 **What works as in Finder**
-Sidebar, tabs, Quick Look, Trash by default, spring-loaded folders, iCloud status, drag and drop, and Finder tags: colour dots on rows and in the sidebar, the colour row in the right-click menu, and Tags… to add or remove any tag.
+Sidebar, tabs, Quick Look, Recents, spring-loaded folders, iCloud status, and drag and drop. Trash by default, with Put Back. AirDrop and Share…, Open With, Compress to ZIP, Make Alias and Show Original. Apps and other packages open as single items, with Show Package Contents. Date Created and Date Last Opened columns. Finder tags: colour dots on rows and in the sidebar, the colour row in the right-click menu, and Tags… to add or remove any tag.
 
 **What Crow adds**
 - A ⌘K palette for folders, files and every command; `/` filters the folder you’re in.

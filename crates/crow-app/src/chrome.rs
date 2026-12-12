@@ -174,10 +174,10 @@ fn tooltip<E: StatefulInteractiveElement>(
     })
 }
 
-/// The small chevron at a sidebar's edge that hides it (or, in the toolbar, brings it back):
-/// it points the way the column goes, stays quiet until hovered, and runs `action` (the same command as the key and
+/// The small button at a sidebar's edge that hides it (or, in the toolbar, brings it back):
+/// its bar is on the side the column is, it stays quiet until hovered, and runs `action` (the same command as the key and
 /// the menu item). `label` is the tooltip and the aria label.
-pub fn collapse_chevron(
+pub fn sidebar_toggle(
     id: &'static str,
     label: &'static str,
     glyph: crate::icons::Glyph,

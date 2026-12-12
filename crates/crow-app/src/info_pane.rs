@@ -709,10 +709,10 @@ pub fn tab_strip(info: &Entity<InfoPane>, theme: &Theme, cx: &mut App) -> gpui::
         .child(tab("info-tab-info", "Info", InfoTab::Info))
         .child(tab("info-tab-activity", "Activity", InfoTab::Activity))
         .when(git, |tabs| tabs.child(tab("info-tab-git-diff", "Git Diff", InfoTab::GitDiff)))
-        .child(div().flex_1().min_w_0().flex().items_center().justify_end().child(crate::chrome::collapse_chevron(
+        .child(div().flex_1().min_w_0().flex().items_center().justify_end().child(crate::chrome::sidebar_toggle(
             "hide-right-sidebar",
             "Hide Right Sidebar",
-            crate::icons::Glyph::CollapseRight,
+            crate::icons::Glyph::SidebarRight,
             &crate::actions::TogglePreview,
             theme,
             cx,

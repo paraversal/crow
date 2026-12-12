@@ -366,7 +366,7 @@ fn plan(name: &str, scratch: &Scratch) -> Result<Plan, String> {
                     grant_git: true,
                     ..Default::default()
                 },
-                keys: "down down",
+                keys: "down down down",
                 git_diff: true,
                 activity: false,
                 crop: Crop::of(&["info-tabs", "info-body"]),

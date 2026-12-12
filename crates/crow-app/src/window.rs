@@ -1675,10 +1675,10 @@ impl CrowWindow {
             }))
             .when(left_share < 1.0, |bar| {
                 bar.child(div().absolute().top(px(14.)).left(px(84.)).opacity(1.0 - left_share).child(
-                    chrome::collapse_chevron(
+                    chrome::sidebar_toggle(
                         "show-left-sidebar",
                         "Show Left Sidebar",
-                        icons::Glyph::CollapseRight,
+                        icons::Glyph::SidebarRight,
                         &ToggleSidebar,
                         &theme,
                         cx,
@@ -1722,10 +1722,10 @@ impl CrowWindow {
             })
             .when(right_sidebar_hidden, |bar| {
                 bar.child(div().when(compact_search, |button| button.self_start().mt(px(11.))).child(
-                    chrome::collapse_chevron(
+                    chrome::sidebar_toggle(
                         "show-right-sidebar",
                         "Show Right Sidebar",
-                        icons::Glyph::CollapseLeft,
+                        icons::Glyph::SidebarLeft,
                         &TogglePreview,
                         &theme,
                         cx,
@@ -4176,10 +4176,10 @@ impl Render for CrowWindow {
                         .h(px(BAND_HEIGHT))
                         .flex_none()
                         .w_full()
-                        .child(div().absolute().top(px(14.)).right(px(8.)).child(chrome::collapse_chevron(
+                        .child(div().absolute().top(px(14.)).right(px(8.)).child(chrome::sidebar_toggle(
                             "hide-left-sidebar",
                             "Hide Left Sidebar",
-                            icons::Glyph::CollapseLeft,
+                            icons::Glyph::SidebarLeft,
                             &ToggleSidebar,
                             &theme,
                             cx,

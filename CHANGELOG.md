@@ -20,6 +20,8 @@ All notable changes to Crow are listed here. The format follows
   selected files; Other… and File > Open With… pick from every installed app by typing.
 
 ### Changed
+- The buttons that hide and show the two sidebars are panel icons with a bar on their side,
+  instead of chevrons.
 - Crow follows Finder's package rule: folders whose type macOS calls a package (applications,
   `.rtfd`, Logic and Xcode projects, sparse bundles…) open as single items instead of as folders.
 - **System** follows what mood-engine applied, not only the selection in
