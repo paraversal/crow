@@ -1857,11 +1857,21 @@ impl Sidebar {
     fn open_menu(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(row) = self.selectable(cx).into_iter().nth(i) else { return };
         let (kind, state) = match &row {
-            Row::Favorite((g, n), _) => {
-                let len = cx.global::<Ui>().favorites().get(*g).map_or(0, |(_, f)| f.len());
-                let state =
-                    SidebarMenuState { can_move_up: *n > 0, can_move_down: n + 1 < len, ..SidebarMenuState::default() };
-                (SidebarMenuKind::Favorite, state)
+            Row::Favorite((g, n), favorite) => {
+                let ui = cx.global::<Ui>();
+                let len = ui.favorites().get(*g).map_or(0, |(_, f)| f.len());
+                let state = SidebarMenuState {
+                    can_move_up: *n > 0,
+                    can_move_down: n + 1 < len,
+                    trash_empty: ui.trash_full == Some(false),
+                    ..SidebarMenuState::default()
+                };
+                let kind = match favorite.place() {
+                    Some(crow_core::Place::Trash) => SidebarMenuKind::TrashPlace,
+                    Some(_) => SidebarMenuKind::Place,
+                    None => SidebarMenuKind::Favorite,
+                };
+                (kind, state)
             }
             Row::Recent(_) => (SidebarMenuKind::Recent, SidebarMenuState::default()),
             Row::ICloud(_) => (SidebarMenuKind::ICloud, SidebarMenuState::default()),
@@ -1950,6 +1960,24 @@ impl Sidebar {
                 CommandId::NewTab => self.navigate_row(i, SidebarNav::NewTab, cx),
                 CommandId::EditSavedSearch => cx.emit(SidebarEvent::EditSavedQuery(saved_id)),
                 CommandId::RemoveSavedSearch => cx.emit(SidebarEvent::RemoveSavedQuery(saved_id)),
+                _ => {}
+            }
+            return;
+        }
+        if let Row::Favorite(_, favorite) = &row
+            && favorite.place().is_some()
+        {
+            match id {
+                CommandId::Open => {
+                    self.cursor = i;
+                    self.navigate_row(i, SidebarNav::Open, cx);
+                }
+                CommandId::NewTab => self.navigate_row(i, SidebarNav::NewTab, cx),
+                CommandId::EmptyTrash => window.dispatch_action(Box::new(crate::actions::EmptyTrash), cx),
+                CommandId::MoveFavoriteUp | CommandId::MoveFavoriteDown | CommandId::RemoveFromSidebar => {
+                    self.cursor = i;
+                    self.run_command(id, window, cx);
+                }
                 _ => {}
             }
             return;

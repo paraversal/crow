@@ -24475,3 +24475,60 @@ fn date_last_opened_fills_from_one_spotlight_query_and_sorts_newest_first(cx: &m
         "a folder without the column asks Spotlight nothing"
     );
 }
+
+#[gpui::test]
+fn sidebar_place_context_menus_open_reorder_and_remove(cx: &mut TestAppContext) {
+    let root = fixture("sidebar-place-menu");
+    let (view, mut cx) = open_with_trash(cx, &root);
+    write_config(
+        &view,
+        &mut cx,
+        "sidebar.toml",
+        &format!(
+            "[[group]]\nname = \"Favorites\"\nitems = [\n  {{ place = \"recents\" }},\n  {{ path = {:?} }},\n  {{ place = \"trash\" }},\n]\n",
+            root.join("alpha")
+        ),
+    );
+    settle(&view, &mut cx);
+
+    // Row 0 = group title, 1 = Recents, 2 = alpha, 3 = Trash.
+    sidebar_menu_choose(&view, &mut cx, 3, Some(CommandId::Open));
+    settle(&view, &mut cx);
+    assert_eq!(pane(&view, &cx).read_with(&cx, |p, _| p.location().clone()), Location::Trash);
+
+    sidebar_menu_choose(&view, &mut cx, 1, Some(CommandId::NewTab));
+    wait_for_pane_search(&view, &mut cx);
+    assert_eq!(view.read_with(&cx, |w, _| w.tabs.len()), 2, "Open in New Tab opens a Recents tab");
+    assert_eq!(pane(&view, &cx).read_with(&cx, |p, _| p.location().clone()), Location::Recents);
+
+    // Move Trash up (row 3 -> row 2) and verify sidebar.toml updated.
+    sidebar_menu_choose(&view, &mut cx, 3, Some(CommandId::MoveFavoriteUp));
+    settle(&view, &mut cx);
+    let places = |cx: &VisualTestContext| -> Vec<crow_core::FavoriteTarget> {
+        cx.read(|cx| cx.global::<Ui>().favorites()[0].1.iter().map(|f| f.target.clone()).collect())
+    };
+    assert_eq!(
+        places(&cx),
+        [
+            crow_core::FavoriteTarget::Place(crow_core::Place::Recents),
+            crow_core::FavoriteTarget::Place(crow_core::Place::Trash),
+            crow_core::FavoriteTarget::Folder(root.join("alpha")),
+        ]
+    );
+
+    // Empty Trash… from the Trash sidebar row opens the sheet (or says already empty).
+    sidebar_menu_choose(&view, &mut cx, 2, Some(CommandId::EmptyTrash));
+    settle(&view, &mut cx);
+    assert_eq!(status(&cx).as_deref(), Some("The Trash is already empty."));
+
+    // Remove Recents from the sidebar.
+    sidebar_menu_choose(&view, &mut cx, 1, Some(CommandId::RemoveFromSidebar));
+    settle(&view, &mut cx);
+    assert_eq!(
+        places(&cx),
+        [
+            crow_core::FavoriteTarget::Place(crow_core::Place::Trash),
+            crow_core::FavoriteTarget::Folder(root.join("alpha")),
+        ]
+    );
+}
