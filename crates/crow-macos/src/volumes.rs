@@ -113,14 +113,32 @@ pub fn volumes() -> Vec<Volume> {
 /// Unmount and eject the volume at `path`. Blocks until done (seconds for a busy
 /// disk), so run it off the main thread. The error is what `diskutil` said.
 pub fn eject(path: &Path) -> Result<(), String> {
-    let output =
-        Command::new("/usr/sbin/diskutil").arg("eject").arg(path).output().map_err(|e| format!("diskutil: {e}"))?;
+    let output = Command::new("/usr/sbin/diskutil")
+        .arg(eject_verb(path))
+        .arg(path)
+        .output()
+        .map_err(|e| format!("diskutil: {e}"))?;
     if output.status.success() {
         return Ok(());
     }
     let said = String::from_utf8_lossy(&output.stderr);
     let said = if said.trim().is_empty() { String::from_utf8_lossy(&output.stdout) } else { said };
     Err(said.trim().to_owned())
+}
+
+/// `diskutil eject` needs a disk; a network share has none ("Failed to find disk"),
+/// so anything the kernel doesn't call local is only unmounted.
+fn eject_verb(path: &Path) -> &'static str {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else { return "eject" };
+    let mut info = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: a NUL-terminated path and room for one `statfs`.
+    if unsafe { libc::statfs(path.as_ptr(), info.as_mut_ptr()) } != 0 {
+        return "eject";
+    }
+    // SAFETY: statfs succeeded, so it filled the struct.
+    let flags = unsafe { info.assume_init() }.f_flags;
+    if flags & libc::MNT_LOCAL as u32 == 0 { "unmount" } else { "eject" }
 }
 
 /// Observers of mount notifications; dropping it stops them.
@@ -183,6 +201,14 @@ mod tests {
         assert!(!root.ejectable);
         assert!(root.total_bytes >= root.free_bytes && root.total_bytes > 0, "{root:?}");
         assert!(root.shows_free_space(), "the startup disk always shows its space: {root:?}");
+    }
+
+    #[test]
+    fn a_local_disk_is_ejected_and_a_missing_path_keeps_the_old_command() {
+        assert_eq!(eject_verb(Path::new("/")), "eject");
+        assert_eq!(eject_verb(Path::new("/nonexistent-volume")), "eject");
+        // `/dev` is devfs, which is local too; a share can only be seen with a server (hand check).
+        assert_eq!(eject_verb(Path::new("/dev")), "eject");
     }
 
     #[test]
