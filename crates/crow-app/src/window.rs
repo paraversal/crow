@@ -264,6 +264,8 @@ pub struct CrowWindow {
     exit_fade: std::cell::Cell<Option<f32>>,
     /// The Activity panel's running row from the last draw, and a finished one fading away.
     activity_last: Option<String>,
+    /// How tall the running row was drawn, for the picture it leaves behind.
+    activity_row_height: std::rc::Rc<std::cell::Cell<gpui::Pixels>>,
     activity_ghost: Option<(String, std::time::Instant)>,
     activity_focus: FocusHandle,
     activity_controls: HashMap<(&'static str, u64), FocusHandle>,
@@ -459,6 +461,7 @@ impl CrowWindow {
             left_slide: None,
             exit_fade: std::cell::Cell::new(None),
             activity_last: None,
+            activity_row_height: Default::default(),
             activity_ghost: None,
             activity_focus: cx.focus_handle(),
             activity_controls: HashMap::new(),

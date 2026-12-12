@@ -447,7 +447,7 @@ fn plan(name: &str, scratch: &Scratch) -> Result<Plan, String> {
                 touch(&folder.join(file), "202603081030")?;
             }
             Ok(Plan {
-                window: (1000.0, 520.0),
+                window: (1000.0, 576.0),
                 folder,
                 extra: Extra {
                     settings: "show_preview = true\n".into(),

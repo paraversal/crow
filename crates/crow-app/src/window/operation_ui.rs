@@ -1036,18 +1036,14 @@ impl CrowWindow {
                 .debug_selector(move || format!("activity-active-{}", id.0))
                 .role(Role::ListItem)
                 .aria_label(format!("{label}, {aria}"))
+                .relative()
                 .flex()
+                .flex_wrap()
                 .items_center()
-                .gap_2()
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .child(label_line(&label, None))
-                        .child(div().text_size(px(11.)).text_color(muted).child(state)),
-                )
+                .gap_x_2()
+                .child(label_text(&label).w_full().debug_selector(|| "activity-active-label".into()))
+                .child(div().flex_1().min_w_0().text_size(px(11.)).text_color(muted).child(state))
+                .child(measure_height(&self.activity_row_height))
                 .when(phase == JobPhase::Running && pause_supported, |row| {
                     row.child(pill(("activity-pause-resume", id.0), "Pause", PillLook::Plain, cx).on_click(
                         cx.listener(move |_, _, _, cx| {
@@ -1100,17 +1096,11 @@ impl CrowWindow {
                     .role(Role::ListItem)
                     .aria_label(format!("{label}, waiting"))
                     .flex()
+                    .flex_wrap()
                     .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .child(label_line(&label, None))
-                            .child(div().text_size(px(11.)).text_color(muted).child("Waiting")),
-                    )
+                    .gap_x_2()
+                    .child(label_text(&label).w_full())
+                    .child(div().flex_1().min_w_0().text_size(px(11.)).text_color(muted).child("Waiting"))
                     .child(
                         pill(("activity-cancel-queued", id.0), "Cancel", PillLook::Plain, cx)
                             .on_click(cx.listener(move |_, _, _, cx| operations::cancel_queued(id, cx))),
@@ -1144,19 +1134,20 @@ impl CrowWindow {
             };
             window.request_animation_frame();
             let left = 1.0 - t;
+            let row_height = self.activity_row_height.get();
             let label = crate::style::display_text(&label).into_owned();
             Some(
                 div()
-                    .h(px(36. * left))
+                    .h(row_height * left)
                     .overflow_hidden()
                     .opacity(left)
                     .debug_selector(|| "activity-ghost".into())
                     .child(
                         div()
-                            .h(px(36.))
+                            .h(row_height)
                             .flex()
                             .items_center()
-                            .child(div().flex_1().min_w_0().child(label_line(&label, None))),
+                            .child(div().flex_1().min_w_0().child(label_text(&label))),
                     )
                     .into_any_element(),
             )
@@ -1238,7 +1229,7 @@ impl CrowWindow {
                             .min_w_0()
                             .flex()
                             .flex_col()
-                            .child(label_line(&label, Some(i)))
+                            .child(label_text(&label).debug_selector(move || format!("activity-label-{i}")))
                             .child(second)
                             // Wraps: an error cut short says nothing.
                             .children(error.map(|error| {
@@ -1409,20 +1400,10 @@ impl HistoryLine {
     }
 }
 
-/// A job's label on one line. Its names shorten and the words around them stay.
-fn label_line(label: &str, history: Option<usize>) -> gpui::Div {
-    let parts = crow_core::activity::label_parts(label);
-    let last = parts.len().saturating_sub(1);
-    div().flex().overflow_hidden().whitespace_nowrap().children(parts.into_iter().enumerate().map(
-        |(n, (text, name))| {
-            let part = div().child(text.to_owned());
-            let part = match history {
-                Some(i) if n == last => part.debug_selector(move || format!("activity-label-end-{i}")),
-                _ => part,
-            };
-            if name { part.min_w_0().overflow_hidden().text_ellipsis() } else { part.flex_none() }
-        },
-    ))
+/// A job's label. It wraps rather than squeezing its names to nothing; very long
+/// names are cut in the middle.
+fn label_text(label: &str) -> gpui::Div {
+    div().child(crow_core::activity::short_label(label))
 }
 
 /// The newest 50 log entries.
@@ -1493,4 +1474,10 @@ pub(super) fn history_rows(log: &[operations::LogEntry]) -> Vec<HistoryLine> {
             HistoryLine { index, label: row.label, from, into, facts, error, undoable }
         })
         .collect()
+}
+
+/// Remembers the height of the row it is drawn in.
+fn measure_height(height: &std::rc::Rc<std::cell::Cell<gpui::Pixels>>) -> impl IntoElement {
+    let height = height.clone();
+    gpui::canvas(move |bounds, _, _| height.set(bounds.size.height), |_, _, _, _| {}).absolute().inset_0()
 }

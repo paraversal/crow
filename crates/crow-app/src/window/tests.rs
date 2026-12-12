@@ -22395,7 +22395,7 @@ fn a_long_folder_name_does_not_hide_the_time_or_the_error(cx: &mut TestAppContex
 }
 
 #[gpui::test]
-fn a_long_label_keeps_its_end_and_same_named_folders_differ(cx: &mut TestAppContext) {
+fn a_long_label_wraps_inside_the_panel_and_same_named_folders_differ(cx: &mut TestAppContext) {
     let root = fixture("history-label-tail");
     let long = "a very long file name that cannot possibly fit in the panel ".repeat(3);
     let paths: Vec<_> = ["app", "core"].map(|p| root.join(p).join("src")).into();
@@ -22419,8 +22419,10 @@ fn a_long_label_keeps_its_end_and_same_named_folders_differ(cx: &mut TestAppCont
     let rows = history(&cx);
     assert!(rows[0].1.starts_with("core/src") && rows[1].1.starts_with("app/src"), "{rows:?}");
     let panel = cx.debug_bounds("activity").expect("Activity is open");
-    let end = cx.debug_bounds("activity-label-end-0").expect("and 2 more");
-    assert!(end.right() <= panel.right() && end.size.width > px(0.), "{end:?} {panel:?}");
+    let label = cx.debug_bounds("activity-label-0").expect("the label");
+    assert!(label.right() <= panel.right(), "{label:?} {panel:?}");
+    let facts = cx.debug_bounds("activity-facts-0").expect("the time");
+    assert!(label.size.height > facts.size.height * 1.5, "it wraps: {label:?} {facts:?}");
 }
 
 // ----- Activity: open a row (history-clarity H3) -----
@@ -22546,7 +22548,7 @@ fn opening_a_row_moves_only_the_rows_below_it(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("cmd-alt-l");
     // Relative to the panel: it slides in from the side first.
     fn label(cx: &mut VisualTestContext, row: usize) -> gpui::Point<gpui::Pixels> {
-        let selector: &'static str = Box::leak(format!("activity-label-end-{row}").into_boxed_str());
+        let selector: &'static str = Box::leak(format!("activity-label-{row}").into_boxed_str());
         cx.debug_bounds(selector).unwrap().origin - cx.debug_bounds("activity").unwrap().origin
     }
     let (upper, lower) = (label(&mut cx, 1), label(&mut cx, 0));
@@ -22760,7 +22762,7 @@ fn the_buttons_landing_moves_nothing_below(cx: &mut TestAppContext) {
     settle_rows(&view, &mut cx);
     cx.run_until_parked();
     let below = |cx: &mut VisualTestContext| {
-        cx.debug_bounds("activity-label-end-0").unwrap().origin - cx.debug_bounds("activity").unwrap().origin
+        cx.debug_bounds("activity-label-0").unwrap().origin - cx.debug_bounds("activity").unwrap().origin
     };
     let with_buttons = below(&mut cx);
     assert!(cx.debug_bounds("activity-ql-65536").is_some());
@@ -22832,7 +22834,7 @@ fn a_changed_items_line_takes_the_buttons_place(cx: &mut TestAppContext) {
     settle_rows(&view, &mut cx);
     cx.run_until_parked();
     let below = |cx: &mut VisualTestContext| {
-        cx.debug_bounds("activity-label-end-0").unwrap().origin - cx.debug_bounds("activity").unwrap().origin
+        cx.debug_bounds("activity-label-0").unwrap().origin - cx.debug_bounds("activity").unwrap().origin
     };
     let with_buttons = below(&mut cx);
     for state in [Now::Changed, Now::Gone, Now::Unknown] {
@@ -23006,7 +23008,7 @@ fn clicking_a_history_line_moves_the_activity_cursor(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("cmd-alt-l");
     cx.run_until_parked();
     // Rows newest first: 2, 1, 0. A click on row 1's label line.
-    let label = cx.debug_bounds("activity-label-end-1").expect("row 1's label");
+    let label = cx.debug_bounds("activity-label-1").expect("row 1's label");
     let line = cx.debug_bounds("activity-line-1").expect("row 1's line");
     cx.simulate_click(gpui::point(label.left() - px(4.), line.center().y), gpui::Modifiers::default());
     cx.run_until_parked();

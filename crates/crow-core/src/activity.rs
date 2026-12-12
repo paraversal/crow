@@ -85,9 +85,27 @@ pub fn folder_names<'a>(folders: impl IntoIterator<Item = &'a Path>) -> HashMap<
     names
 }
 
-/// A label cut into pieces, `true` for the names that may be shortened to fit, so
-/// that "and 4 more" and a rename's new name stay in view.
-pub fn label_parts(label: &str) -> Vec<(&str, bool)> {
+/// The most characters of one name a label shows.
+const NAME_CHARS: usize = 32;
+
+/// A label with its very long names cut in the middle, so both ends of each name,
+/// "and 4 more" and a rename's new name stay in view when the label wraps.
+pub fn short_label(label: &str) -> String {
+    let short = |(text, name): (&str, bool)| {
+        let count = text.chars().count();
+        if !name || count <= NAME_CHARS {
+            return text.to_owned();
+        }
+        let tail = NAME_CHARS / 2 - 1;
+        let head: String = text.chars().take(NAME_CHARS - tail - 1).collect();
+        let end: String = text.chars().skip(count - tail).collect();
+        format!("{head}…{end}")
+    };
+    label_parts(label).into_iter().map(short).collect()
+}
+
+/// A label cut into pieces, `true` for the names.
+fn label_parts(label: &str) -> Vec<(&str, bool)> {
     let mut parts = Vec::new();
     let mut rest = label;
     while let Some(open) = rest.find('“') {
@@ -169,6 +187,15 @@ mod tests {
         let short = ["/src", "/a/src"].map(Path::new);
         let names = folder_names(short);
         assert_eq!(short.map(|p| names[p].as_str()), ["/src", "a/src"]);
+    }
+
+    #[test]
+    fn a_long_name_is_cut_in_the_middle_and_the_rest_stays() {
+        let long = format!("start{}end.txt", "x".repeat(60));
+        let label = short_label(&format!("Trash “{long}” and “b” and 4 more"));
+        assert!(label.starts_with("Trash “startx") && label.ends_with("xend.txt” and “b” and 4 more"), "{label}");
+        assert_eq!(label.split(['“', '”']).nth(1).unwrap().chars().count(), NAME_CHARS);
+        assert_eq!(short_label("Copy “a” to Desktop"), "Copy “a” to Desktop");
     }
 
     #[test]
