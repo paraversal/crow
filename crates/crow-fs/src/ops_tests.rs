@@ -3495,3 +3495,151 @@ fn put_back_does_not_recreate_a_folder_deleted_after_planning_without_consent() 
     assert!(!f.path("docs").exists());
     assert!(in_trash.exists());
 }
+
+// ----- Get Info's changes -----
+
+fn set_metadata(paths_: Vec<PathBuf>, change: crate::attributes::Change) -> Request {
+    Request::SetMetadata { paths: paths(paths_), change }
+}
+
+fn chmod(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+fn mode_of(path: &Path) -> u32 {
+    crate::attributes::attributes(path).unwrap().mode
+}
+
+#[test]
+fn a_permission_change_records_what_changed_and_undoes() {
+    use crate::attributes::{Access, Change, Who};
+    let f = Fixture::new("mode");
+    let a = f.file("a.txt", "a");
+    let b = f.file("b.txt", "b");
+    chmod(&a, 0o644);
+    chmod(&b, 0o664);
+    let change = Change::Mode { who: Who::Group, access: Access::ReadWrite };
+    let out = f.run(set_metadata(vec![a.clone(), b.clone()], change));
+    ok(&out);
+    assert_eq!((mode_of(&a), mode_of(&b)), (0o664, 0o664));
+    assert_eq!(out.record.steps.len(), 1, "b already was Read & Write");
+    assert_eq!(out.record.label, "Change Permissions of “a.txt”");
+    assert!(out.record.results().is_empty());
+
+    let redo = undo(&out.record, &f.trash).expect("undo");
+    assert_eq!((mode_of(&a), mode_of(&b)), (0o644, 0o664));
+    undo(&redo, &f.trash).expect("redo");
+    assert_eq!(mode_of(&a), 0o664);
+
+    chmod(&a, 0o600);
+    assert!(matches!(undo(&out.record, &f.trash), Err(OpError::Changed(_))));
+    assert_eq!(mode_of(&a), 0o600, "the outside change is kept");
+}
+
+#[test]
+fn lock_and_hide_extension_undo_and_a_locked_item_says_so() {
+    use crate::attributes::{Access, Change, Who, attributes};
+    let f = Fixture::new("lock");
+    let a = f.file("a.txt", "a");
+    let b = f.file("b.txt", "b");
+
+    let hidden = f.run(set_metadata(vec![a.clone()], Change::HideExtension(true)));
+    ok(&hidden);
+    assert_eq!(hidden.record.label, "Hide Extension of “a.txt”");
+    assert!(attributes(&a).unwrap().hidden_extension);
+    undo(&hidden.record, &f.trash).expect("undo");
+    assert!(!attributes(&a).unwrap().hidden_extension);
+
+    let lock = f.run(set_metadata(vec![a.clone()], Change::Locked(true)));
+    ok(&lock);
+    assert_eq!(lock.record.label, "Lock “a.txt”");
+    let refused =
+        f.run(set_metadata(vec![a.clone(), b.clone()], Change::Mode { who: Who::Owner, access: Access::ReadOnly }));
+    let error = refused.error.expect("a is locked");
+    assert_eq!(error.to_string(), "“a.txt” is locked");
+    assert_eq!(refused.record.steps.len(), 1, "b still changed");
+
+    let redo = undo(&lock.record, &f.trash).expect("undo unlocks");
+    assert!(!attributes(&a).unwrap().locked);
+    let again = undo(&redo, &f.trash).expect("redo locks");
+    assert!(attributes(&a).unwrap().locked);
+    undo(&again, &f.trash).expect("unlock for cleanup");
+}
+
+#[test]
+fn someone_elses_item_is_named_and_the_rest_apply() {
+    use crate::attributes::{Access, Change, Who, attributes};
+    let f = Fixture::new("eperm");
+    let mine = f.file("mine.txt", "m");
+    chmod(&mine, 0o600);
+    // Root's, and the change asks for what it does not have, so a write is tried.
+    let theirs = PathBuf::from("/etc/hosts");
+    assert!(!attributes(Path::new("/private/etc/hosts")).unwrap().owned, "the tests don't run as root");
+    let out = f.run(set_metadata(
+        vec![PathBuf::from("/private/etc/hosts"), mine.clone()],
+        Change::Mode { who: Who::Everyone, access: Access::ReadWrite },
+    ));
+    let error = out.error.expect("root's file is reported");
+    assert_eq!(error.to_string(), "You don't have permission to change “hosts”", "{theirs:?}");
+    assert_eq!(mode_of(&mine), 0o606);
+    assert_eq!(out.record.steps.len(), 1);
+}
+
+#[test]
+fn apply_to_enclosed_items_is_one_step_and_undo_gets_back_in() {
+    use crate::attributes::Change;
+    let f = Fixture::new("enclosed");
+    let top = f.dir("top");
+    let sub = f.dir("top/sub");
+    let file = f.file("top/sub/a.txt", "a");
+    let tool = f.file("top/tool", "t");
+    let outside = f.file("outside.txt", "o");
+    std::os::unix::fs::symlink(&outside, f.path("top/link")).unwrap();
+    for (path, mode) in [(&sub, 0o755), (&file, 0o644), (&tool, 0o755), (&outside, 0o644)] {
+        chmod(path, mode);
+    }
+    let all = || (mode_of(&sub), mode_of(&file), mode_of(&tool), mode_of(&outside));
+
+    // Giving more: folders change before their contents.
+    chmod(&top, 0o770);
+    let out = f.run(set_metadata(vec![top.clone(), sub.clone()], Change::Enclosed));
+    ok(&out);
+    assert_eq!(all(), (0o770, 0o660, 0o771, 0o644), "the link's target is left alone");
+    assert_eq!(out.record.label, "Apply Permissions to Enclosed Items of “top”");
+    assert_eq!(out.record.steps.len(), 3);
+    undo(&out.record, &f.trash).expect("undo");
+    assert_eq!(all(), (0o755, 0o644, 0o755, 0o644));
+
+    // Taking search away: contents first, so both the walk and Undo can get in.
+    chmod(&top, 0o600);
+    // The top folder itself has to be searchable for the walk.
+    let refused = f.run(set_metadata(vec![top.clone()], Change::Enclosed));
+    assert!(refused.error.is_some() && refused.record.steps.is_empty(), "{:?}", refused.error);
+    chmod(&top, 0o700);
+    chmod(&sub, 0o755);
+    let out = f.run(set_metadata(vec![top.clone()], Change::Enclosed));
+    ok(&out);
+    assert_eq!(all(), (0o700, 0o600, 0o711, 0o644));
+    let redo = undo(&out.record, &f.trash).expect("undo");
+    assert_eq!(all(), (0o755, 0o644, 0o755, 0o644));
+    undo(&redo, &f.trash).expect("redo");
+    assert_eq!(all(), (0o700, 0o600, 0o711, 0o644));
+}
+
+#[test]
+fn taking_read_away_from_a_folder_changes_what_is_selected_inside_it_first() {
+    use crate::attributes::{Access, Change, Who};
+    let f = Fixture::new("nested");
+    let dir = f.dir("dir");
+    let inner = f.file("dir/a.txt", "a");
+    chmod(&dir, 0o755);
+    chmod(&inner, 0o644);
+    let change = Change::Mode { who: Who::Owner, access: Access::NoAccess };
+    let out = f.run(set_metadata(vec![dir.clone(), inner.clone()], change));
+    ok(&out);
+    assert_eq!(out.record.steps.len(), 2);
+    assert_eq!(mode_of(&dir), 0o055);
+    undo(&out.record, &f.trash).expect("undo restores the folder first");
+    assert_eq!((mode_of(&dir), mode_of(&inner)), (0o755, 0o644));
+}

@@ -3,6 +3,7 @@
 //! No UI types here: everything is plain data so it can be tested without a window.
 
 pub mod apps;
+pub mod attributes;
 mod cloud;
 mod listing;
 pub mod ops;

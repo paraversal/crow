@@ -234,7 +234,8 @@ impl CrowWindow {
                 | Request::Compress { paths }
                 | Request::MakeAlias { paths }
                 | Request::MakeSymlink { paths }
-                | Request::SetTags { paths, .. } => Some(paths.clone()),
+                | Request::SetTags { paths, .. }
+                | Request::SetMetadata { paths, .. } => Some(paths.clone()),
                 _ => None,
             }
         {

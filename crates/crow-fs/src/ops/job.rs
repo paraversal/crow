@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use super::batch::{register_staging, unregister_staging};
 use super::*;
+use crate::attributes;
 
 /// A long-lived id for one accepted job.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -506,10 +507,10 @@ impl<'a> Runner<'a> {
         }
     }
 
-    /// Tagging changes each item on its own, so one that can't be written (a
-    /// read-only volume, no permission) doesn't stop the others.
+    /// Tagging and Get Info's changes are per item, so one that can't be written
+    /// (a read-only volume, no permission) doesn't stop the others.
     fn continues_past_failures(&self) -> bool {
-        matches!(self.request, Request::SetTags { .. })
+        matches!(self.request, Request::SetTags { .. } | Request::SetMetadata { .. })
     }
 
     fn checkpoint(&mut self) -> Result<(), Stop> {
@@ -664,6 +665,7 @@ impl<'a> Runner<'a> {
             Request::MakeAlias { .. } => self.make_link(item, LinkKind::Alias),
             Request::MakeSymlink { .. } => self.make_link(item, LinkKind::Symlink),
             Request::SetTags { add, remove, .. } => self.set_tags(item, &add, &remove),
+            Request::SetMetadata { change, .. } => self.set_metadata(item, change),
             Request::PutBack { recreate_folders, .. } => self.put_back(item, recreate_folders),
         }
     }
@@ -731,6 +733,95 @@ impl<'a> Runner<'a> {
         let identity = identity(path).ok();
         self.record.steps.push(Step::Tagged { path: path.clone(), before, after, identity });
         Ok(ItemResult::Done)
+    }
+
+    /// One Get Info change to the item; nothing is written (and no step recorded)
+    /// when it already is that way.
+    fn set_metadata(&mut self, item: &PlannedItem, change: Change) -> Result<ItemResult, Stop> {
+        self.checkpoint()?;
+        let path = &item.target;
+        let now = attributes::attributes(path).map_err(|e| match e.kind() {
+            io::ErrorKind::NotFound => Stop::Failed(OpError::NotFound(path.clone())),
+            _ => Stop::Failed(op_io(path, e)),
+        })?;
+        let value = match change {
+            Change::Mode { who, access } => Value::Mode(attributes::with_access(now.mode, who, access, now.folder)),
+            Change::Locked(locked) => Value::Locked(locked),
+            Change::HideExtension(hidden) => Value::HiddenExtension(hidden),
+            Change::Enclosed => {
+                if !now.folder {
+                    return failed(OpError::NotAFolder(path.clone()));
+                }
+                self.apply_enclosed(path, now.mode)?;
+                return Ok(ItemResult::Done);
+            }
+        };
+        self.write_attribute(path, value)?;
+        Ok(ItemResult::Done)
+    }
+
+    fn write_attribute(&mut self, path: &Path, after: Value) -> Result<(), Stop> {
+        let before = attributes::read(path, after).map_err(|e| op_io(path, e))?;
+        if before != after {
+            attributes::write(path, after).map_err(|e| Stop::Failed(super::metadata_error(path, e)))?;
+            let identity = identity(path).ok();
+            self.record.steps.push(Step::MetadataChanged { path: path.to_path_buf(), before, after, identity });
+        }
+        Ok(())
+    }
+
+    /// Give everything inside `folder` the permissions of `mode`. An item that
+    /// can't be changed is counted and the walk goes on; links are left alone and
+    /// another volume mounted inside is not entered.
+    fn apply_enclosed(&mut self, folder: &Path, mode: u32) -> Result<(), Stop> {
+        use std::os::unix::fs::MetadataExt;
+        let meta = folder.symlink_metadata().map_err(|e| op_io(folder, e))?;
+        if crate::cloud::dataless_metadata(&meta) {
+            // Listing a placeholder folder would download it.
+            return failed(OpError::InCloudOnly(folder.to_path_buf()));
+        }
+        let entries = std::fs::read_dir(folder).map_err(|e| op_io(folder, e))?;
+        let mut children: Vec<PathBuf> = Vec::new();
+        for entry in entries {
+            children.push(entry.map_err(|e| op_io(folder, e))?.path());
+        }
+        children.sort();
+        for child in children {
+            self.checkpoint()?;
+            self.progress.current = child.clone();
+            self.emit_progress(false);
+            let result = self.apply_to_child(&child, mode, meta.dev());
+            if let Err(Stop::Failed(error)) = result {
+                self.item_failures.0 += 1;
+                self.item_failures.1.get_or_insert(error);
+            } else {
+                result?;
+            }
+        }
+        Ok(())
+    }
+
+    /// One item inside an "Apply to Enclosed Items" walk. A folder whose new mode
+    /// lets the owner read and search it changes before its contents, one that
+    /// loses that changes after them, so both the walk and its Undo can get in.
+    fn apply_to_child(&mut self, path: &Path, mode: u32, device: u64) -> Result<(), Stop> {
+        use std::os::unix::fs::MetadataExt;
+        let meta = path.symlink_metadata().map_err(|e| op_io(path, e))?;
+        if meta.file_type().is_symlink() {
+            return Ok(());
+        }
+        let folder = meta.is_dir();
+        let after = Value::Mode(attributes::enclosed_mode(mode, meta.mode() & 0o7777, folder));
+        if !folder || meta.dev() != device {
+            return self.write_attribute(path, after);
+        }
+        if mode & 0o500 == 0o500 {
+            self.write_attribute(path, after)?;
+            self.apply_enclosed(path, mode)
+        } else {
+            self.apply_enclosed(path, mode)?;
+            self.write_attribute(path, after)
+        }
     }
 
     /// An alias or symbolic link to the item's source at the planned name, or the next
@@ -1398,6 +1489,21 @@ fn run_job(
             .collect();
         if !changed.is_empty() {
             record.label = super::tags_label(&changed, add, remove);
+        }
+    }
+    if let Request::SetMetadata { change, .. } = &plan.request
+        && *change != Change::Enclosed
+    {
+        let changed: Vec<PathBuf> = record
+            .steps
+            .iter()
+            .filter_map(|step| match step {
+                Step::MetadataChanged { path, .. } => Some(path.clone()),
+                _ => None,
+            })
+            .collect();
+        if !changed.is_empty() {
+            record.label = super::metadata_label(&changed, *change);
         }
     }
     if kept_source

@@ -164,6 +164,21 @@ fn label_of(info: &[u8]) -> u8 {
     ((u16::from_be_bytes([info[8], info[9]]) & COLOR_MASK) >> 1) as u8
 }
 
+/// The item's 32 bytes of FinderInfo, if it has any.
+pub(crate) fn finder_info(path: &Path) -> io::Result<Option<[u8; 32]>> {
+    Ok(get_xattr(path, FINDER_INFO_XATTR)?.map(|bytes| {
+        let mut info = [0; 32];
+        let len = bytes.len().min(32);
+        info[..len].copy_from_slice(&bytes[..len]);
+        info
+    }))
+}
+
+/// Write the item's FinderInfo; macOS drops one that is all zeros.
+pub(crate) fn set_finder_info(path: &Path, info: [u8; 32]) -> io::Result<()> {
+    if info == [0; 32] { remove_xattr(path, FINDER_INFO_XATTR) } else { set_xattr(path, FINDER_INFO_XATTR, &info) }
+}
+
 /// `before` with `remove` taken out and `add` appended, compared by [`normalize`].
 /// Existing tags keep their spelling, colour and order; an added tag already
 /// there is left as it is.
