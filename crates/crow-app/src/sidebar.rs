@@ -1576,6 +1576,9 @@ impl Sidebar {
             }
             DropTarget::Row(index) => {
                 let row = rows.into_iter().nth(index)?;
+                if row.location() == Some(Location::Trash) {
+                    return Some(crate::drag_drop::DropHit::trash(crate::drag_drop::DropSurface::Sidebar));
+                }
                 let path = row.path()?.to_path_buf();
                 Some(crate::drag_drop::DropHit::folder(path, generation, true))
             }
@@ -2194,8 +2197,15 @@ impl Render for Sidebar {
                 Some(_) if !self.dragging_favorite.get() => None,
                 _ => self.target_at(position).filter(|target| match target {
                     DropTarget::Group(_) => true,
-                    DropTarget::Row(index) => rows.get(*index).and_then(Row::path).is_some_and(|path| {
-                        crate::operations::drop_would_act(crate::drag_drop::active_paths(cx), path)
+                    DropTarget::Row(index) => rows.get(*index).is_some_and(|row| {
+                        if row.location() == Some(Location::Trash) {
+                            crate::trash::accepts_drag(window, cx)
+                                && crate::drag_drop::active_paths(cx).any(crate::trash::outside_trash(cx))
+                        } else {
+                            row.path().is_some_and(|path| {
+                                crate::operations::drop_would_act(crate::drag_drop::active_paths(cx), path)
+                            })
+                        }
                     }),
                 }),
             };

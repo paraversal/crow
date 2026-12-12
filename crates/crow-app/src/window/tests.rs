@@ -24656,3 +24656,73 @@ fn column_picker_lists_created_opened_and_trash_only_origin(cx: &mut TestAppCont
     assert!(trash.contains(&"Date Created".to_owned()), "{trash:?}");
     assert!(trash.contains(&"Date Last Opened".to_owned()), "{trash:?}");
 }
+
+#[gpui::test]
+fn dropping_files_onto_trash_sidebar_or_pane_uses_request_trash(cx: &mut TestAppContext) {
+    let root = fixture("drop-on-trash");
+    let other = root.join("other.txt");
+    std::fs::write(&other, "other").unwrap();
+    let (view, mut cx) = open_with_trash(cx, &root);
+    write_config(
+        &view,
+        &mut cx,
+        "sidebar.toml",
+        &format!("[[group]]\nname = \"Favorites\"\nitems = [{{ path = {:?} }}, {{ place = \"trash\" }}]\n", root),
+    );
+    settle(&view, &mut cx);
+
+    let drop_at = |cx: &mut VisualTestContext,
+                   at: gpui::Point<gpui::Pixels>,
+                   paths: Vec<PathBuf>,
+                   modifiers: gpui::Modifiers,
+                   operations: gpui::ExternalDragOperations| {
+        cx.simulate_event(gpui::FileDropEvent::Entered {
+            position: at,
+            paths: gpui::ExternalPaths(paths.into()),
+            modifiers,
+            operations,
+        });
+        cx.simulate_event(gpui::FileDropEvent::Pending { position: at, modifiers, operations });
+        cx.run_until_parked();
+        cx.simulate_event(gpui::FileDropEvent::Submit { position: at, modifiers, operations });
+    };
+
+    // 1. Drop notes.txt onto the Trash sidebar row (row 0 = group title, 1 = root, 2 = Trash).
+    let notes = root.join("notes.txt");
+    let trash_row = cx.debug_bounds("sidebar-2").expect("Trash sidebar row").center();
+    drop_at(&mut cx, trash_row, vec![notes.clone()], gpui::Modifiers::default(), Default::default());
+    settle(&view, &mut cx);
+    assert!(!notes.exists(), "dropped onto Trash row: trashed");
+    let last_op = cx.read(|cx| cx.global::<Operations>().log.last().map(|e| e.record.label.clone()));
+    assert_eq!(last_op.as_deref(), Some("Trash “notes.txt”"), "went through Request::Trash, not Move");
+
+    // 2. Open Trash and drop other.txt onto the Trash pane (reject copy gestures).
+    go_to_trash(&view, &mut cx);
+    let list_center = cx.debug_bounds("file-list").expect("Trash file list").center();
+    let alt = gpui::Modifiers { alt: true, ..Default::default() };
+    drop_at(&mut cx, list_center, vec![other.clone()], alt, Default::default());
+    settle(&view, &mut cx);
+    assert!(other.exists(), "Option must not trash the original");
+    drop_at(
+        &mut cx,
+        trash_row,
+        vec![other.clone()],
+        Default::default(),
+        gpui::ExternalDragOperations { copy: true, move_: false },
+    );
+    settle(&view, &mut cx);
+    assert!(other.exists(), "a copy-only source cannot be trashed");
+    drop_at(&mut cx, list_center, vec![other.clone()], Default::default(), Default::default());
+    settle(&view, &mut cx);
+    assert!(!other.exists(), "dropped onto Trash pane: trashed, never copied");
+    let last_op = cx.read(|cx| cx.global::<Operations>().log.last().map(|e| e.record.label.clone()));
+    assert_eq!(last_op.as_deref(), Some("Trash “other.txt”"));
+
+    // 3. Dropping an item already in the Trash onto the Trash pane or sidebar row is a no-op.
+    let log_len = cx.read(|cx| cx.global::<Operations>().log.len());
+    let already_trashed = std::fs::read_dir(root.join(".Trash")).unwrap().next().unwrap().unwrap().path();
+    drop_at(&mut cx, list_center, vec![already_trashed.clone()], gpui::Modifiers::default(), Default::default());
+    drop_at(&mut cx, trash_row, vec![already_trashed], gpui::Modifiers::default(), Default::default());
+    settle(&view, &mut cx);
+    assert_eq!(cx.read(|cx| cx.global::<Operations>().log.len()), log_len, "no-op for items already in Trash");
+}

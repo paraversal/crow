@@ -4568,6 +4568,9 @@ impl Pane {
             return None;
         }
         let target = self.drop_target_at(pointer, dragged, cx)?;
+        if self.in_trash() {
+            return Some(crate::drag_drop::DropHit::trash(crate::drag_drop::DropSurface::Pane));
+        }
         let generation = self.drop_generation(target.column, cx);
         let spring = target.folder != self.current_dir(cx);
         Some(crate::drag_drop::DropHit::folder(target.folder, generation, spring))
@@ -4592,7 +4595,7 @@ impl Pane {
     fn drop_target_at<'a>(
         &self,
         pointer: Point<Pixels>,
-        dragged: impl Iterator<Item = &'a Path>,
+        mut dragged: impl Iterator<Item = &'a Path>,
         cx: &gpui::App,
     ) -> Option<DropTarget> {
         let target = match self.mode {
@@ -4666,6 +4669,14 @@ impl Pane {
                 }
             }
         };
+        if self.in_trash() {
+            let trash_dir = self.folders.first()?.read(cx).dir().to_path_buf();
+            return dragged.any(crate::trash::outside_trash(cx)).then_some(DropTarget {
+                folder: trash_dir,
+                column: 0,
+                rows: None,
+            });
+        }
         crate::operations::drop_would_act(dragged, &target.folder).then_some(target)
     }
 
@@ -7131,7 +7142,7 @@ impl Render for Pane {
         } else {
             None
         };
-        self.drop_target = if cx.has_active_drag() {
+        self.drop_target = if cx.has_active_drag() && (!self.in_trash() || crate::trash::accepts_drag(window, cx)) {
             self.drop_target_at(window.mouse_position(), crate::drag_drop::active_paths(cx), cx)
         } else {
             None

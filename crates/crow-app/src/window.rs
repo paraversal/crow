@@ -2410,7 +2410,7 @@ impl CrowWindow {
     fn drop_hit_at<'a>(
         &self,
         pointer: gpui::Point<gpui::Pixels>,
-        paths: impl Iterator<Item = &'a Path>,
+        mut paths: impl Iterator<Item = &'a Path>,
         cx: &App,
     ) -> Option<DropHit> {
         if self.sheet.is_some()
@@ -2437,7 +2437,12 @@ impl CrowWindow {
             .map(|hit| hit.on(DropSurface::Sidebar))
             .or_else(|| self.path_hit_at(pointer));
         if let Some(hit) = hit {
-            return hit.path().is_none_or(|path| operations::drop_would_act(paths, path)).then_some(hit);
+            let acts = match &hit.location {
+                DropLocation::Folder(path) => operations::drop_would_act(paths, path),
+                DropLocation::Trash => paths.any(crate::trash::outside_trash(cx)),
+                _ => true,
+            };
+            return acts.then_some(hit);
         }
         if let Some(search) = self.active_search(cx) {
             let hit = search.read(cx).drop_hit(pointer, cx)?;
@@ -2537,6 +2542,11 @@ impl CrowWindow {
     ) -> bool {
         let Some(sources) = cx.active_drag_value::<ExternalPaths>() else { return false };
         let devices = &mut self.drag_devices;
+        if hit.is_some_and(|hit| hit.location == DropLocation::Trash) {
+            let operation = crate::trash::accepts_drag(window, cx).then_some(gpui::DragOperation::Move);
+            window.set_file_drop_operation(operation);
+            return std::mem::replace(&mut devices.shown_operation, operation) != operation;
+        }
         let Some(target) = hit.and_then(DropHit::path).cloned() else {
             window.set_file_drop_operation(None);
             return devices.shown_operation.take().is_some();
@@ -2804,6 +2814,19 @@ impl CrowWindow {
         };
         match hit.location {
             DropLocation::Back => {}
+            DropLocation::Trash => {
+                if let (true, Some(pane)) = (sprung, owner) {
+                    self.restore_spring(&pane, window, cx);
+                }
+                if !operations.move_ || window.modifiers().alt {
+                    return;
+                }
+                let outside = crate::trash::outside_trash(cx);
+                let paths: Vec<PathBuf> = paths.into_iter().filter(|path| outside(path)).collect();
+                if !paths.is_empty() {
+                    self.run_request(Request::Trash { paths: paths.into() }, window, cx);
+                }
+            }
             DropLocation::Shelf => {
                 if let (true, Some(pane)) = (sprung, owner) {
                     self.restore_spring(&pane, window, cx);

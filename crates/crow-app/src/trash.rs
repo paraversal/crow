@@ -42,6 +42,18 @@ pub fn view_folders(cx: &gpui::App) -> (PathBuf, Vec<PathBuf>) {
     (home, in_jail(extra, jail.as_deref()))
 }
 
+/// Internal drags allow moving. Only external drags own the native operation mask.
+pub fn accepts_drag(window: &gpui::Window, cx: &gpui::App) -> bool {
+    !window.modifiers().alt
+        && (cx.active_drag_value::<gpui::ExternalPaths>().is_none() || window.file_drop_operations().move_)
+}
+
+/// Capture the mounted Trash folders once per drag event, even for large selections.
+pub fn outside_trash(cx: &gpui::App) -> impl Fn(&Path) -> bool + use<> {
+    let (home, extra) = view_folders(cx);
+    move |path| !path.starts_with(&home) && !extra.iter().any(|dir| path.starts_with(dir))
+}
+
 /// Count the Trash folders off the main thread and update the sidebar's full or
 /// empty Trash icon when that changed.
 pub fn refresh_fill(cx: &mut gpui::App) {

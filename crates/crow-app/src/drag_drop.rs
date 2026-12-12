@@ -29,6 +29,8 @@ pub enum DropLocation {
     Back,
     /// The sidebar's shelf: the files are set aside there, not moved.
     Shelf,
+    /// The Trash (pane or sidebar row): dropped items move to the Trash via `Request::Trash`.
+    Trash,
 }
 
 /// Which surface resolved a destination; it draws the hover outline.
@@ -64,6 +66,10 @@ impl DropHit {
         Self { location: DropLocation::Shelf, generation: 0, spring: false, surface: DropSurface::Shelf }
     }
 
+    pub fn trash(surface: DropSurface) -> Self {
+        Self { location: DropLocation::Trash, generation: 0, spring: false, surface }
+    }
+
     pub fn insertion(slot: Slot, generation: u64) -> Self {
         Self {
             location: DropLocation::SidebarInsertion(slot),
@@ -94,15 +100,14 @@ impl DropHit {
                 allow_ancestor: matches!(self.surface, DropSurface::Sidebar | DropSurface::PathBar),
             }),
             DropLocation::Back => Some(crow_core::drag::SpringTarget::Back),
-            DropLocation::Shelf => None,
-            DropLocation::SidebarInsertion(_) => None,
+            DropLocation::Shelf | DropLocation::Trash | DropLocation::SidebarInsertion(_) => None,
         }
     }
 
     pub fn path(&self) -> Option<&PathBuf> {
         match &self.location {
             DropLocation::Folder(path) => Some(path),
-            DropLocation::SidebarInsertion(_) | DropLocation::Back | DropLocation::Shelf => None,
+            DropLocation::SidebarInsertion(_) | DropLocation::Back | DropLocation::Shelf | DropLocation::Trash => None,
         }
     }
 }
