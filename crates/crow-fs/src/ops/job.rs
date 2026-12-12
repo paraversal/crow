@@ -195,7 +195,7 @@ impl Job {
     pub fn wait(mut self) -> Arc<Outcome> {
         let Some(thread) = self.thread.take() else {
             return Arc::new(Outcome {
-                record: Record { label: self.label.clone(), steps: Vec::new() },
+                record: Record { label: self.label.clone(), steps: Vec::new(), locked: Vec::new() },
                 error: Some(OpError::Io(
                     PathBuf::from("copy job"),
                     Arc::new(io::Error::other("the copy worker is missing")),
@@ -208,7 +208,7 @@ impl Job {
         match thread.join() {
             Ok(outcome) => outcome,
             Err(_) => Arc::new(Outcome {
-                record: Record { label: self.label.clone(), steps: Vec::new() },
+                record: Record { label: self.label.clone(), steps: Vec::new(), locked: Vec::new() },
                 error: Some(OpError::Io(
                     PathBuf::from("copy job"),
                     Arc::new(io::Error::other("the copy worker panicked")),
@@ -376,7 +376,7 @@ impl From<OpError> for Stop {
 }
 
 fn op_io(path: &Path, error: io::Error) -> OpError {
-    OpError::Io(path.to_path_buf(), Arc::new(error))
+    super::io_error(path, error)
 }
 
 fn failed<T>(error: OpError) -> Result<T, Stop> {
@@ -446,7 +446,7 @@ impl<'a> Runner<'a> {
             control,
             external_cancel,
             emit,
-            record: Record { label: plan.label.clone(), steps: Vec::new() },
+            record: Record { label: plan.label.clone(), steps: Vec::new(), locked: Vec::new() },
             skipped: SkippedSpecialFiles::default(),
             kept_source: false,
             item_failures: (0, None),
@@ -510,7 +510,7 @@ impl<'a> Runner<'a> {
     /// Tagging and Get Info's changes are per item, so one that can't be written
     /// (a read-only volume, no permission) doesn't stop the others.
     fn continues_past_failures(&self) -> bool {
-        matches!(self.request, Request::SetTags { .. } | Request::SetMetadata { .. })
+        matches!(self.request, Request::SetTags { .. } | Request::SetMetadata { .. } | Request::SetOpenWith { .. })
     }
 
     fn checkpoint(&mut self) -> Result<(), Stop> {
@@ -643,13 +643,19 @@ impl<'a> Runner<'a> {
                 self.record.steps.push(Step::Moved { from: path, to: item.target.clone(), identity });
                 Ok(ItemResult::Done)
             }
-            Request::Trash { .. } => {
+            Request::Trash { .. } | Request::TrashLocked { .. } => {
                 self.checkpoint()?;
                 if !exists(&item.target) {
                     return failed(OpError::NotFound(item.target.clone()));
                 }
-                let trashed = self.trash.trash(&item.target).map_err(|e| op_io(&item.target, e))?;
+                let lift = matches!(self.request, Request::TrashLocked { .. }) && attributes::is_locked(&item.target);
+                let trash_it = || self.trash.trash(&item.target).map_err(|e| op_io(&item.target, e));
+                let trashed =
+                    if lift { super::with_lock_lifted(&item.target, trash_it, PathBuf::clone)? } else { trash_it()? };
                 let identity = identity(&trashed).ok();
+                if lift {
+                    self.record.locked.extend(identity.clone());
+                }
                 self.record.steps.push(Step::Trashed { original: item.target.clone(), trashed, identity });
                 Ok(ItemResult::Done)
             }
@@ -666,6 +672,7 @@ impl<'a> Runner<'a> {
             Request::MakeSymlink { .. } => self.make_link(item, LinkKind::Symlink),
             Request::SetTags { add, remove, .. } => self.set_tags(item, &add, &remove),
             Request::SetMetadata { change, .. } => self.set_metadata(item, change),
+            Request::SetOpenWith { value, .. } => self.set_open_with(item, &value),
             Request::PutBack { recreate_folders, .. } => self.put_back(item, recreate_folders),
         }
     }
@@ -701,17 +708,25 @@ impl<'a> Runner<'a> {
                 Err(e) => return failed(op_io(folder, e)),
             }
         }
-        let mut target = item.target.clone();
-        if let Err(error) = move_item(&trashed, &target, None) {
-            let OpError::NameTaken(_) = error else { return failed(error) };
+        // A locked item comes back locked.
+        let lift = attributes::is_locked(&trashed);
+        let restore = || {
+            let target = item.target.clone();
+            let Err(error) = move_item(&trashed, &target, None) else { return Ok(target) };
+            let OpError::NameTaken(_) = error else { return Err(error) };
             // Taken since planning: the next free "Keep both" name.
             let name = target.file_name().map(std::ffi::OsStr::to_os_string).unwrap_or_default();
             let is_dir = item.source_identity.as_ref().is_some_and(|i| i.kind == EntryKind::Dir)
                 && !crate::listing::read_package_path(&trashed);
-            target = keep_both_candidates(parent, &name, is_dir).find(|p| !exists(p)).unwrap_or(target);
+            let target = keep_both_candidates(parent, &name, is_dir).find(|p| !exists(p)).unwrap_or(target);
             move_item(&trashed, &target, None)?;
-        }
+            Ok(target)
+        };
+        let target = if lift { super::with_lock_lifted(&trashed, restore, PathBuf::clone)? } else { restore()? };
         let identity = identity(&target).ok();
+        if lift {
+            self.record.locked.extend(identity.clone());
+        }
         self.record.steps.push(Step::Restored { original: target, trashed, identity });
         Ok(ItemResult::Done)
     }
@@ -737,6 +752,19 @@ impl<'a> Runner<'a> {
 
     /// One Get Info change to the item; nothing is written (and no step recorded)
     /// when it already is that way.
+    fn set_open_with(&mut self, item: &PlannedItem, value: &[u8]) -> Result<ItemResult, Stop> {
+        self.checkpoint()?;
+        let path = &item.target;
+        let before = attributes::read_open_with(path).map_err(|e| op_io(path, e))?;
+        if before.as_deref() != Some(value) {
+            attributes::write_open_with(path, Some(value)).map_err(|e| Stop::Failed(super::metadata_error(path, e)))?;
+            let identity = identity(path).ok();
+            let after = Some(value.to_vec());
+            self.record.steps.push(Step::OpenWithChanged { path: path.clone(), before, after, identity });
+        }
+        Ok(ItemResult::Done)
+    }
+
     fn set_metadata(&mut self, item: &PlannedItem, change: Change) -> Result<ItemResult, Stop> {
         self.checkpoint()?;
         let path = &item.target;
@@ -964,7 +992,18 @@ impl<'a> Runner<'a> {
             #[cfg(test)]
             self.fire_hook(|h| h.after_stage.clone());
             self.checkpoint()?;
+            // copyfile carries the lock, and a locked item can't be renamed into
+            // place: lift it for the rename.
+            let locked = attributes::is_locked(&stage.item);
+            if locked {
+                let unlocked = attributes::write(&stage.item, Value::Locked(false));
+                unlocked.map_err(|e| Stop::Failed(super::metadata_error(&stage.item, e)))?;
+            }
             let commit = self.commit_place(item, &stage.item, None, item.target.clone(), decision, &mut attempt)?;
+            if locked && let Commit::Placed { target, .. } = &commit {
+                super::relock(target);
+                self.record.locked.extend(identity(target).ok());
+            }
             return match commit {
                 Commit::Skipped => Ok(ItemResult::Skipped),
                 Commit::Placed { target, step_index } if moving && skipped.is_empty() => {
@@ -1442,6 +1481,11 @@ impl Drop for Stage {
 fn remove_unprotected(path: &Path) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     fn open_up(path: &Path) {
+        if attributes::is_locked(path)
+            && let Err(e) = attributes::write(path, Value::Locked(false))
+        {
+            warn(&format!("could not unlock staged {}: {e}", path.display()));
+        }
         let Ok(meta) = path.symlink_metadata() else { return };
         if !meta.is_dir() {
             return;
@@ -1489,6 +1533,19 @@ fn run_job(
             .collect();
         if !changed.is_empty() {
             record.label = super::tags_label(&changed, add, remove);
+        }
+    }
+    if let Request::SetOpenWith { .. } = &plan.request {
+        let changed: Vec<PathBuf> = record
+            .steps
+            .iter()
+            .filter_map(|step| match step {
+                Step::OpenWithChanged { path, .. } => Some(path.clone()),
+                _ => None,
+            })
+            .collect();
+        if !changed.is_empty() {
+            record.label = super::open_with_label(&changed);
         }
     }
     if let Request::SetMetadata { change, .. } = &plan.request
@@ -1652,7 +1709,7 @@ fn copy_tree(
         stage: c_int,
         state: libc::copyfile_state_t,
         src: *const c_char,
-        _dst: *const c_char,
+        dst: *const c_char,
         ctx: *mut c_void,
     ) -> c_int {
         // SAFETY: ctx is the Boxed Context passed below, alive for the whole copyfile call.
@@ -1678,6 +1735,17 @@ fn copy_tree(
                 io::Error::other("the item could not be copied")
             };
             ctx.stopped = Some(OpError::Io(path, Arc::new(error)));
+            return libc::COPYFILE_QUIT;
+        }
+        // A clone gives a folder its lock before its contents are in, which then
+        // cannot be written. Lift it here; copyfile sets it again on the way out.
+        if what == libc::COPYFILE_RECURSE_DIR
+            && stage == libc::COPYFILE_FINISH
+            && let Some(path) = callback_path(dst)
+            && attributes::is_locked(&path)
+            && let Err(error) = attributes::write(&path, Value::Locked(false))
+        {
+            ctx.stopped = Some(super::metadata_error(&path, error));
             return libc::COPYFILE_QUIT;
         }
         if what == libc::COPYFILE_RECURSE_FILE && stage == libc::COPYFILE_FINISH {

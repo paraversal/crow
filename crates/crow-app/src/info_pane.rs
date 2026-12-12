@@ -218,6 +218,11 @@ pub enum InfoPaneEvent {
         extension: String,
         like: PathBuf,
     },
+    /// Open with: these files open in `app` from now on.
+    OpenWith {
+        paths: Vec<PathBuf>,
+        app: PathBuf,
+    },
     /// Esc on a control: the keys go back to the list.
     LeaveControls,
 }
@@ -696,7 +701,11 @@ pub fn invalidate(cx: &mut App) {
 /// [`invalidate`] when `record` changed tags or attributes.
 pub fn note_changed(record: &crow_fs::ops::Record, cx: &mut App) {
     use crow_fs::ops::Step;
-    if record.steps.iter().any(|step| matches!(step, Step::Tagged { .. } | Step::MetadataChanged { .. })) {
+    if record
+        .steps
+        .iter()
+        .any(|step| matches!(step, Step::Tagged { .. } | Step::MetadataChanged { .. } | Step::OpenWithChanged { .. }))
+    {
         invalidate(cx);
     }
 }

@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Barrier;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -824,6 +825,7 @@ fn undoing_a_cross_volume_move_of_a_folder_with_an_unreadable_item_keeps_it_in_p
     f.file("dest/tree/secret.txt", "s");
     f.dir("src");
     let record = Record {
+        locked: Vec::new(),
         label: "Move “tree” to dest".into(),
         steps: vec![Step::Moved {
             from: f.path("src/tree"),
@@ -2355,6 +2357,7 @@ fn undoing_a_move_across_volumes_can_retry_after_the_source_cannot_be_trashed() 
     f.file("dest/x.txt", "x");
     f.dir("src");
     let record = Record {
+        locked: Vec::new(),
         label: "Move".into(),
         steps: vec![Step::Moved {
             from: f.path("src/x.txt"),
@@ -2401,6 +2404,7 @@ fn undoing_a_cross_volume_move_restores_the_original_if_placement_conflicts() {
     let to = f.dir("src").join("x.txt");
     let trash = TrashWithConflict { inner: FolderTrash(f.path(".trash")), target: to.clone() };
     let record = Record {
+        locked: Vec::new(),
         label: "Move".into(),
         steps: vec![Step::Moved { from: to.clone(), to: from.clone(), identity: FileIdentity::of(&from).ok() }],
     };
@@ -2660,7 +2664,8 @@ fn a_cross_volume_move_records_the_copy_and_undoes() {
 fn a_step_without_an_identity_cannot_be_undone() {
     let f = Fixture::new("undo-no-identity");
     f.file("a.txt", "mine");
-    let record = Record { label: "New File".into(), steps: vec![Step::Created(f.path("a.txt"), None)] };
+    let record =
+        Record { label: "New File".into(), steps: vec![Step::Created(f.path("a.txt"), None)], locked: Vec::new() };
     assert!(matches!(undo(&record, &f.trash), Err(OpError::Changed(_))));
     assert_eq!(f.snapshot()["a.txt"], "mine");
 }
@@ -2719,6 +2724,7 @@ fn id_of(path: &Path) -> Option<FileIdentity> {
 fn a_record_lists_its_items_for_every_step_kind() {
     let p = |s: &str| PathBuf::from(s);
     let record = Record {
+        locked: Vec::new(),
         label: "x".into(),
         steps: vec![
             Step::Created(p("/a/new"), None),
@@ -2750,6 +2756,7 @@ fn a_record_lists_its_items_for_every_step_kind() {
 
     // A plain Trash is the row's own item.
     let trash = Record {
+        locked: Vec::new(),
         label: "x".into(),
         steps: vec![Step::Trashed { original: p("/a/o"), trashed: p("/t/o"), identity: None }],
     };
@@ -2767,6 +2774,7 @@ fn a_batch_rename_lists_one_item_per_entry() {
         identity: id_of(source).unwrap(),
     };
     let record = Record {
+        locked: Vec::new(),
         label: "Rename".into(),
         steps: vec![Step::BatchRenamed { moves: vec![entry(&a, "a2"), entry(&b, "b2")] }],
     };
@@ -3642,4 +3650,206 @@ fn taking_read_away_from_a_folder_changes_what_is_selected_inside_it_first() {
     assert_eq!(mode_of(&dir), 0o055);
     undo(&out.record, &f.trash).expect("undo restores the folder first");
     assert_eq!((mode_of(&dir), mode_of(&inner)), (0o755, 0o644));
+}
+
+fn set_lock(path: &Path, locked: bool) {
+    crate::attributes::write(path, crate::attributes::Value::Locked(locked)).unwrap();
+}
+
+fn locked(path: &Path) -> bool {
+    crate::attributes::is_locked(path)
+}
+
+/// Unlock a tree so the fixture can be removed.
+fn unlock_all(dir: &Path) {
+    if locked(dir) {
+        set_lock(dir, false);
+    }
+    if dir.symlink_metadata().is_ok_and(|meta| meta.is_dir()) {
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            unlock_all(&entry.path());
+        }
+    }
+}
+
+fn no_leftovers(dir: &Path) {
+    for entry in std::fs::read_dir(dir).unwrap().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        assert!(!name.starts_with(".crow-"), "left behind: {name}");
+    }
+}
+
+#[test]
+fn rename_and_move_refuse_a_locked_item_and_name_it() {
+    let f = Fixture::new("locked-rename");
+    let a = f.file("a.txt", "a");
+    let into = f.dir("into");
+    set_lock(&a, true);
+    let rename = Request::Rename { path: a.clone(), new_name: "b.txt".into() };
+    let move_it = Request::Move { paths: paths(vec![a.clone()]), into: into.clone() };
+    for request in [rename, move_it] {
+        let error = plan(request).expect_err("refused before anything runs");
+        assert_eq!(error.to_string(), "“a.txt” is locked");
+    }
+    let deleted = f.run(Request::DeletePermanently { paths: paths(vec![a.clone()]) });
+    assert_eq!(deleted.error.map(|e| e.to_string()).as_deref(), Some("“a.txt” is locked"));
+    assert!(a.exists() && locked(&a));
+
+    // Inside a locked folder, the folder is what's in the way.
+    let inner = f.file("folder/inner.txt", "i");
+    set_lock(&f.path("folder"), true);
+    let out = f.run(Request::Rename { path: inner.clone(), new_name: "x.txt".into() });
+    assert_eq!(out.error.map(|e| e.to_string()).as_deref(), Some("“folder” is locked"));
+    assert_eq!(
+        plan(Request::Trash { paths: paths(vec![inner]) }).err().map(|e| e.to_string()).as_deref(),
+        Some("“folder” is locked")
+    );
+    unlock_all(&f.path(""));
+}
+
+#[test]
+fn trashing_a_locked_item_asks_first_and_keeps_it_locked_through_undo_and_redo() {
+    let f = Fixture::new("locked-trash");
+    let a = f.file("a.txt", "a");
+    let b = f.file("b.txt", "b");
+    set_lock(&a, true);
+    let both = paths(vec![a.clone(), b.clone()]);
+    let error = plan(Request::Trash { paths: both.clone() }).expect_err("asks");
+    assert!(matches!(&error, OpError::TrashLocked(items) if *items == [a.clone()]), "{error:?}");
+    assert!(a.exists() && b.exists(), "nothing moved");
+
+    let out = f.run(Request::TrashLocked { paths: both });
+    ok(&out);
+    assert_eq!(out.record.label, "Trash “a.txt” and “b.txt”");
+    let in_trash = match &out.record.steps[0] {
+        Step::Trashed { trashed, .. } => trashed.clone(),
+        other => panic!("{other:?}"),
+    };
+    assert!(!a.exists() && locked(&in_trash), "locked in the Trash too");
+
+    let redo = undo(&out.record, &f.trash).expect("undo");
+    assert!(a.exists() && locked(&a) && b.exists());
+    let again = undo(&redo, &f.trash).expect("redo");
+    assert!(!a.exists() && !b.exists());
+    undo(&again, &f.trash).expect("and back once more");
+    assert!(a.exists() && locked(&a));
+    unlock_all(&f.path(""));
+}
+
+#[test]
+fn a_locked_item_copies_and_duplicates_locked_and_leaves_nothing_behind() {
+    let f = Fixture::new("locked-copy");
+    let a = f.file("a.txt", "a");
+    let tree = f.dir("tree");
+    f.file("tree/kept.txt", "k");
+    f.file("tree/sub/deep.txt", "d");
+    let into = f.dir("into");
+    set_lock(&a, true);
+    set_lock(&f.path("tree/kept.txt"), true);
+    set_lock(&f.path("tree/sub"), true);
+    set_lock(&tree, true);
+
+    let duplicate = f.run(Request::Duplicate { paths: paths(vec![a.clone(), tree.clone()]) });
+    ok(&duplicate);
+    let copy = f.run(Request::Copy { paths: paths(vec![a.clone(), tree.clone()]), into: into.clone() });
+    ok(&copy);
+    for dir in [f.path(""), into.clone()] {
+        no_leftovers(&dir);
+    }
+    for copied in ["a copy.txt", "tree copy", "tree copy/kept.txt", "tree copy/sub", "into/a.txt", "into/tree"] {
+        assert!(locked(&f.path(copied)), "{copied}");
+    }
+    assert_eq!(std::fs::read_to_string(f.path("into/tree/sub/deep.txt")).unwrap(), "d");
+
+    // Undo trashes Crow's own copies, locked as they are; Redo brings them back.
+    let redo = undo(&copy.record, &f.trash).expect("undo");
+    assert!(!f.path("into/a.txt").exists() && !f.path("into/tree").exists());
+    undo(&redo, &f.trash).expect("redo");
+    assert!(locked(&f.path("into/a.txt")) && locked(&f.path("into/tree")));
+    unlock_all(&f.path(""));
+}
+
+#[test]
+fn a_cancelled_copy_of_a_tree_with_locked_items_leaves_nothing_behind() {
+    let f = Fixture::new("locked-cancel");
+    let tree = f.dir("tree");
+    f.file("tree/a.txt", "a");
+    let into = f.dir("into");
+    set_lock(&f.path("tree/a.txt"), true);
+    // Hold the job once the copy is staged, locked item and all, until Cancel is in.
+    let (reached, resume) = (Arc::new(Barrier::new(2)), Arc::new(Barrier::new(2)));
+    let (at, go) = (reached.clone(), resume.clone());
+    let hooks = TestHooks {
+        after_stage: Some(Arc::new(move || {
+            at.wait();
+            go.wait();
+        })),
+        ..Default::default()
+    };
+    let planned = plan(Request::Copy { paths: paths(vec![tree]), into: into.clone() }).unwrap();
+    let job = Job::spawn(planned, job_options(hooks), Arc::new(FolderTrash(f.path(".trash"))), |_| {}).unwrap();
+    reached.wait();
+    job.cancel();
+    resume.wait();
+    assert!(job.wait().cancelled);
+    no_leftovers(&into);
+    assert!(!into.join("tree").exists());
+    unlock_all(&f.path(""));
+}
+
+#[test]
+fn undo_leaves_alone_a_copy_the_user_locked_later() {
+    let f = Fixture::new("locked-later");
+    let a = f.file("a.txt", "a");
+    let out = f.run(Request::Duplicate { paths: paths(vec![a]) });
+    ok(&out);
+    let copy = f.path("a copy.txt");
+    set_lock(&copy, true);
+    let error = undo(&out.record, &f.trash).expect_err("refused");
+    assert_eq!(error.to_string(), "“a copy.txt” is locked");
+    assert!(copy.exists() && locked(&copy));
+    unlock_all(&f.path(""));
+}
+
+#[test]
+fn put_back_returns_a_locked_item_locked() {
+    let f = Fixture::new("locked-put-back");
+    let a = f.file("a.txt", "a");
+    set_lock(&a, true);
+    let trashed = match f.run(Request::TrashLocked { paths: paths(vec![a.clone()]) }).record.steps.as_slice() {
+        [Step::Trashed { trashed, .. }] => trashed.clone(),
+        other => panic!("{other:?}"),
+    };
+    let items = vec![PutBackItem { trashed, original: a.clone() }];
+    let out = f.run(Request::PutBack { items: items.into(), recreate_folders: false });
+    ok(&out);
+    assert!(a.exists() && locked(&a));
+    let redo = undo(&out.record, &f.trash).expect("undo trashes it again");
+    assert!(!a.exists());
+    undo(&redo, &f.trash).expect("redo");
+    assert!(a.exists() && locked(&a));
+    unlock_all(&f.path(""));
+}
+
+#[test]
+fn open_with_is_set_per_file_and_undone() {
+    use crate::attributes::read_open_with;
+    let f = Fixture::new("open-with");
+    let a = f.file("a.txt", "a");
+    let b = f.file("b.txt", "b");
+    crate::attributes::write_open_with(&b, Some(b"old")).unwrap();
+    let request = Request::SetOpenWith { paths: paths(vec![a.clone(), b.clone()]), value: Arc::from(&b"new"[..]) };
+    let out = f.run(request.clone());
+    ok(&out);
+    assert_eq!(out.record.label, "Change Open With of “a.txt” and “b.txt”");
+    assert_eq!(read_open_with(&a).unwrap().as_deref(), Some(&b"new"[..]));
+    assert!(f.run(request).record.steps.is_empty(), "already so");
+
+    let redo = undo(&out.record, &f.trash).expect("undo");
+    assert_eq!(read_open_with(&a).unwrap(), None);
+    assert_eq!(read_open_with(&b).unwrap().as_deref(), Some(&b"old"[..]));
+    undo(&redo, &f.trash).expect("redo");
+    assert_eq!(read_open_with(&a).unwrap().as_deref(), Some(&b"new"[..]));
+    crate::attributes::write_open_with(&a, None).unwrap();
+    assert!(matches!(undo(&out.record, &f.trash), Err(OpError::Changed(_) | OpError::PartlyUndone { .. })));
 }

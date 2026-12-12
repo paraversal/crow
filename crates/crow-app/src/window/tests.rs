@@ -14221,6 +14221,7 @@ fn a_cancelled_terminal_keeps_its_committed_prefix_undoable(cx: &mut TestAppCont
         record: Record {
             label: "Copy 2 items to beta".to_owned(),
             steps: vec![Step::Created(copied.clone(), FileIdentity::of(&copied).ok())],
+            locked: Vec::new(),
         },
         error: None,
         cancelled: true,
@@ -24464,10 +24465,16 @@ fn info_open_with_picks_an_app_and_change_all_asks_first(cx: &mut TestAppContext
     show_info_on(&view, &mut cx, "down down");
     assert_eq!(control(&view, &mut cx, "OpenWith"), "TextEdit");
 
+    // Picking an app is for this file, written on it, with Undo.
+    let chosen = || crow_fs::attributes::read_open_with(&notes).expect("read");
     focus_control(&view, &mut cx, "OpenWith");
     cx.simulate_keystrokes("enter down enter");
     settle(&view, &mut cx);
-    assert_eq!(control(&view, &mut cx, "OpenWith"), "Zed");
+    assert_eq!(chosen().as_deref(), Some(&b"/Apps/Zed.app"[..]));
+    assert_eq!(history(&cx).first().map(|(label, _)| label.as_str()), Some("Change Open With of “notes.txt”"));
+    cx.simulate_keystrokes("cmd-z");
+    settle(&view, &mut cx);
+    assert_eq!(chosen(), None);
     cx.simulate_keystrokes("tab");
     assert_eq!(focused_control(&view, &mut cx).as_deref(), Some("ChangeAll"));
 
@@ -24480,7 +24487,7 @@ fn info_open_with_picks_an_app_and_change_all_asks_first(cx: &mut TestAppContext
     assert!(view.read_with(&cx, |w, _| matches!(
         &w.sheet,
         Some(Sheet::ChangeAll { app, extension, .. })
-            if crate::info_pane::change_all_question(&app.name, extension) == "Use “Zed” for all .txt documents?"
+            if crate::info_pane::change_all_question(&app.name, extension) == "Use “TextEdit” for all .txt documents?"
     )));
     assert_eq!(changes(&mut cx), [], "nothing before the answer");
     cx.simulate_keystrokes("escape");
@@ -24493,7 +24500,7 @@ fn info_open_with_picks_an_app_and_change_all_asks_first(cx: &mut TestAppContext
     cx.run_until_parked();
     cx.simulate_keystrokes("tab tab space");
     settle(&view, &mut cx);
-    assert_eq!(changes(&mut cx), [Call::SetDefaultApp("/Apps/Zed.app".into(), notes.clone())]);
+    assert_eq!(changes(&mut cx), [Call::SetDefaultApp("/Apps/TextEdit.app".into(), notes.clone())]);
 }
 
 #[gpui::test]
@@ -24524,6 +24531,83 @@ fn a_control_keeps_describing_the_sidebar_folder_and_hiding_the_column_returns_t
     assert!(!crow_fs::attributes::attributes(&notes).expect("attributes").locked);
     let found = violations(&view, &mut cx);
     assert!(found.is_empty(), "{found:?}");
+}
+
+#[gpui::test]
+fn command_i_again_gives_the_keys_to_the_first_info_control(cx: &mut TestAppContext) {
+    let root = fixture("info-again");
+    let (view, mut cx) = open(cx, &root);
+    show_info_on(&view, &mut cx, "down down");
+    assert_eq!(focused_control(&view, &mut cx), None, "showing Info leaves the keys on the list");
+    cx.simulate_keystrokes("cmd-i");
+    settle(&view, &mut cx);
+    assert_eq!(focused_control(&view, &mut cx).as_deref(), Some("Owner"));
+    cx.simulate_keystrokes("tab cmd-i");
+    settle(&view, &mut cx);
+    assert_eq!(focused_control(&view, &mut cx).as_deref(), Some("Owner"), "back to the first");
+    let found = violations(&view, &mut cx);
+    assert!(found.is_empty(), "{found:?}");
+    cx.simulate_keystrokes("escape up");
+    cx.run_until_parked();
+    assert_eq!(focused_control(&view, &mut cx), None);
+    assert_eq!(selected_names(&view, &cx), ["beta"], "the list has the keys again");
+}
+
+#[gpui::test]
+fn moving_a_locked_item_to_the_trash_asks_once(cx: &mut TestAppContext) {
+    let root = fixture("trash-locked");
+    let notes = root.join("notes.txt");
+    let locked = |path: &Path| crow_fs::attributes::is_locked(path);
+    crow_fs::attributes::write(&notes, crow_fs::attributes::Value::Locked(true)).expect("lock");
+    let (view, mut cx) = open_with_trash(cx, &root);
+    settle(&view, &mut cx);
+    let row = row_center(&mut cx, "row-notes.txt");
+    cx.simulate_click(row, Default::default());
+    assert_eq!(selected_names(&view, &cx), ["notes.txt"]);
+    let question = |cx: &VisualTestContext| {
+        view.read_with(cx, |w, _| match &w.sheet {
+            Some(Sheet::TrashLocked { locked, .. }) => Some(locked.len()),
+            _ => None,
+        })
+    };
+
+    cx.simulate_keystrokes("cmd-backspace");
+    settle(&view, &mut cx);
+    assert_eq!(question(&cx), Some(1));
+    cx.simulate_keystrokes("escape");
+    settle(&view, &mut cx);
+    assert_eq!(question(&cx), None);
+    assert!(notes.exists() && history(&cx).is_empty(), "Cancel moves nothing and logs nothing");
+
+    cx.simulate_keystrokes("cmd-backspace");
+    settle(&view, &mut cx);
+    cx.simulate_keystrokes("enter");
+    settle(&view, &mut cx);
+    assert!(!notes.exists());
+    let trashed: Vec<PathBuf> =
+        std::fs::read_dir(root.join(".Trash")).expect("the Trash").map(|e| e.expect("an entry").path()).collect();
+    assert!(matches!(&trashed[..], [one] if locked(one)), "still locked in the Trash: {trashed:?}");
+    cx.simulate_keystrokes("cmd-z");
+    settle(&view, &mut cx);
+    assert!(notes.exists() && locked(&notes));
+    crow_fs::attributes::write(&notes, crow_fs::attributes::Value::Locked(false)).expect("unlock");
+}
+
+#[gpui::test]
+fn renaming_a_locked_item_says_it_is_locked(cx: &mut TestAppContext) {
+    let root = fixture("rename-locked");
+    let notes = root.join("notes.txt");
+    crow_fs::attributes::write(&notes, crow_fs::attributes::Value::Locked(true)).expect("lock");
+    let (view, mut cx) = open(cx, &root);
+    settle(&view, &mut cx);
+    cx.simulate_keystrokes("down down enter");
+    cx.run_until_parked();
+    cx.simulate_input("other");
+    cx.simulate_keystrokes("enter");
+    settle(&view, &mut cx);
+    assert!(notes.exists());
+    assert_eq!(status_message(&cx).map(|(text, _)| text).as_deref(), Some("“notes.txt” is locked"));
+    crow_fs::attributes::write(&notes, crow_fs::attributes::Value::Locked(false)).expect("unlock");
 }
 
 // ----- M12 B1: the Trash as a place, Put Back -----

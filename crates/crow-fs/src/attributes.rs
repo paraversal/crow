@@ -5,7 +5,7 @@
 //! calls block: they run in an operation's job or a background loader.
 
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// The Finder flag Get Info's "Hide extension" sets (`NSURLHasHiddenExtensionKey`
 /// writes exactly this bit).
@@ -133,6 +133,30 @@ pub fn attributes(path: &Path) -> io::Result<Attributes> {
         // SAFETY: no preconditions.
         owned: meta.uid() == unsafe { libc::geteuid() },
     })
+}
+
+/// Whether the item itself is locked (Finder's Locked).
+pub fn is_locked(path: &Path) -> bool {
+    path.symlink_metadata().is_ok_and(|meta| platform::flags(&meta) & platform::UF_IMMUTABLE != 0)
+}
+
+/// The lock that stops a change to `path`: its own, else its folder's.
+pub fn locked_by(path: &Path) -> Option<PathBuf> {
+    [Some(path), path.parent()].into_iter().flatten().find(|p| is_locked(p)).map(Path::to_path_buf)
+}
+
+/// Where Finder keeps one file's "Open with" choice.
+const OPEN_WITH_XATTR: &str = "com.apple.LaunchServices.OpenWith";
+
+pub fn read_open_with(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    crate::tags::get_xattr(path, OPEN_WITH_XATTR)
+}
+
+pub fn write_open_with(path: &Path, value: Option<&[u8]>) -> io::Result<()> {
+    match value {
+        Some(value) => crate::tags::set_xattr(path, OPEN_WITH_XATTR, value),
+        None => crate::tags::remove_xattr(path, OPEN_WITH_XATTR),
+    }
 }
 
 /// The current value of the attribute `like` is about.

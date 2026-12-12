@@ -364,7 +364,7 @@ fn c_strings(path: &Path, name: &str) -> io::Result<(std::ffi::CString, std::ffi
 }
 
 #[cfg(target_os = "macos")]
-fn get_xattr(path: &Path, name: &str) -> io::Result<Option<Vec<u8>>> {
+pub(crate) fn get_xattr(path: &Path, name: &str) -> io::Result<Option<Vec<u8>>> {
     let (c_path, c_name) = c_strings(path, name)?;
     loop {
         // SAFETY: valid C strings; a null buffer asks for the size.
@@ -402,7 +402,7 @@ fn get_xattr(path: &Path, name: &str) -> io::Result<Option<Vec<u8>>> {
 }
 
 #[cfg(target_os = "macos")]
-fn set_xattr(path: &Path, name: &str, value: &[u8]) -> io::Result<()> {
+pub(crate) fn set_xattr(path: &Path, name: &str, value: &[u8]) -> io::Result<()> {
     let (c_path, c_name) = c_strings(path, name)?;
     // SAFETY: valid C strings and a buffer of `value.len()` bytes.
     let result = unsafe {
@@ -412,7 +412,7 @@ fn set_xattr(path: &Path, name: &str, value: &[u8]) -> io::Result<()> {
 }
 
 #[cfg(target_os = "macos")]
-fn remove_xattr(path: &Path, name: &str) -> io::Result<()> {
+pub(crate) fn remove_xattr(path: &Path, name: &str) -> io::Result<()> {
     let (c_path, c_name) = c_strings(path, name)?;
     // SAFETY: valid C strings.
     let result = unsafe { libc::removexattr(c_path.as_ptr(), c_name.as_ptr(), libc::XATTR_NOFOLLOW) };
@@ -425,17 +425,17 @@ fn remove_xattr(path: &Path, name: &str) -> io::Result<()> {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn get_xattr(_: &Path, _: &str) -> io::Result<Option<Vec<u8>>> {
+pub(crate) fn get_xattr(_: &Path, _: &str) -> io::Result<Option<Vec<u8>>> {
     Ok(None)
 }
 
 #[cfg(not(target_os = "macos"))]
-fn set_xattr(_: &Path, _: &str, _: &[u8]) -> io::Result<()> {
+pub(crate) fn set_xattr(_: &Path, _: &str, _: &[u8]) -> io::Result<()> {
     Err(io::Error::new(io::ErrorKind::Unsupported, "Finder tags need macOS"))
 }
 
 #[cfg(not(target_os = "macos"))]
-fn remove_xattr(_: &Path, _: &str) -> io::Result<()> {
+pub(crate) fn remove_xattr(_: &Path, _: &str) -> io::Result<()> {
     Ok(())
 }
 

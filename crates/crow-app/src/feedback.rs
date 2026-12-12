@@ -56,7 +56,7 @@ pub fn preload(set: SoundSet, cx: &App) {
 /// The sound an operation's success plays, if any.
 pub fn event_for(request: &Request) -> Option<Event> {
     match request {
-        Request::Trash { .. } => Some(Event::Trash),
+        Request::Trash { .. } | Request::TrashLocked { .. } => Some(Event::Trash),
         Request::Move { .. } => Some(Event::Move),
         Request::NewFolder { .. } | Request::NewFile { .. } => Some(Event::NewFolder),
         Request::Copy { .. }

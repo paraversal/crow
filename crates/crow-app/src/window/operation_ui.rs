@@ -178,7 +178,7 @@ impl CrowWindow {
         }
         let pane = self.pane().downgrade();
         match request {
-            Request::Trash { paths } => {
+            Request::Trash { paths } | Request::TrashLocked { paths } => {
                 pane.update(cx, |pane, cx| pane.start_effect(paths, Fx::Trash, cx)).ok();
             }
             Request::Move { paths, into } => {
@@ -228,6 +228,7 @@ impl CrowWindow {
         if failed
             && let Some(paths) = match request {
                 Request::Trash { paths }
+                | Request::TrashLocked { paths }
                 | Request::Move { paths, .. }
                 | Request::Copy { paths, .. }
                 | Request::Duplicate { paths }
@@ -235,7 +236,8 @@ impl CrowWindow {
                 | Request::MakeAlias { paths }
                 | Request::MakeSymlink { paths }
                 | Request::SetTags { paths, .. }
-                | Request::SetMetadata { paths, .. } => Some(paths.clone()),
+                | Request::SetMetadata { paths, .. }
+                | Request::SetOpenWith { paths, .. } => Some(paths.clone()),
                 _ => None,
             }
         {
@@ -462,6 +464,49 @@ impl CrowWindow {
         cx.notify();
     }
 
+    pub(crate) fn ask_trash_locked(
+        &mut self,
+        locked: Vec<PathBuf>,
+        paths: std::sync::Arc<[PathBuf]>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.overlay_open() {
+            operations::message(crow_fs::ops::OpError::TrashLocked(locked).to_string(), true, cx);
+            return;
+        }
+        let focus = cx.focus_handle();
+        window.focus(&focus, cx);
+        let buttons = (0..2).map(|_| cx.focus_handle()).collect();
+        self.sheet = Some(Sheet::TrashLocked { locked, paths, focus, buttons });
+        cx.notify();
+    }
+
+    /// Open with: the app's stored form is asked for off the main thread, then
+    /// written like any other change, with Undo.
+    pub(super) fn set_open_with(
+        &mut self,
+        paths: Vec<PathBuf>,
+        app: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let effects = crate::effects::effects(cx);
+        let value = cx.background_spawn(async move { effects.open_with_value(&app) });
+        cx.spawn_in(window, async move |this, cx| {
+            let value = value.await;
+            this.update_in(cx, |this, window, cx| match value {
+                Ok(value) => {
+                    let request = Request::SetOpenWith { paths: paths.into(), value: value.into() };
+                    this.run_request(request, window, cx);
+                }
+                Err(error) => operations::message(error, true, cx),
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     pub(super) fn ask_change_all(
         &mut self,
         app: crow_macos::OpenWithApp,
@@ -529,6 +574,11 @@ impl CrowWindow {
                 retire!(self, cx, sheet);
                 self.run_change_all(app, like, cx);
                 self.focus_center(window, cx);
+            }
+            Some(Sheet::TrashLocked { paths, .. }) => {
+                let paths = paths.clone();
+                retire!(self, cx, sheet);
+                operations::enqueue(Request::TrashLocked { paths }, self.origin(window, cx), cx);
             }
             Some(Sheet::RecreateFolder { items, .. }) => {
                 let items = items.clone();
@@ -645,6 +695,29 @@ impl CrowWindow {
                         .into_any_element(),
                 )
             }
+            Sheet::TrashLocked { locked, buttons, .. } => (
+                match &locked[..] {
+                    [one] => {
+                        let name = one.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+                        let name = crate::style::display_text(&name);
+                        format!("“{name}” is locked. Move it to the Trash anyway?")
+                    }
+                    many => format!("{} items are locked. Move them to the Trash anyway?", many.len()),
+                },
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        button("sheet-cancel", "Cancel".into(), false, Some(&buttons[0]))
+                            .on_click(cx.listener(|this, _, window, cx| this.close_sheet(window, cx))),
+                    )
+                    .child(
+                        button("sheet-confirm", "Move to Trash".into(), true, Some(&buttons[1]))
+                            .on_click(cx.listener(|this, _, window, cx| this.confirm_sheet(window, cx))),
+                    )
+                    .into_any_element(),
+            ),
             Sheet::ChangeAll { app, extension, buttons, .. } => (
                 crate::info_pane::change_all_question(&app.name, extension),
                 div()

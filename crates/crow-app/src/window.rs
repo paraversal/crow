@@ -877,9 +877,15 @@ impl CrowWindow {
         }
     }
 
-    fn show_info(&mut self, _: &ShowInfo, _: &mut Window, cx: &mut Context<Self>) {
+    /// ⌘I shows the Info tab; pressed again, the keys go to its first control.
+    fn show_info(&mut self, _: &ShowInfo, window: &mut Window, cx: &mut Context<Self>) {
         let info = self.info.clone();
         let visible = info.read(cx).visible();
+        if visible && info.read(cx).tab() == InfoTab::Info {
+            info.update(cx, |info, cx| info.focus_first_control(window, cx));
+            cx.notify();
+            return;
+        }
         info.update(cx, |info, cx| {
             info.set_visible(true, cx);
             info.set_tab(InfoTab::Info, cx);
@@ -1002,6 +1008,7 @@ impl CrowWindow {
                     self.run_request(Request::SetMetadata { paths: paths.into(), change: *change }, window, cx);
                 }
             }
+            InfoPaneEvent::OpenWith { paths, app } => self.set_open_with(paths.clone(), app.clone(), window, cx),
             InfoPaneEvent::ChangeAll { app, extension, like } => {
                 self.ask_change_all(app.clone(), extension, like.clone(), window, cx)
             }
@@ -3048,6 +3055,15 @@ enum Sheet {
         /// Cancel, then Change All, in Tab order.
         buttons: Vec<FocusHandle>,
     },
+    /// Move to Trash met locked items: trash them all anyway, or nothing.
+    TrashLocked {
+        /// The locked ones, which the question names.
+        locked: Vec<PathBuf>,
+        paths: Arc<[PathBuf]>,
+        focus: FocusHandle,
+        /// Cancel, then Move to Trash, in Tab order.
+        buttons: Vec<FocusHandle>,
+    },
     /// Put Back found an original folder gone: recreate it, or leave the items.
     RecreateFolder {
         /// The outermost missing folder.
@@ -3067,7 +3083,8 @@ impl Sheet {
             | Sheet::ConfirmEmptyTrash { buttons, .. }
             | Sheet::StopOperation { buttons, .. }
             | Sheet::RecreateFolder { buttons, .. }
-            | Sheet::ChangeAll { buttons, .. } => Some(buttons),
+            | Sheet::ChangeAll { buttons, .. }
+            | Sheet::TrashLocked { buttons, .. } => Some(buttons),
             _ => None,
         }
     }
@@ -3080,6 +3097,7 @@ impl Sheet {
             | Sheet::StopOperation { focus, .. }
             | Sheet::RecreateFolder { focus, .. }
             | Sheet::ChangeAll { focus, .. }
+            | Sheet::TrashLocked { focus, .. }
             | Sheet::Onboarding { focus, .. } => focus,
             Sheet::SavedQuery(form) => &form.focus,
             Sheet::BatchRename(sheet) => &sheet.focus,

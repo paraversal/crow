@@ -186,8 +186,6 @@ pub(super) struct Controls {
     /// scrolls into view when it is next laid out.
     body: ScrollHandle,
     reveal: Rc<Cell<Option<Control>>>,
-    /// The app picked in Open with, which Change All applies.
-    chosen_app: Option<PathBuf>,
 }
 
 impl Controls {
@@ -199,14 +197,12 @@ impl Controls {
             dismissed: None,
             body: ScrollHandle::new(),
             reveal: Rc::default(),
-            chosen_app: None,
         }
     }
 
-    /// Another item: nothing picked or open carries over.
+    /// Another item: nothing open carries over.
     pub(super) fn forget(&mut self) {
         self.open = None;
-        self.chosen_app = None;
     }
 
     fn handle(&self, control: Control) -> &FocusHandle {
@@ -310,6 +306,15 @@ impl InfoPane {
         self.loaded.as_ref().and_then(|loaded| loaded.editable.as_ref())
     }
 
+    /// ⌘I again: the keys go to the first control, if there is one yet.
+    pub fn focus_first_control(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(first) = self.usable().first().copied() else { return };
+        self.close_popup(cx);
+        window.focus(self.controls.handle(first), cx);
+        self.controls.reveal.set(Some(first));
+        cx.notify();
+    }
+
     /// The controls that can be used now, in Tab order.
     fn usable(&self) -> Vec<Control> {
         let Some(editable) = self.editable() else { return Vec::new() };
@@ -320,18 +325,15 @@ impl InfoPane {
                 Control::Enclosed => editable.folders,
                 Control::HideExtension => editable.truncated || !editable.hideable.is_empty(),
                 Control::OpenWith => editable.open_with.as_ref().is_some_and(|apps| !apps.apps.is_empty()),
-                Control::ChangeAll => editable.extension.is_some() && self.picked_app().is_some(),
+                Control::ChangeAll => editable.extension.is_some() && self.current_app().is_some(),
             })
             .collect()
     }
 
-    /// The app Open with shows: the one picked here, else the shared default.
-    fn picked_app(&self) -> Option<&crow_macos::OpenWithApp> {
+    /// The app Open with shows: the one these files open in, when they agree.
+    fn current_app(&self) -> Option<&crow_macos::OpenWithApp> {
         let apps = self.editable()?.open_with.as_ref()?;
-        match &self.controls.chosen_app {
-            Some(chosen) => apps.apps.iter().find(|app| app.path == *chosen),
-            None => apps.apps.first().filter(|_| apps.has_default),
-        }
+        apps.apps.first().filter(|_| apps.has_default)
     }
 
     /// A popup's lines and the line that holds now.
@@ -347,7 +349,7 @@ impl InfoPane {
             }
             None => {
                 let apps = editable.and_then(|e| e.open_with.as_ref()).map_or(&[][..], |apps| &apps.apps);
-                let current = self.picked_app().and_then(|picked| apps.iter().position(|app| app.path == picked.path));
+                let current = self.current_app().and_then(|picked| apps.iter().position(|app| app.path == picked.path));
                 (apps.iter().map(|app| display_text(&app.name).into_owned()).collect(), current)
             }
         }
@@ -364,7 +366,7 @@ impl InfoPane {
                 Shared::All(None) => "Custom".to_owned(),
                 Shared::Mixed => "—".to_owned(),
             },
-            None => self.picked_app().map_or_else(|| "—".to_owned(), |app| display_text(&app.name).into_owned()),
+            None => self.current_app().map_or_else(|| "—".to_owned(), |app| display_text(&app.name).into_owned()),
         }
     }
 
@@ -390,10 +392,10 @@ impl InfoPane {
                 self.emit_change(Change::Mode { who, access }, cx);
             }
             None => {
-                let apps = self.editable().and_then(|e| e.open_with.as_ref());
-                if let Some(app) = apps.and_then(|apps| apps.apps.get(index)) {
-                    self.controls.chosen_app = Some(app.path.clone());
-                    cx.notify();
+                let Some(editable) = self.editable() else { return };
+                if let Some(app) = editable.open_with.as_ref().and_then(|apps| apps.apps.get(index)) {
+                    let (paths, app) = (editable.paths.clone(), app.path.clone());
+                    cx.emit(InfoPaneEvent::OpenWith { paths, app });
                 }
             }
         }
@@ -430,7 +432,7 @@ impl InfoPane {
             Control::ChangeAll => {
                 let Some(editable) = self.editable() else { return };
                 let (Some(app), Some(extension), Some(like)) =
-                    (self.picked_app(), editable.extension.clone(), editable.paths.first().cloned())
+                    (self.current_app(), editable.extension.clone(), editable.paths.first().cloned())
                 else {
                     return;
                 };
