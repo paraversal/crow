@@ -38,7 +38,8 @@ use crate::actions::{
     DownloadNow, Duplicate, EditTags, EnterRow, ExtendDown, ExtendToFirst, ExtendToLast, ExtendUp, FilterFocusField,
     FilterFocusResults, KeepDownloaded, MakeAlias, MakeSymlink, MoveDown, MoveLeft, MoveRight, MoveToFirst, MoveToLast,
     MoveToTrash, MoveUp, NewFile, NewFolder, OpenSelection, OpenTerminal, OpenWith, PasteFiles, PasteMoveFiles,
-    QuickLook, RemoveDownload, Rename, SelectAll, Share, ShowInFinder, ShowOriginal, ShowPackageContents, StartFilter,
+    PutBack, QuickLook, RemoveDownload, Rename, SelectAll, Share, ShowInFinder, ShowOriginal, ShowPackageContents,
+    StartFilter,
 };
 use crate::chrome::with_tooltip;
 use crate::cloud_status::{self, CloudSource, CloudStatusService};
@@ -436,6 +437,15 @@ pub struct Pane {
     active_saved: Option<SavedQueryId>,
     /// The tag destination currently shown, if any.
     active_tag: Option<TagId>,
+    /// The Recents session while Recents is in this tab's history.
+    recents_session: Option<SavedSession>,
+    /// The tab shows Recents.
+    active_recents: bool,
+    /// While the tab shows the Trash: the home Trash, listed as the tab's folder with
+    /// the other volumes' trashes merged in.
+    trash_root: Option<PathBuf>,
+    /// The other volumes' trashes, merged into the Trash's listing.
+    trash_extra: Vec<PathBuf>,
     mode: ViewMode,
     show_hidden: bool,
     sort: Sort,
@@ -656,6 +666,10 @@ impl Pane {
             tag_sessions: HashMap::new(),
             active_saved: None,
             active_tag: None,
+            recents_session: None,
+            active_recents: false,
+            trash_root: None,
+            trash_extra: Vec::new(),
             mode: ViewMode::List,
             show_hidden,
             sort: Sort::default(),
@@ -798,13 +812,26 @@ impl Pane {
         self.history.current()
     }
 
-    /// The real folder this tab shows, if it is a folder destination.
+    /// The real folder this tab lists: a folder destination's, or the home Trash
+    /// while it shows the Trash.
     pub fn folder(&self) -> Option<&Path> {
-        self.location().as_folder()
+        match self.location() {
+            Location::Trash => self.trash_root.as_deref(),
+            location => location.as_folder(),
+        }
+    }
+
+    /// The tab shows the Trash (New Folder, New File and Paste don't apply there).
+    pub fn in_trash(&self) -> bool {
+        self.location().is_trash()
     }
 
     pub(crate) fn sidebar_location(&self, cx: &App) -> (Location, Option<bool>) {
-        if self.folder().is_some() {
+        if self.in_trash() {
+            let folder = self.folders[0].read(cx);
+            let loaded = (!folder.is_loading()).then(|| folder.error().is_none());
+            (Location::Trash, loaded)
+        } else if self.folder().is_some() {
             let folder = self.focused_folder().read(cx);
             let loaded = (!folder.is_loading()).then(|| folder.error().is_none());
             (Location::Folder(folder.dir().to_path_buf()), loaded)
@@ -821,7 +848,7 @@ impl Pane {
     /// The tab's folder: the list view's folder, or the column view's root.
     /// Callers must have checked `folder()`; a virtual destination has no path.
     pub fn dir(&self) -> &Path {
-        self.location().as_folder().expect("a folder destination")
+        self.folder().expect("a folder destination")
     }
 
     /// The active virtual destination's result session, if the tab shows one.
@@ -830,6 +857,7 @@ impl Pane {
             .as_ref()
             .and_then(|id| self.saved_sessions.get(id))
             .or_else(|| self.active_tag.as_ref().and_then(|id| self.tag_sessions.get(id)))
+            .or_else(|| self.recents_session.as_ref().filter(|_| self.active_recents))
             .map(|session| session.view.clone())
     }
 
@@ -1293,6 +1321,7 @@ impl Pane {
                 modified: None,
                 created: None,
                 added: None,
+                opened: None,
             });
         // No count while it is still listing or could not be listed: "0 items" would be wrong.
         let items = (!focused.is_loading() && focused.error().is_none()).then(|| focused.entries().len());
@@ -1376,6 +1405,31 @@ impl Pane {
         self.visit_location(Location::SavedQuery(id), false, Some(window), cx);
     }
 
+    /// Open the Trash as the tab's location.
+    pub fn open_trash(&mut self, cx: &mut Context<Self>) {
+        self.sidebar_walk = false;
+        self.plugin_walk_dirs = None;
+        self.visit_location(Location::Trash, false, None, cx);
+    }
+
+    /// Go to a sidebar favorite or a Vim mark: a folder or a place.
+    pub fn open_location(&mut self, location: Location, window: &mut Window, cx: &mut Context<Self>) {
+        match location {
+            Location::Folder(dir) => self.navigate(dir, cx),
+            Location::Trash => self.open_trash(cx),
+            Location::SavedQuery(id) => self.open_saved_query(id, window, cx),
+            Location::Tag(id) => self.open_tag(id, window, cx),
+            Location::Recents => self.open_recents(window, cx),
+        }
+    }
+
+    /// Open Recents as the tab's location.
+    pub fn open_recents(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sidebar_walk = false;
+        self.plugin_walk_dirs = None;
+        self.visit_location(Location::Recents, false, Some(window), cx);
+    }
+
     /// Open a Finder tag destination as the tab's location.
     pub fn open_tag(&mut self, id: TagId, window: &mut Window, cx: &mut Context<Self>) {
         self.sidebar_walk = false;
@@ -1390,6 +1444,9 @@ impl Pane {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
+        if !location.is_trash() {
+            self.trash_root = None;
+        }
         match location {
             Location::Folder(dir) => {
                 self.deactivate_saved(cx);
@@ -1398,8 +1455,16 @@ impl Pane {
                     self.folders[0].update(cx, |folder, _| folder.select_after_load(from));
                 }
             }
+            Location::Trash => {
+                self.deactivate_saved(cx);
+                let (root, extra) = crate::trash::view_folders(cx);
+                self.trash_root = Some(root.clone());
+                self.trash_extra = extra;
+                self.enter(root, cx);
+            }
             Location::SavedQuery(id) => self.activate_saved(id, window, cx),
             Location::Tag(id) => self.activate_tag(id, window, cx),
+            Location::Recents => self.activate_recents(window, cx),
         }
         self.prune_saved_sessions(cx);
         cx.emit(PaneEvent::DestinationChanged);
@@ -1458,7 +1523,40 @@ impl Pane {
         }
     }
 
+    fn activate_recents(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        self.deactivate_saved(cx);
+        self.active_recents = true;
+        let Some(window) = window else { return };
+        let (home, show_hidden) = (cx.global::<Ui>().home.clone(), self.show_hidden);
+        let fresh = self.recents_session.is_none();
+        if fresh {
+            let view = cx.new(|cx| SearchView::recents(home, show_hidden, cx));
+            let subscription = cx.subscribe_in(&view, window, |pane, view, event, window, cx| {
+                pane.on_saved_event(view.clone(), event, window, cx)
+            });
+            self.recents_session = Some(SavedSession { view, _subscription: subscription });
+        }
+        if let Some(session) = &self.recents_session {
+            let view = session.view.clone();
+            view.update(cx, |view, cx| {
+                view.set_active(true, cx);
+                // Opening a document is what changes Recents: show it fresh each visit.
+                if !fresh {
+                    view.refresh_now(cx);
+                }
+            });
+            if !view.update(cx, |view, cx| view.focus_results(window, cx)) {
+                view.update(cx, |view, cx| view.focus_input(window, cx));
+            }
+        }
+    }
+
     fn deactivate_saved(&mut self, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.active_recents)
+            && let Some(session) = &self.recents_session
+        {
+            session.view.update(cx, |view, cx| view.leave_destination(cx));
+        }
         if let Some(id) = self.active_saved.take()
             && let Some(session) = self.saved_sessions.get(&id)
         {
@@ -1472,6 +1570,14 @@ impl Pane {
     }
 
     fn prune_saved_sessions(&mut self, cx: &mut Context<Self>) {
+        if !self.history.locations().any(Location::is_recents)
+            && let Some(session) = self.recents_session.take()
+        {
+            session.view.update(cx, |view, cx| {
+                view.set_active(false, cx);
+                view.cancel(cx);
+            });
+        }
         let retained: HashSet<SavedQueryId> =
             self.history.locations().filter_map(|location| location.saved_query_id().cloned()).collect();
         let remove: Vec<SavedQueryId> =
@@ -1697,6 +1803,20 @@ impl Pane {
     }
 
     pub fn open_parent(&mut self, cx: &mut Context<Self>) {
+        if self.in_trash() {
+            // The Trash has no enclosing folder; in column view inside a trashed
+            // folder, step back one column without leaving Trash mode.
+            if self.focused > 0 {
+                self.drop_filter(cx);
+                let leaving = self.focused_folder().clone();
+                self.focused -= 1;
+                leaving.update(cx, |f, cx| f.clear_selection(cx));
+                self.strip_scroll.scroll_to_item(self.focused);
+                self.load_preview(cx);
+                cx.notify();
+            }
+            return;
+        }
         let Some(child) = self.focused_path(cx) else { return };
         if let Some(parent) = child.parent().map(Path::to_path_buf) {
             self.navigate(parent, cx);
@@ -1748,6 +1868,7 @@ impl Pane {
             .drain()
             .map(|(_, session)| session)
             .chain(self.tag_sessions.drain().map(|(_, session)| session))
+            .chain(self.recents_session.take())
             .collect();
         for session in sessions {
             if cx.try_global::<crate::plugins::Plugins>().is_some() {
@@ -1761,6 +1882,7 @@ impl Pane {
         }
         self.active_saved = None;
         self.active_tag = None;
+        self.active_recents = false;
         self.preview_cancel.store(true, Ordering::Relaxed);
         self.clear_preview(cx);
         self.preview_key = None;
@@ -1893,6 +2015,7 @@ impl Pane {
             CommandId::ShowOriginal => self.show_original(&ShowOriginal, window, cx),
             CommandId::ShowPackageContents => self.show_package_contents(&ShowPackageContents, window, cx),
             CommandId::MoveToTrash => self.move_to_trash(&MoveToTrash, window, cx),
+            CommandId::PutBack => self.put_back(&PutBack, window, cx),
             CommandId::DeletePermanently => self.delete_permanently(&DeletePermanently, window, cx),
             CommandId::Copy => self.copy_files(&CopyFiles, window, cx),
             CommandId::Cut => self.cut_files(&CutFiles, window, cx),
@@ -1979,8 +2102,22 @@ impl Pane {
             };
             folder.update(cx, |f, cx| f.set_sort_with_sizes(sort, sizes, cx));
         }
+        self.sync_wants_opened(cx);
         cx.notify();
         true
+    }
+
+    /// Date Last Opened is a column or the sort key: the folders read Spotlight's
+    /// last-opened dates (one query each), and stop when it no longer is.
+    fn wants_opened(&self) -> bool {
+        self.sort.key == SortKey::Opened || self.columns.iter().any(|c| c.id() == crow_core::OPENED_COLUMN)
+    }
+
+    fn sync_wants_opened(&mut self, cx: &mut Context<Self>) {
+        let wants = self.wants_opened();
+        for folder in &self.folders {
+            folder.update(cx, |folder, cx| folder.set_wants_opened(wants, cx));
+        }
     }
 
     /// The cloud-status service changed: repaint, and re-arm a blocked preview
@@ -2102,14 +2239,14 @@ impl Pane {
 
     /// Write a view change to `views.toml` as this folder's own setting.
     fn remember(&mut self, change: ViewChange, cx: &mut Context<Self>) {
-        let Some(dir) = self.location().as_folder().map(Path::to_path_buf) else { return };
+        let Some(dir) = self.folder().map(Path::to_path_buf) else { return };
         crate::ui::save_view_change(dir, change, cx);
     }
 
     /// Show this folder the way `views.toml` says, unless that was already done for
     /// this folder and this version of the file.
     pub fn apply_view(&mut self, cx: &mut Context<Self>) {
-        if self.location().as_folder().is_none() {
+        if self.folder().is_none() {
             return;
         }
         let ui = cx.global::<Ui>();
@@ -2151,6 +2288,7 @@ impl Pane {
             self.columns =
                 resolved.columns.0.iter().filter_map(|id| available.iter().find(|c| c.id() == id).cloned()).collect();
             self.table = default_table(&self.columns);
+            self.sync_wants_opened(cx);
         }
         // Columns are one browsing session: entering a folder may switch to column
         // view, but a views.toml reload while its columns are open (the parent's
@@ -2309,10 +2447,14 @@ impl Pane {
         let (hidden, sort) = (self.listing_shows_hidden(), self.sort);
         let icon_source = cx.global::<Ui>().views.resolve(&dir).icon_source.map(|(source, _)| source);
         let show_tree = self.mode == ViewMode::List || self.mode == ViewMode::Columns;
-        let folder = cx.new(|cx| Folder::new(dir, hidden, sort, auto_select, cx));
+        // The Trash's first column lists every volume's trash as one folder.
+        let extra = if self.folders.is_empty() && self.in_trash() { self.trash_extra.clone() } else { Vec::new() };
+        let folder = cx.new(|cx| Folder::merged(dir, extra, hidden, sort, auto_select, cx));
+        let wants_opened = self.wants_opened();
         folder.update(cx, |folder, cx| {
             folder.set_icon_source(icon_source);
             folder.set_show_tree(show_tree, cx);
+            folder.set_wants_opened(wants_opened, cx);
         });
         self.subscriptions
             .push(cx.subscribe(&folder, |this, folder, event, cx| this.on_folder_event(folder, event, cx)));
@@ -2385,6 +2527,11 @@ impl Pane {
             // The rows under the rectangle changed: indices from the old layout
             // must not select whatever moved into them.
             self.cancel_marquee(cx);
+        }
+        // The Trash's Original Location column and full/empty indicator follow its listing.
+        if k == 0 && self.in_trash() && matches!(event, FolderEvent::Loaded | FolderEvent::WatcherApplied { .. }) {
+            crate::trash::refresh_origins(cx);
+            crate::trash::refresh_fill(cx);
         }
         // A tag change on disk arrives as a change to the item: read its dots again.
         match event {
@@ -3023,6 +3170,9 @@ impl Pane {
             self.focused -= 1;
             leaving.update(cx, |f, cx| f.clear_selection(cx));
         } else {
+            if self.in_trash() {
+                return;
+            }
             let child = self.folders[0].read(cx).dir().to_path_buf();
             let Some(parent) = child.parent().map(Path::to_path_buf) else { return };
             self.drop_filter(cx);
@@ -3274,10 +3424,50 @@ impl Pane {
     }
 
     fn move_to_trash(&mut self, _: &MoveToTrash, _: &mut Window, cx: &mut Context<Self>) {
+        if self.in_trash() {
+            // The palette reaches here; the keys and menus put back instead.
+            crate::operations::message("Already in the Trash", false, cx);
+            return;
+        }
         let paths = self.selected_paths(cx);
         if !paths.is_empty() {
             self.space_note_removed(&paths);
             cx.emit(PaneEvent::Run(Request::Trash { paths: paths.into() }));
+        }
+    }
+
+    /// The selection's Put Back items, or the first selected item whose original
+    /// location the Trash doesn't record (an item inside a trashed folder has none).
+    pub fn put_back_items(&self, cx: &App) -> Result<Vec<crow_fs::ops::PutBackItem>, PathBuf> {
+        self.selected_paths(cx)
+            .into_iter()
+            .map(|trashed| match crate::trash::TrashOrigins::original(cx, &trashed) {
+                Some(original) => Ok(crow_fs::ops::PutBackItem { trashed, original }),
+                None => Err(trashed),
+            })
+            .collect()
+    }
+
+    /// ⌘⌫ in the Trash: every selected item back where it came from, or nothing
+    /// when one of them has no known origin (the status line names it).
+    fn put_back(&mut self, _: &PutBack, _: &mut Window, cx: &mut Context<Self>) {
+        if !self.in_trash() {
+            crate::operations::message("Put Back works on items in the Trash", false, cx);
+            return;
+        }
+        match self.put_back_items(cx) {
+            Ok(items) if items.is_empty() => crate::operations::message("Select the items to put back", false, cx),
+            Ok(items) => {
+                cx.emit(PaneEvent::Run(Request::PutBack { items: items.into(), recreate_folders: false }));
+            }
+            Err(unknown) => {
+                let name = unknown.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+                crate::operations::message(
+                    format!("Crow doesn't know where “{}” came from", crate::style::display_text(&name)),
+                    false,
+                    cx,
+                );
+            }
         }
     }
 
@@ -3499,11 +3689,11 @@ impl Pane {
                         f.select_only(ix, cx);
                     }
                 });
-                MenuKind::Items
+                if self.in_trash() { MenuKind::TrashItems } else { MenuKind::Items }
             }
             None => {
                 self.with_focused(cx, |f, cx| f.clear_selection(cx));
-                MenuKind::Folder
+                if self.in_trash() { MenuKind::TrashFolder } else { MenuKind::Folder }
             }
         };
         self.load_preview(cx);
@@ -3531,6 +3721,7 @@ impl Pane {
             has_link: folder.cursor_entry().is_some_and(|entry| entry.is_alias || entry.is_symlink),
             has_package: folder.cursor_entry().is_some_and(Entry::is_package),
             can_open_with: self.open_with_targets(cx).is_some(),
+            can_put_back: self.in_trash() && self.put_back_items(cx).is_ok_and(|items| !items.is_empty()),
             ..self.folder_menu_state(true, cx)
         }
     }
@@ -4152,6 +4343,13 @@ impl Pane {
         window.dispatch_action(crate::context_menu::command(id).action.boxed_clone(), cx);
     }
 
+    /// The list header's column titles after Name, as drawn.
+    #[cfg(test)]
+    pub fn column_titles(&self) -> Vec<String> {
+        let in_trash = self.in_trash();
+        self.columns.iter().map(|c| crate::trash::column_title(c.as_ref(), in_trash).to_owned()).collect()
+    }
+
     #[cfg(test)]
     pub fn context_menu(&self) -> Option<MenuKind> {
         self.context_menu
@@ -4370,6 +4568,9 @@ impl Pane {
             return None;
         }
         let target = self.drop_target_at(pointer, dragged, cx)?;
+        if self.in_trash() {
+            return Some(crate::drag_drop::DropHit::trash(crate::drag_drop::DropSurface::Pane));
+        }
         let generation = self.drop_generation(target.column, cx);
         let spring = target.folder != self.current_dir(cx);
         Some(crate::drag_drop::DropHit::folder(target.folder, generation, spring))
@@ -4394,7 +4595,7 @@ impl Pane {
     fn drop_target_at<'a>(
         &self,
         pointer: Point<Pixels>,
-        dragged: impl Iterator<Item = &'a Path>,
+        mut dragged: impl Iterator<Item = &'a Path>,
         cx: &gpui::App,
     ) -> Option<DropTarget> {
         let target = match self.mode {
@@ -4468,6 +4669,14 @@ impl Pane {
                 }
             }
         };
+        if self.in_trash() {
+            let trash_dir = self.folders.first()?.read(cx).dir().to_path_buf();
+            return dragged.any(crate::trash::outside_trash(cx)).then_some(DropTarget {
+                folder: trash_dir,
+                column: 0,
+                rows: None,
+            });
+        }
         crate::operations::drop_would_act(dragged, &target.folder).then_some(target)
     }
 
@@ -4806,11 +5015,14 @@ impl Pane {
         let selection_bg = if active { active_selection(theme) } else { inactive_selection(theme) };
         let size = |entry: &Entry| size_snapshot.get(&entry.path).copied();
         let waiting = |entry: &Entry| size_waiting.contains(&entry.path);
+        let origins = self.in_trash().then(|| crate::trash::origin_labels(cx));
+        let origin = |entry: &Entry| origins.as_ref().and_then(|labels| labels(entry));
         let column_cx = ColumnContext {
             kind: &kind,
             time: &format_time,
             size: &size,
             size_waiting: &waiting,
+            origin: &origin,
             plugin_value: Some(&plugin_value),
             plugin_version: Some(&plugin_version),
         };
@@ -5747,7 +5959,12 @@ impl Pane {
         let border = color(theme.role("border"));
         // (title, sort key, alignment) for the name column and each shown column.
         let mut specs = vec![("Name".to_owned(), Some(SortKey::Name), Align::Left)];
-        specs.extend(self.columns.iter().map(|c| (c.title().to_owned(), c.sort_key(), c.align())));
+        let in_trash = self.in_trash();
+        specs.extend(
+            self.columns
+                .iter()
+                .map(|c| (crate::trash::column_title(c.as_ref(), in_trash).to_owned(), c.sort_key(), c.align())),
+        );
         let mut header = div()
             .id("table-header")
             .role(Role::Group)
@@ -6750,11 +6967,41 @@ impl Pane {
         }
     }
 
+    /// The Trash's strip above its items: Empty Trash…, off while the Trash is empty.
+    /// Always drawn in the Trash, so the rows never move when it fills or empties.
+    fn render_trash_band(&self, cx: &App) -> AnyElement {
+        let ui = cx.global::<Ui>();
+        let theme = ui.theme.clone();
+        let enabled = ui.trash_full != Some(false);
+        let button = crate::chrome::sheet_button("empty-trash", "Empty Trash…", false, &theme)
+            .text_size(px(12.))
+            .aria_disabled(!enabled)
+            .when(!enabled, |button| button.opacity(0.45))
+            .when(enabled, |button| {
+                button.cursor_pointer().on_click(|_, window, cx| {
+                    window.dispatch_action(Box::new(crate::actions::EmptyTrash), cx);
+                })
+            });
+        div()
+            .id("trash-band")
+            .debug_selector(|| "trash-band".into())
+            .flex_none()
+            .flex()
+            .justify_end()
+            .items_center()
+            .px_2()
+            .py_1()
+            .border_b_1()
+            .border_color(color(theme.role("border")))
+            .child(button)
+            .into_any_element()
+    }
+
     /// The in-pane state for a folder macOS will not list, shared by every view
     /// mode. Offers Retry, and Full Disk Access when privacy protection is the cause.
     fn render_unreadable(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         use crate::folder::FolderErrorKind;
-        if self.active_saved.is_some() || self.active_tag.is_some() {
+        if self.active_saved.is_some() || self.active_tag.is_some() || self.active_recents {
             return None;
         }
         let root = self.folders.first()?.clone();
@@ -6808,7 +7055,11 @@ impl Pane {
                 .id("folder-unreadable")
                 .debug_selector(|| "folder-unreadable".into())
                 .role(Role::Group)
-                .aria_label("You don't have permission to view this folder.")
+                .aria_label(if self.in_trash() {
+                    crate::trash::denied_message(&[])
+                } else {
+                    "You don't have permission to view this folder.".to_owned()
+                })
                 .track_focus(&self.focus)
                 .size_full()
                 .flex()
@@ -6819,7 +7070,12 @@ impl Pane {
                 .bg(color(theme.role("bg")))
                 .text_color(color(theme.role("fg-muted")))
                 .child(glyph(Glyph::Lock, 28., "fg-muted", &theme))
-                .child("You don't have permission to view this folder.")
+                .child(if self.in_trash() {
+                    // Q4: the Trash needs Full Disk Access; say so as Empty Trash does.
+                    crate::trash::denied_message(&[])
+                } else {
+                    "You don't have permission to view this folder.".to_owned()
+                })
                 .child(div().flex().gap_2().child(retry).children(access))
                 .into_any_element(),
         )
@@ -6886,7 +7142,7 @@ impl Render for Pane {
         } else {
             None
         };
-        self.drop_target = if cx.has_active_drag() {
+        self.drop_target = if cx.has_active_drag() && (!self.in_trash() || crate::trash::accepts_drag(window, cx)) {
             self.drop_target_at(window.mouse_position(), crate::drag_drop::active_paths(cx), cx)
         } else {
             None
@@ -6970,6 +7226,11 @@ impl Render for Pane {
         }
         if filtering {
             context.push_str(" Filtered");
+        }
+        // ⌘⌫ puts back here (Finder's key in the Trash).
+        let in_trash = self.in_trash();
+        if in_trash {
+            context.push_str(" Trash");
         }
         let body = match self.mode {
             ViewMode::List if self.space.is_some() => self.render_space(window, cx),
@@ -7145,8 +7406,15 @@ impl Render for Pane {
                     .on_action(cx.listener(Self::enter_row))
                     .on_action(cx.listener(Self::rename))
                     .on_action(cx.listener(Self::quick_look))
-                    .on_action(cx.listener(Self::new_folder))
-                    .on_action(cx.listener(Self::new_file))
+                    // Nothing new is made in the Trash: the menu bar shows these off there.
+                    .when(!in_trash, |list| {
+                        list.on_action(cx.listener(Self::new_folder))
+                            .on_action(cx.listener(Self::new_file))
+                            .on_action(cx.listener(Self::paste_files))
+                            .on_action(cx.listener(Self::paste_move_files))
+                            .on_action(cx.listener(Self::move_to_trash))
+                    })
+                    .when(in_trash, |list| list.on_action(cx.listener(Self::put_back)))
                     .on_action(cx.listener(Self::duplicate))
                     .on_action(cx.listener(Self::compress))
                     .on_action(cx.listener(Self::edit_tags))
@@ -7154,12 +7422,9 @@ impl Render for Pane {
                     .on_action(cx.listener(Self::make_symlink))
                     .on_action(cx.listener(Self::show_original))
                     .when(has_package, |list| list.on_action(cx.listener(Self::show_package_contents)))
-                    .on_action(cx.listener(Self::move_to_trash))
                     .on_action(cx.listener(Self::delete_permanently))
                     .on_action(cx.listener(Self::copy_files))
                     .on_action(cx.listener(Self::cut_files))
-                    .on_action(cx.listener(Self::paste_files))
-                    .on_action(cx.listener(Self::paste_move_files))
                     .on_action(cx.listener(Self::copy_path))
                     .on_action(cx.listener(Self::share))
                     .on_action(cx.listener(Self::open_with))
@@ -7202,6 +7467,7 @@ impl Render for Pane {
             .w_full()
             // Wider-than-pane tables are clipped for now; horizontal scrolling comes with view settings.
             .overflow_hidden()
+            .when(in_trash, |pane| pane.child(self.render_trash_band(cx)))
             .child(body);
         // The list crossfades after a hidden-files toggle (Low and Full alike: opacity only).
         let list = match self

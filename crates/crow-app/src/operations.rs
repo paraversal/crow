@@ -157,6 +157,16 @@ pub struct Origin {
 }
 
 impl Origin {
+    /// Run `f` in the origin window, wherever its tab is now. False when the
+    /// window has closed.
+    fn with_window(
+        &self,
+        cx: &mut App,
+        f: impl FnOnce(&mut CrowWindow, &mut gpui::Window, &mut gpui::Context<CrowWindow>),
+    ) -> bool {
+        self.window.update(cx, |this, window, cx| f(this, window, cx)).is_ok()
+    }
+
     /// Run `f` in the origin window only while its tab still shows the folder it
     /// showed when the request was submitted.
     fn with_current(
@@ -326,6 +336,10 @@ impl Places {
             | R::MakeSymlink { paths }
             | R::SetTags { paths, .. } => (parents(&mut paths.iter()), None),
             R::Copy { paths, into } | R::Move { paths, into } => (parents(&mut paths.iter()), Some(into.clone())),
+            // The Trash folders and the folders the items go back to.
+            R::PutBack { items, .. } => {
+                (parents(&mut items.iter().flat_map(|item| [&item.trashed, &item.original])), None)
+            }
         };
         Self { from, into }
     }
@@ -648,6 +662,9 @@ fn plan_paths(plan: &Plan) -> Vec<&Path> {
         Request::Copy { paths, into } | Request::Move { paths, into } => {
             paths.iter().map(PathBuf::as_path).chain(std::iter::once(into.as_path())).collect()
         }
+        Request::PutBack { items, .. } => {
+            items.iter().flat_map(|item| [item.trashed.as_path(), item.original.as_path()]).collect()
+        }
     };
     for item in &plan.items {
         out.extend(item.source.iter().map(PathBuf::as_path));
@@ -781,6 +798,24 @@ fn finish_plan(id: RequestId, planned: Result<Plan, ops::OpError>, cx: &mut App)
         return;
     }
     match planned {
+        // Put Back found an original folder gone: ask whether to recreate it (Q9)
+        // rather than fail. Nothing ran, so nothing is logged.
+        Err(ops::OpError::FolderGone(folder))
+            if matches!(&active.request, ops::Request::PutBack { recreate_folders: false, .. }) =>
+        {
+            let Some(mut active) = cx.global_mut::<Operations>().active.take_if(|active| active.id == id) else {
+                return;
+            };
+            let ops::Request::PutBack { items, .. } = active.request.clone() else { return };
+            let asked = active.origin.take().is_some_and(|origin| {
+                origin.with_window(cx, |this, window, cx| this.ask_recreate_folder(folder.clone(), items, window, cx))
+            });
+            if !asked {
+                message(ops::OpError::FolderGone(folder).to_string(), true, cx);
+            }
+            start_next(cx);
+            cx.refresh_windows();
+        }
         Err(error) => {
             let label = cx.global::<Operations>().active.as_ref().map_or_else(String::new, |a| a.label.clone());
             let cancelled =

@@ -15,6 +15,8 @@ use crate::ui::Ui;
 pub enum KeyScope {
     Window,
     List,
+    /// List view inside the Trash (`FileList && Trash`, where ⌘⌫ is Put Back).
+    Trash,
     Columns,
     ListFiltered,
     ColumnsFiltered,
@@ -42,6 +44,7 @@ pub fn context_stack(scope: KeyScope, layer: KeymapLayer) -> Vec<KeyContext> {
     match scope {
         KeyScope::Window => vec![context("Crow")],
         KeyScope::List => vec![context("Crow"), context(if vim { "FileList vim" } else { "FileList" })],
+        KeyScope::Trash => vec![context("Crow"), context(if vim { "FileList Trash vim" } else { "FileList Trash" })],
         KeyScope::Columns => {
             vec![context("Crow"), context(if vim { "FileList ColumnView vim" } else { "FileList ColumnView" })]
         }
@@ -419,6 +422,7 @@ mod tests {
                 (CommandId::GoBack, "⌘["),
                 (CommandId::GoForward, "⌘]"),
                 (CommandId::GoToFolder, "⇧⌘G"),
+                (CommandId::GoToRecents, "⇧⌘F"),
                 (CommandId::EditPath, "⌘L"),
                 (CommandId::ViewAsIcons, "⌘1"),
                 (CommandId::ViewAsList, "⌘2"),
@@ -511,11 +515,14 @@ mod tests {
                 CommandId::ShowPackageContents,
                 CommandId::Share,
                 CommandId::OpenWith,
+                CommandId::GoToTrash,
+                // ⌘⌫ only inside the Trash (`FileList && Trash`), which no scope here stands for.
+                CommandId::PutBack,
             ] {
                 let command = COMMANDS.iter().find(|c| c.id == id).unwrap();
                 assert_eq!(text(command.action, command.scope, cx), None, "{id:?} has no binding");
             }
-            assert_eq!(COMMANDS.len(), expected.len() + 37, "every command is in the table");
+            assert_eq!(COMMANDS.len(), expected.len() + 39, "every command is in the table");
         });
     }
 }

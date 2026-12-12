@@ -132,6 +132,7 @@ mod tests {
             modified: None,
             created: None,
             added: None,
+            opened: None,
         };
         let sort = Sort::default();
         let entries = vec![entry("b", 1), entry("d", 1), entry("f", 1)];

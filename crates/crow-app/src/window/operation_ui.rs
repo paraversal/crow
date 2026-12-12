@@ -442,6 +442,25 @@ impl CrowWindow {
         .detach();
     }
 
+    /// Put Back's planning found `folder` gone (Q9): ask before making it again.
+    pub(crate) fn ask_recreate_folder(
+        &mut self,
+        folder: PathBuf,
+        items: Arc<[crow_fs::ops::PutBackItem]>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.overlay_open() {
+            operations::message(crow_fs::ops::OpError::FolderGone(folder).to_string(), true, cx);
+            return;
+        }
+        let focus = cx.focus_handle();
+        window.focus(&focus, cx);
+        let buttons = (0..2).map(|_| cx.focus_handle()).collect();
+        self.sheet = Some(Sheet::RecreateFolder { folder, items, focus, buttons });
+        cx.notify();
+    }
+
     pub(super) fn confirm_sheet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if matches!(self.sheet, Some(Sheet::BatchRename(_))) {
             self.submit_batch_rename(window, cx);
@@ -468,6 +487,11 @@ impl CrowWindow {
                 let (folders, finder) = (folders.clone(), *finder);
                 retire!(self, cx, sheet);
                 self.run_empty_trash(folders, finder, cx);
+            }
+            Some(Sheet::RecreateFolder { items, .. }) => {
+                let items = items.clone();
+                retire!(self, cx, sheet);
+                operations::enqueue(Request::PutBack { items, recreate_folders: true }, self.origin(window, cx), cx);
             }
             Some(Sheet::StopOperation { intent, .. }) => {
                 let intent = *intent;
@@ -552,6 +576,33 @@ impl CrowWindow {
                 .when(focused, |button| button.shadow(cursor_ring(&theme)))
         };
         let (title, body): (String, gpui::AnyElement) = match sheet {
+            Sheet::RecreateFolder { folder, buttons, .. } => {
+                let name = folder.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+                let home = cx.global::<Ui>().home.clone();
+                (
+                    format!("Recreate “{}”?", crate::style::display_text(&name)),
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_3()
+                        .child(div().text_color(color(muted)).child(crate::style::display_path(folder, &home)))
+                        .child(
+                            div()
+                                .flex()
+                                .justify_end()
+                                .gap_2()
+                                .child(
+                                    button("sheet-cancel", "Cancel".into(), false, Some(&buttons[0]))
+                                        .on_click(cx.listener(|this, _, window, cx| this.close_sheet(window, cx))),
+                                )
+                                .child(
+                                    button("sheet-confirm", "Recreate".into(), true, Some(&buttons[1]))
+                                        .on_click(cx.listener(|this, _, window, cx| this.confirm_sheet(window, cx))),
+                                ),
+                        )
+                        .into_any_element(),
+                )
+            }
             Sheet::ConfirmDelete { paths, buttons, .. } => {
                 let what = match &paths[..] {
                     [one] => {

@@ -116,6 +116,12 @@ actions!(
         DeletePermanently,
         /// ⌘⇧⌫: ask, then permanently empty every Trash folder.
         EmptyTrash,
+        /// In the Trash: move the selection back to where it came from (⌘⌫ there).
+        PutBack,
+        /// Go ▸ Trash: show every volume's Trash as one folder.
+        GoToTrash,
+        /// Go ▸ Recents (⇧⌘F): the documents you opened, newest first.
+        GoToRecents,
         CopyFiles,
         CutFiles,
         PasteFiles,
@@ -309,6 +315,8 @@ pub fn finder_keymap() -> Vec<KeyBinding> {
         KeyBinding::new("cmd-backspace", MoveToTrash, Some(LIST)),
         KeyBinding::new("cmd-alt-backspace", DeletePermanently, Some(LIST)),
         KeyBinding::new("cmd-shift-backspace", EmptyTrash, Some("Crow")),
+        // Finder's key in the Trash: ⌘⌫ puts the selection back (after Move to Trash, so it wins there).
+        KeyBinding::new("cmd-backspace", PutBack, Some("FileList && Trash && !Filter")),
         KeyBinding::new("cmd-c", CopyFiles, Some(LIST)),
         KeyBinding::new("cmd-x", CutFiles, Some(LIST)),
         KeyBinding::new("cmd-v", PasteFiles, Some(LIST)),
@@ -358,6 +366,7 @@ pub fn finder_keymap() -> Vec<KeyBinding> {
         KeyBinding::new("cmd-[", GoBack, Some("Crow")),
         KeyBinding::new("cmd-]", GoForward, Some("Crow")),
         KeyBinding::new("cmd-shift-g", GoToFolder, Some("Crow")),
+        KeyBinding::new("cmd-shift-f", GoToRecents, Some("Crow")),
         KeyBinding::new("cmd-l", EditPath, Some("Crow")),
         KeyBinding::new("cmd-t", NewTab, Some("Crow")),
         KeyBinding::new("cmd-w", CloseTab, Some("Crow")),
@@ -442,6 +451,7 @@ pub fn finder_keymap() -> Vec<KeyBinding> {
         KeyBinding::new("cmd-[", NoAction {}, Some("Sheet")),
         KeyBinding::new("cmd-]", NoAction {}, Some("Sheet")),
         KeyBinding::new("cmd-shift-g", NoAction {}, Some("Sheet")),
+        KeyBinding::new("cmd-shift-f", NoAction {}, Some("Sheet")),
         KeyBinding::new("cmd-l", NoAction {}, Some("Sheet")),
         KeyBinding::new("cmd-t", NoAction {}, Some("Sheet")),
         KeyBinding::new("cmd-w", NoAction {}, Some("Sheet")),

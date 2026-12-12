@@ -16,6 +16,10 @@ pub enum MenuKind {
     Items,
     /// Empty space: the folder shown.
     Folder,
+    /// A row in the Trash: Finder's Trash menu, Put Back first.
+    TrashItems,
+    /// Empty space in the Trash.
+    TrashFolder,
 }
 
 /// One line of a menu: a command, or a separator (`None`).
@@ -74,10 +78,31 @@ const FOLDER: &[Slot] = &[
     Some(CommandId::ShowSpaceUsed),
 ];
 
+const TRASH_ITEMS: &[Slot] = &[
+    Some(CommandId::Open),
+    Some(CommandId::QuickLook),
+    Some(CommandId::ShowInfo),
+    None,
+    Some(CommandId::PutBack),
+    None,
+    Some(CommandId::Copy),
+    Some(CommandId::CopyPath),
+    Some(CommandId::ShowInFinder),
+    None,
+    Some(CommandId::DeletePermanently),
+    None,
+    Some(CommandId::EmptyTrash),
+];
+
+const TRASH_FOLDER: &[Slot] =
+    &[Some(CommandId::EmptyTrash), None, Some(CommandId::CopyPath), Some(CommandId::ShowInFinder)];
+
 pub fn slots(kind: MenuKind) -> &'static [Slot] {
     match kind {
         MenuKind::Items => ITEMS,
         MenuKind::Folder => FOLDER,
+        MenuKind::TrashItems => TRASH_ITEMS,
+        MenuKind::TrashFolder => TRASH_FOLDER,
     }
 }
 
@@ -151,6 +176,8 @@ pub struct MenuState {
     pub has_package: bool,
     /// The selection can be opened in an app (Open With ▸).
     pub can_open_with: bool,
+    /// In the Trash: every selected item has a known original location.
+    pub can_put_back: bool,
 }
 
 impl MenuState {
@@ -185,6 +212,7 @@ pub fn enabled(id: CommandId, state: MenuState) -> bool {
         CommandId::RemoveDownload => state.can_remove_download,
         CommandId::KeepDownloaded => state.can_keep,
         CommandId::Share => state.selected >= 1,
+        CommandId::PutBack => state.can_put_back,
         CommandId::Compress | CommandId::MakeAlias | CommandId::MakeSymlink => state.selected >= 1 && !state.read_only,
         _ => true,
     }
@@ -231,9 +259,10 @@ pub fn entries(
                     CommandId::Compress if !selection.is_empty() => compress_title(selection),
                     _ => title(command).to_owned(),
                 };
+                let key_scope = if *id == CommandId::PutBack { KeyScope::Trash } else { scope };
                 ContextMenuEntry::Item {
                     title,
-                    shortcut: shortcut(command, scope, cx),
+                    shortcut: shortcut(command, key_scope, cx),
                     enabled: enabled(*id, state),
                     checked: *id == CommandId::KeepDownloaded && state.kept,
                 }
@@ -291,6 +320,10 @@ pub fn open_with_lines(apps: &crow_macos::OpenWithApps) -> Vec<SubmenuLine> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SidebarMenuKind {
     Favorite,
+    /// A built-in place favorite (`Recents`): no folder path, so no Copy Path or Show in Finder.
+    Place,
+    /// The Trash place favorite: adds Empty Trash….
+    TrashPlace,
     Recent,
     /// The iCloud Drive row.
     ICloud,
@@ -311,6 +344,28 @@ const SIDEBAR_FAVORITE: &[TitledSlot] = &[
     None,
     Some((CommandId::CopyPath, None)),
     Some((CommandId::ShowInFinder, None)),
+    None,
+    Some((CommandId::MoveFavoriteUp, Some("Move Up"))),
+    Some((CommandId::MoveFavoriteDown, Some("Move Down"))),
+    None,
+    Some((CommandId::RemoveFromSidebar, None)),
+];
+
+const SIDEBAR_PLACE: &[TitledSlot] = &[
+    Some((CommandId::Open, None)),
+    Some((CommandId::NewTab, Some("Open in New Tab"))),
+    None,
+    Some((CommandId::MoveFavoriteUp, Some("Move Up"))),
+    Some((CommandId::MoveFavoriteDown, Some("Move Down"))),
+    None,
+    Some((CommandId::RemoveFromSidebar, None)),
+];
+
+const SIDEBAR_TRASH_PLACE: &[TitledSlot] = &[
+    Some((CommandId::Open, None)),
+    Some((CommandId::NewTab, Some("Open in New Tab"))),
+    None,
+    Some((CommandId::EmptyTrash, None)),
     None,
     Some((CommandId::MoveFavoriteUp, Some("Move Up"))),
     Some((CommandId::MoveFavoriteDown, Some("Move Down"))),
@@ -372,6 +427,8 @@ const SIDEBAR_PROJECT: &[TitledSlot] = &[
 pub fn sidebar_slots(kind: SidebarMenuKind) -> &'static [TitledSlot] {
     match kind {
         SidebarMenuKind::Favorite => SIDEBAR_FAVORITE,
+        SidebarMenuKind::Place => SIDEBAR_PLACE,
+        SidebarMenuKind::TrashPlace => SIDEBAR_TRASH_PLACE,
         SidebarMenuKind::Recent => SIDEBAR_RECENT,
         SidebarMenuKind::ICloud => SIDEBAR_ICLOUD,
         SidebarMenuKind::Volume => SIDEBAR_VOLUME,
@@ -389,6 +446,8 @@ pub struct SidebarMenuState {
     pub ejectable: bool,
     /// The row sits under a configured Projects root that can be removed.
     pub removable_root: bool,
+    /// The Trash is positively known to be empty.
+    pub trash_empty: bool,
 }
 
 pub fn sidebar_enabled(id: CommandId, state: SidebarMenuState) -> bool {
@@ -397,6 +456,7 @@ pub fn sidebar_enabled(id: CommandId, state: SidebarMenuState) -> bool {
         CommandId::MoveFavoriteDown => state.can_move_down,
         CommandId::Eject => state.ejectable,
         CommandId::RemoveProjectRoot => state.removable_root,
+        CommandId::EmptyTrash => !state.trash_empty,
         _ => true,
     }
 }
@@ -611,7 +671,7 @@ mod tests {
 
     #[test]
     fn every_slot_is_a_registered_command_without_doubled_separators() {
-        for kind in [MenuKind::Items, MenuKind::Folder] {
+        for kind in [MenuKind::Items, MenuKind::Folder, MenuKind::TrashItems, MenuKind::TrashFolder] {
             let slots = slots(kind);
             assert!(slots.first().is_some_and(Option::is_some) && slots.last().is_some_and(Option::is_some));
             assert!(!slots.windows(2).any(|pair| pair[0].is_none() && pair[1].is_none()));
@@ -657,9 +717,17 @@ mod tests {
 
     #[test]
     fn sidebar_menus_are_registered_commands_without_doubled_separators() {
-        for kind in
-            [SidebarMenuKind::Favorite, SidebarMenuKind::Recent, SidebarMenuKind::ICloud, SidebarMenuKind::Volume]
-        {
+        for kind in [
+            SidebarMenuKind::Favorite,
+            SidebarMenuKind::Place,
+            SidebarMenuKind::TrashPlace,
+            SidebarMenuKind::Recent,
+            SidebarMenuKind::ICloud,
+            SidebarMenuKind::Volume,
+            SidebarMenuKind::Plugin,
+            SidebarMenuKind::SavedQuery,
+            SidebarMenuKind::Project,
+        ] {
             let slots = sidebar_slots(kind);
             assert!(slots.first().is_some_and(Option::is_some) && slots.last().is_some_and(Option::is_some));
             assert!(!slots.windows(2).any(|pair| pair[0].is_none() && pair[1].is_none()));

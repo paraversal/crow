@@ -5200,6 +5200,8 @@ fn every_list_menu_command_has_a_handler_in_the_list(cx: &mut TestAppContext) {
                     | CommandId::RemoveDownload
                     | CommandId::KeepDownloaded
                     | CommandId::ShowPackageContents
+                    // Only in the Trash (tested there).
+                    | CommandId::PutBack
             )
         })
         .filter(|command| !action_available(command.action, &mut cx))
@@ -17843,6 +17845,7 @@ fn a_watcher_batch_prunes_only_the_paths_it_removed(cx: &mut TestAppContext) {
                 modified: None,
                 created: None,
                 added: None,
+                opened: None,
             })
             .collect()
     };
@@ -17896,6 +17899,7 @@ fn selection_totals_follow_every_selection_change(cx: &mut TestAppContext) {
         modified: None,
         created: None,
         added: None,
+        opened: None,
     };
     let entries =
         vec![entry("a.txt", 10, false), entry("b.txt", 20, false), entry("dir", 0, true), entry("c.txt", 30, false)];
@@ -17974,6 +17978,7 @@ fn a_removed_selected_row_does_not_keep_the_cursor(cx: &mut TestAppContext) {
         modified: None,
         created: None,
         added: None,
+        opened: None,
     };
     let entries = vec![entry("a.txt"), entry("b.txt")];
     cx.update(|cx| folder.update(cx, |folder, cx| folder.replace_entries_for_test(entries.clone(), None, cx)));
@@ -18020,6 +18025,7 @@ fn synthetic_folder(
             modified: None,
             created: None,
             added: None,
+            opened: None,
         })
         .collect();
     cx.update(|cx| folder.update(cx, |folder, cx| folder.replace_entries_for_test(entries.clone(), None, cx)));
@@ -18345,6 +18351,7 @@ fn a_large_select_when_present_avoids_quadratic_apply(cx: &mut TestAppContext) {
                     modified: None,
                     created: None,
                     added: None,
+                    opened: None,
                 }
             })
             .collect();
@@ -18774,6 +18781,7 @@ fn tag_destination_searches_spotlight_and_survives_history(cx: &mut TestAppConte
         is_package: false,
         modified: None,
         size: 0,
+        last_used: None,
     };
     cx.update(|_, cx| {
         crate::effects::recording(cx).expect("recording effects").set_spotlight_hits(vec![vec![hit.clone()]])
@@ -18802,8 +18810,7 @@ fn tag_destination_searches_spotlight_and_survives_history(cx: &mut TestAppConte
     );
 
     // A batch from an older folder/title or spec cannot change this snapshot.
-    let stale =
-        crow_macos::SpotlightHit { path: root.join("alpha"), is_dir: true, is_package: false, modified: None, size: 0 };
+    let stale = crow_macos::SpotlightHit { path: root.join("alpha"), is_dir: true, ..Default::default() };
     session.update(&mut cx, |search, cx| search.inject_stale_spotlight_for_test(vec![stale], cx));
     assert_eq!(session.read_with(&cx, |search, _| search.result_paths()), [root.join("notes.txt")]);
 
@@ -18869,6 +18876,7 @@ fn saved_query_tags_and_text_use_one_spotlight_expression(cx: &mut TestAppContex
         is_package: false,
         modified: None,
         size: 0,
+        last_used: None,
     };
     cx.update(|_, cx| crate::effects::recording(cx).expect("recording effects").set_spotlight_hits(vec![vec![hit]]));
     cx.simulate_keystrokes("tab down down enter");
@@ -20231,6 +20239,7 @@ fn spotlight_reports(cx: &mut VisualTestContext, paths: &[PathBuf]) {
             is_package: false,
             modified: None,
             size: 0,
+            last_used: None,
         })
         .collect();
     cx.update(|_, cx| crate::effects::recording(cx).expect("recording effects").set_spotlight_hits(vec![hits]));
@@ -24174,4 +24183,546 @@ fn tags_sheet_moves_with_vim_keys_and_tab_reaches_cancel(cx: &mut TestAppContext
     settle(&view, &mut cx);
     assert!(view.read_with(&cx, |w, _| w.tag_editor_lines()).is_none(), "closed");
     assert_eq!(disk_tags(&root.join("notes.txt")), []);
+}
+
+// ----- M12 B1: the Trash as a place, Put Back -----
+
+/// A window on `root` whose home is `root` and whose Trash is `root/.Trash`, so the
+/// Trash view, Move to Trash and Put Back stay inside the fixture.
+fn open_with_trash(cx: &mut TestAppContext, root: &Path) -> (Entity<CrowWindow>, VisualTestContext) {
+    let trash = root.join(".Trash");
+    std::fs::create_dir_all(&trash).expect("create the fixture Trash");
+    let home = root.to_path_buf();
+    open_with_before(cx, root, Default::default(), move |cx| {
+        let ui = cx.global_mut::<Ui>();
+        ui.views = crow_core::Views::parse(crow_core::DEFAULT_VIEWS, &home).expect("default views");
+        ui.home = home;
+        crate::operations::init(cx, Arc::new(crate::operations::FolderTrash(trash)));
+    })
+}
+
+fn sorted_names(view: &Entity<CrowWindow>, cx: &VisualTestContext) -> Vec<String> {
+    let mut names: Vec<String> = rows(view, cx).into_iter().map(|(name, _)| name).collect();
+    names.sort();
+    names
+}
+
+fn status(cx: &VisualTestContext) -> Option<String> {
+    cx.read(|cx| cx.global::<Operations>().message.clone().map(|(text, _)| text.to_string()))
+}
+
+/// Open the Trash the way Go ▸ Trash does, then wait for its listing and origins.
+fn go_to_trash(view: &Entity<CrowWindow>, cx: &mut VisualTestContext) {
+    cx.dispatch_action(crate::actions::GoToTrash);
+    settle(view, cx);
+    wait_until(cx, "the Trash's origins", |cx| cx.read(|cx| cx.try_global::<crate::trash::TrashOrigins>().is_some()));
+    settle(view, cx);
+    // Like any folder, the Trash opens with nothing selected; the tests start on its first row.
+    pane(view, cx).update(cx, |pane, cx| pane.select_first_for_test(cx));
+    settle(view, cx);
+}
+
+#[gpui::test]
+fn the_sidebar_trash_row_opens_every_volumes_trash_as_one_folder(cx: &mut TestAppContext) {
+    let root = fixture("trash-place");
+    let (view, mut cx) = open_with_trash(cx, &root);
+    std::fs::write(root.join(".Trash/a.txt"), "a").unwrap();
+    // A mounted volume's own Trash merges in.
+    let uid = unsafe { libc::getuid() };
+    let volume = root.join("Volume");
+    std::fs::create_dir_all(volume.join(".Trashes").join(uid.to_string())).unwrap();
+    std::fs::write(volume.join(".Trashes").join(uid.to_string()).join("b.txt"), "b").unwrap();
+    cx.update(|_, cx| {
+        cx.global_mut::<Ui>().volumes = vec![crow_macos::Volume {
+            name: "Volume".into(),
+            path: volume.clone(),
+            total_bytes: 0,
+            free_bytes: 0,
+            ejectable: true,
+            read_only: false,
+        }];
+    });
+    let sidebar = view.read_with(&cx, |w, _| w.sidebar.clone());
+    let index = sidebar
+        .read_with(&cx, |sidebar, cx| sidebar.index_of_location(&Location::Trash, cx))
+        .expect("the default sidebar has a Trash row");
+    cx.simulate_keystrokes("tab");
+    sidebar.update(&mut cx, |sidebar, cx| sidebar.set_cursor_for_test(index, cx));
+    cx.simulate_keystrokes("enter");
+    settle(&view, &mut cx);
+    let pane = pane(&view, &cx);
+    assert!(pane.read_with(&cx, |pane, _| pane.in_trash()), "the row opens the Trash");
+    assert_eq!(sorted_names(&view, &cx), ["a.txt", "b.txt"], "the home Trash and the volume's, merged");
+    assert_eq!(
+        pane.read_with(&cx, |pane, _| pane.column_titles()),
+        ["Date Trashed", "Original Location", "Size", "Kind"],
+        "Date Added reads Date Trashed, and Original Location is shown"
+    );
+    assert_eq!(view.read_with(&cx, |w, cx| w.location_name(&Location::Trash, cx)), "Trash");
+    assert_eq!(view.read_with(&cx, |w, cx| w.window_title(cx)), "Trash", "toolbar shows Trash, not .Trash");
+    // Back leaves it like any folder.
+    cx.dispatch_action(GoBack);
+    settle(&view, &mut cx);
+    assert!(!pane.read_with(&cx, |pane, _| pane.in_trash()));
+    assert_eq!(dir(&view, &cx), root.to_path_buf());
+}
+
+#[gpui::test]
+fn cmd_backspace_trashes_elsewhere_and_puts_back_in_the_trash_and_undo_trashes_again(cx: &mut TestAppContext) {
+    let root = fixture("put-back");
+    let (view, mut cx) = open_with_trash(cx, &root);
+    let notes = root.join("notes.txt");
+    let row = rows(&view, &cx).iter().position(|(name, _)| name == "notes.txt").unwrap();
+    pane(&view, &cx).update(&mut cx, |pane, cx| {
+        pane.focused_folder_for_test().update(cx, |folder, cx| folder.select_only(row, cx))
+    });
+    cx.simulate_keystrokes("cmd-backspace");
+    settle(&view, &mut cx);
+    assert!(!notes.exists(), "outside the Trash ⌘⌫ is Move to Trash");
+
+    go_to_trash(&view, &mut cx);
+    let trashed = sorted_names(&view, &cx);
+    assert_eq!(trashed.len(), 1);
+    assert!(trashed[0].ends_with("notes.txt"));
+    let origin = pane(&view, &cx).read_with(&cx, |pane, cx| {
+        let entry = pane.cursor_entry(cx).expect("a row");
+        crate::trash::origin_labels(cx)(&entry)
+    });
+    assert_eq!(origin.as_deref(), Some("~"), "Original Location comes from History for Crow's own trash");
+    assert!(action_available(&crate::actions::PutBack, &mut cx));
+    assert!(!action_available(&crate::actions::NewFolder, &mut cx), "nothing new is made in the Trash");
+    assert!(!action_available(&crate::actions::NewFile, &mut cx));
+    assert!(!action_available(&crate::actions::PasteFiles, &mut cx));
+    assert!(!action_available(&crate::actions::MoveToTrash, &mut cx));
+    // Trash right-click menu shows ⌘⌫ on Put Back even though the static File menu cannot.
+    let state = pane(&view, &cx).read_with(&cx, |pane, cx| pane.menu_state(cx));
+    let put_back_shortcut = cx.read(|cx| {
+        crate::context_menu::entries(
+            crate::context_menu::MenuKind::TrashItems,
+            state,
+            crate::keys::KeyScope::List,
+            &[],
+            cx,
+        )
+        .into_iter()
+        .find_map(|entry| match entry {
+            crow_macos::ContextMenuEntry::Item { title, shortcut, .. } if title == "Put Back" => shortcut,
+            _ => None,
+        })
+    });
+    assert_eq!(
+        put_back_shortcut,
+        Some(crow_macos::MenuShortcut { key: "backspace".into(), cmd: true, shift: false, alt: false, ctrl: false })
+    );
+
+    cx.simulate_keystrokes("cmd-backspace");
+    settle(&view, &mut cx);
+    assert!(notes.exists(), "⌘⌫ in the Trash puts it back");
+    assert!(sorted_names(&view, &cx).is_empty());
+
+    cx.simulate_keystrokes("cmd-z");
+    settle(&view, &mut cx);
+    assert!(!notes.exists(), "Undo trashes it again");
+    assert_eq!(sorted_names(&view, &cx).len(), 1);
+}
+
+#[gpui::test]
+fn put_back_of_an_item_without_a_known_origin_says_so_and_moves_nothing(cx: &mut TestAppContext) {
+    let root = fixture("put-back-unknown");
+    let (view, mut cx) = open_with_trash(cx, &root);
+    std::fs::write(root.join(".Trash/stray.txt"), "x").unwrap();
+    go_to_trash(&view, &mut cx);
+    let state = pane(&view, &cx).read_with(&cx, |pane, cx| pane.menu_state(cx));
+    assert!(!state.can_put_back, "the menu line is off");
+    cx.simulate_keystrokes("cmd-backspace");
+    settle(&view, &mut cx);
+    assert!(root.join(".Trash/stray.txt").exists());
+    assert_eq!(status(&cx).as_deref(), Some("Crow doesn't know where “stray.txt” came from"));
+}
+
+#[gpui::test]
+fn put_back_into_a_folder_that_is_gone_asks_to_recreate_it(cx: &mut TestAppContext) {
+    let root = fixture("put-back-gone");
+    let gone = root.join("Projects");
+    std::fs::create_dir_all(&gone).unwrap();
+    std::fs::write(gone.join("plan.txt"), "p").unwrap();
+    let (view, mut cx) = open_with_trash(cx, &root);
+    view.update_in(&mut cx, |this, window, cx| {
+        this.run_request(Request::Trash { paths: Arc::from([gone.join("plan.txt")]) }, window, cx);
+    });
+    settle(&view, &mut cx);
+    std::fs::remove_dir(&gone).unwrap();
+    go_to_trash(&view, &mut cx);
+
+    // Cancel leaves everything where it is.
+    cx.simulate_keystrokes("cmd-backspace");
+    settle(&view, &mut cx);
+    assert!(
+        view.read_with(&cx, |w, _| matches!(&w.sheet, Some(Sheet::RecreateFolder { folder, .. }) if *folder == gone)),
+        "the sheet names the missing folder"
+    );
+    cx.simulate_keystrokes("escape");
+    settle(&view, &mut cx);
+    assert!(view.read_with(&cx, |w, _| w.sheet.is_none()));
+    assert!(!gone.exists());
+    assert_eq!(sorted_names(&view, &cx).len(), 1);
+
+    // Recreate makes the folder and puts the item back into it; Undo removes both.
+    pane(&view, &cx)
+        .update(&mut cx, |pane, cx| pane.focused_folder_for_test().update(cx, |folder, cx| folder.select_only(0, cx)));
+    cx.simulate_keystrokes("cmd-backspace");
+    settle(&view, &mut cx);
+    cx.simulate_keystrokes("enter");
+    settle(&view, &mut cx);
+    assert!(gone.join("plan.txt").exists(), "Recreate puts it back");
+    cx.simulate_keystrokes("cmd-z");
+    settle(&view, &mut cx);
+    assert!(!gone.exists(), "Undo trashes the item and the recreated folder");
+}
+
+#[gpui::test]
+fn new_items_and_paste_are_refused_in_the_trash_from_the_palette(cx: &mut TestAppContext) {
+    let root = fixture("trash-refuse");
+    let (view, mut cx) = open_with_trash(cx, &root);
+    go_to_trash(&view, &mut cx);
+    view.update_in(&mut cx, |this, window, cx| this.run_command(crate::palette::CommandId::NewFolder, window, cx));
+    settle(&view, &mut cx);
+    assert_eq!(status(&cx).as_deref(), Some("Nothing new can be made in the Trash"));
+    assert_eq!(std::fs::read_dir(root.join(".Trash")).unwrap().count(), 0, "no folder was made");
+}
+
+// ----- M12 B2: Recents, Date Created and Date Last Opened -----
+
+fn at(secs: u64) -> std::time::SystemTime {
+    std::time::UNIX_EPOCH + Duration::from_secs(secs)
+}
+
+#[gpui::test]
+fn cmd_shift_f_opens_recents_newest_opened_first_and_the_sidebar_row_does_too(cx: &mut TestAppContext) {
+    let root = fixture("recents");
+    let (view, mut cx) = open(cx, &root);
+    let hit = |name: &str, opened: u64| crow_macos::SpotlightHit {
+        path: root.join(name),
+        last_used: Some(at(opened)),
+        ..Default::default()
+    };
+    let hits = vec![hit("old.txt", 100), hit("new.txt", 300), hit("mid.txt", 200)];
+    cx.update(|_, cx| {
+        crate::effects::recording(cx).expect("recording effects").set_spotlight_hits(vec![hits.clone(), hits.clone()])
+    });
+    effect_calls(&mut cx);
+    cx.simulate_keystrokes("cmd-shift-f");
+    wait_for_pane_search(&view, &mut cx);
+    assert_eq!(pane(&view, &cx).read_with(&cx, |pane, _| pane.location().clone()), Location::Recents);
+    let session = pane(&view, &cx).read_with(&cx, |pane, _| pane.saved_session()).expect("the Recents session");
+    assert!(session.read_with(&cx, |search, _| search.is_recents()));
+    assert!(session.read_with(&cx, |search, cx| search.has_query(cx)), "Recents is never idle");
+    assert_eq!(session.read_with(&cx, |search, _| search.title().to_owned()), "Recents");
+    // Must render the result rows and footer, never the idle examples or a Save button.
+    assert!(cx.debug_bounds("search-idle").is_none(), "Recents must not render the idle search screen");
+    assert!(cx.debug_bounds("search-row-0").is_some(), "Recents renders its rows");
+    assert!(cx.debug_bounds("search-footer").is_some(), "Recents renders its footer");
+    assert!(cx.debug_bounds("search-save").is_none(), "Recents is built-in and cannot be saved");
+    assert!(cx.debug_bounds("search-scope-bar").is_none(), "Recents hides the scope bar");
+    assert_eq!(
+        session.read_with(&cx, |search, _| search.result_paths()),
+        [root.join("new.txt"), root.join("mid.txt"), root.join("old.txt")],
+        "newest opened first, whatever order Spotlight sent"
+    );
+    assert!(
+        effect_calls(&mut cx)
+            .iter()
+            .any(|call| matches!(call, crate::effects::Call::SpotlightRecents(name) if name.is_empty())),
+        "Recents asks Spotlight for Finder's query"
+    );
+    assert_eq!(view.read_with(&cx, |w, cx| w.location_name(&Location::Recents, cx)), "Recents");
+
+    // Back leaves it; the sidebar's Recents row (first in Favorites) opens it again.
+    cx.dispatch_action(GoBack);
+    settle(&view, &mut cx);
+    assert_eq!(dir(&view, &cx), root.to_path_buf());
+    let sidebar = view.read_with(&cx, |w, _| w.sidebar.clone());
+    let index = sidebar
+        .read_with(&cx, |sidebar, cx| sidebar.index_of_location(&Location::Recents, cx))
+        .expect("the default sidebar has a Recents row");
+    cx.simulate_keystrokes("tab");
+    sidebar.update(&mut cx, |sidebar, cx| sidebar.set_cursor_for_test(index, cx));
+    cx.simulate_keystrokes("enter");
+    wait_for_pane_search(&view, &mut cx);
+    assert_eq!(pane(&view, &cx).read_with(&cx, |pane, _| pane.location().clone()), Location::Recents);
+}
+
+#[gpui::test]
+fn date_last_opened_fills_from_one_spotlight_query_and_sorts_newest_first(cx: &mut TestAppContext) {
+    let root = fixture("last-opened");
+    std::fs::write(root.join("a.txt"), "a").unwrap();
+    std::fs::write(root.join("b.txt"), "b").unwrap();
+    let (view, mut cx) = open(cx, &root);
+    cx.update(|_, cx| {
+        crate::effects::recording(cx).expect("recording effects").set_last_opened(std::collections::HashMap::from([
+            (root.join("a.txt"), at(100)),
+            (root.join("notes.txt"), at(300)),
+            (root.join("b.txt"), at(200)),
+        ]))
+    });
+    effect_calls(&mut cx);
+    write_config(
+        &view,
+        &mut cx,
+        "views.toml",
+        &format!("[folder.\"{}\"]\nsort = \"opened\"\ncolumns = [\"opened\", \"created\"]\n", root.display()),
+    );
+    wait_until(&mut cx, "the last-opened sort", |cx| {
+        rows(&view, cx).get(2).is_some_and(|(name, _)| name == "notes.txt")
+    });
+    let names: Vec<String> = rows(&view, &cx).into_iter().map(|(name, _)| name).collect();
+    assert_eq!(names, ["alpha", "beta", "notes.txt", "b.txt", "a.txt"], "folders first, then newest opened first");
+    assert_eq!(pane(&view, &cx).read_with(&cx, |pane, _| pane.column_titles()), ["Date Last Opened", "Date Created"]);
+    let calls = effect_calls(&mut cx);
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|call| matches!(call, crate::effects::Call::LastOpenedIn(dir) if *dir == root.to_path_buf()))
+            .count(),
+        1,
+        "one Spotlight query for the folder"
+    );
+
+    // Off again: no more queries for a folder that doesn't show the column.
+    write_config(&view, &mut cx, "views.toml", "");
+    pane(&view, &cx).update(&mut cx, |pane, cx| pane.navigate(root.join("alpha"), cx));
+    settle(&view, &mut cx);
+    assert!(
+        !effect_calls(&mut cx).iter().any(|call| matches!(call, crate::effects::Call::LastOpenedIn(_))),
+        "a folder without the column asks Spotlight nothing"
+    );
+
+    // Turning the column off and back on in the same folder re-fetches updated dates.
+    pane(&view, &cx).update(&mut cx, |pane, cx| pane.navigate(root.to_path_buf(), cx));
+    settle(&view, &mut cx);
+    cx.update(|_, cx| {
+        crate::effects::recording(cx).expect("recording effects").set_last_opened(std::collections::HashMap::from([
+            (root.join("a.txt"), at(900)),
+            (root.join("notes.txt"), at(300)),
+            (root.join("b.txt"), at(200)),
+        ]))
+    });
+    write_config(
+        &view,
+        &mut cx,
+        "views.toml",
+        &format!("[folder.\"{}\"]\nsort = \"opened\"\ncolumns = [\"opened\"]\n", root.display()),
+    );
+    wait_until(&mut cx, "a.txt moves to the top", |cx| rows(&view, cx).get(2).is_some_and(|(name, _)| name == "a.txt"));
+    write_config(&view, &mut cx, "views.toml", "");
+    settle(&view, &mut cx);
+    cx.update(|_, cx| {
+        crate::effects::recording(cx).expect("recording effects").set_last_opened(std::collections::HashMap::from([
+            (root.join("b.txt"), at(1000)),
+            (root.join("a.txt"), at(900)),
+            (root.join("notes.txt"), at(300)),
+        ]))
+    });
+    write_config(
+        &view,
+        &mut cx,
+        "views.toml",
+        &format!("[folder.\"{}\"]\nsort = \"opened\"\ncolumns = [\"opened\"]\n", root.display()),
+    );
+    wait_until(&mut cx, "b.txt moves to the top after toggling off and on", |cx| {
+        rows(&view, cx).get(2).is_some_and(|(name, _)| name == "b.txt")
+    });
+}
+
+#[gpui::test]
+fn sidebar_place_context_menus_open_reorder_and_remove(cx: &mut TestAppContext) {
+    let root = fixture("sidebar-place-menu");
+    let (view, mut cx) = open_with_trash(cx, &root);
+    write_config(
+        &view,
+        &mut cx,
+        "sidebar.toml",
+        &format!(
+            "[[group]]\nname = \"Favorites\"\nitems = [\n  {{ place = \"recents\" }},\n  {{ path = {:?} }},\n  {{ place = \"trash\" }},\n]\n",
+            root.join("alpha")
+        ),
+    );
+    settle(&view, &mut cx);
+
+    // Row 0 = group title, 1 = Recents, 2 = alpha, 3 = Trash.
+    sidebar_menu_choose(&view, &mut cx, 3, Some(CommandId::Open));
+    settle(&view, &mut cx);
+    assert_eq!(pane(&view, &cx).read_with(&cx, |p, _| p.location().clone()), Location::Trash);
+
+    sidebar_menu_choose(&view, &mut cx, 1, Some(CommandId::NewTab));
+    wait_for_pane_search(&view, &mut cx);
+    assert_eq!(view.read_with(&cx, |w, _| w.tabs.len()), 2, "Open in New Tab opens a Recents tab");
+    assert_eq!(pane(&view, &cx).read_with(&cx, |p, _| p.location().clone()), Location::Recents);
+
+    // Move Trash up (row 3 -> row 2) and verify sidebar.toml updated.
+    sidebar_menu_choose(&view, &mut cx, 3, Some(CommandId::MoveFavoriteUp));
+    settle(&view, &mut cx);
+    let places = |cx: &VisualTestContext| -> Vec<crow_core::FavoriteTarget> {
+        cx.read(|cx| cx.global::<Ui>().favorites()[0].1.iter().map(|f| f.target.clone()).collect())
+    };
+    assert_eq!(
+        places(&cx),
+        [
+            crow_core::FavoriteTarget::Place(crow_core::Place::Recents),
+            crow_core::FavoriteTarget::Place(crow_core::Place::Trash),
+            crow_core::FavoriteTarget::Folder(root.join("alpha")),
+        ]
+    );
+
+    // Empty Trash… from the Trash sidebar row opens the sheet (or says already empty).
+    sidebar_menu_choose(&view, &mut cx, 2, Some(CommandId::EmptyTrash));
+    settle(&view, &mut cx);
+    assert_eq!(status(&cx).as_deref(), Some("The Trash is already empty."));
+
+    // Remove Recents from the sidebar.
+    sidebar_menu_choose(&view, &mut cx, 1, Some(CommandId::RemoveFromSidebar));
+    settle(&view, &mut cx);
+    assert_eq!(
+        places(&cx),
+        [
+            crow_core::FavoriteTarget::Place(crow_core::Place::Trash),
+            crow_core::FavoriteTarget::Folder(root.join("alpha")),
+        ]
+    );
+}
+
+#[gpui::test]
+fn trash_stays_a_place_across_parent_tabs_sidebar_add_and_external_fill(cx: &mut TestAppContext) {
+    let root = fixture("trash-place-invariants");
+    let (view, mut cx) = open_with_trash(cx, &root);
+    write_config(&view, &mut cx, "sidebar.toml", &favorites_toml(&[&root.join("alpha")]));
+    settle(&view, &mut cx);
+
+    go_to_trash(&view, &mut cx);
+    wait_until(&mut cx, "trash_full false", |cx| cx.read(|cx| cx.global::<Ui>().trash_full == Some(false)));
+
+    // ⌘↑ (OpenParent) stays in the Trash instead of climbing to `~`.
+    cx.simulate_keystrokes("cmd-up");
+    settle(&view, &mut cx);
+    assert_eq!(pane(&view, &cx).read_with(&cx, |p, _| p.location().clone()), Location::Trash);
+
+    // ⌘T (NewTab) opens a Trash tab, not a plain ~/.Trash folder tab.
+    cx.simulate_keystrokes("cmd-t");
+    settle(&view, &mut cx);
+    assert_eq!(view.read_with(&cx, |w, _| w.tabs.len()), 2);
+    assert_eq!(pane(&view, &cx).read_with(&cx, |p, _| p.location().clone()), Location::Trash);
+
+    // ⌃⌘T (AddToSidebar) adds `{ place = "trash" }`, never `{ path = "~/.Trash" }`.
+    cx.simulate_keystrokes("ctrl-cmd-t");
+    settle(&view, &mut cx);
+    let favs = |cx: &VisualTestContext| -> Vec<crow_core::FavoriteTarget> {
+        cx.read(|cx| cx.global::<Ui>().favorites()[0].1.iter().map(|f| f.target.clone()).collect())
+    };
+    assert!(favs(&cx).contains(&crow_core::FavoriteTarget::Place(crow_core::Place::Trash)));
+    assert!(!favs(&cx).contains(&crow_core::FavoriteTarget::Folder(root.join(".Trash"))));
+
+    // An external file added to the Trash updates `ui.trash_full` when the Trash reloads.
+    std::fs::write(root.join(".Trash/external.txt"), "x").unwrap();
+    pane(&view, &cx).update(&mut cx, |pane, cx| pane.focused_folder_for_test().update(cx, |f, cx| f.reload(cx)));
+    wait_until(&mut cx, "trash_full true after external add", |cx| {
+        cx.read(|cx| cx.global::<Ui>().trash_full == Some(true))
+    });
+
+    // ⌃⌘T in Recents adds `{ place = "recents" }`.
+    cx.simulate_keystrokes("cmd-shift-f");
+    wait_for_pane_search(&view, &mut cx);
+    cx.simulate_keystrokes("ctrl-cmd-t");
+    settle(&view, &mut cx);
+    assert!(favs(&cx).contains(&crow_core::FavoriteTarget::Place(crow_core::Place::Recents)));
+}
+
+#[gpui::test]
+fn column_picker_lists_created_opened_and_trash_only_origin(cx: &mut TestAppContext) {
+    let root = fixture("column-picker-b2");
+    let (view, mut cx) = open_with_trash(cx, &root);
+
+    let normal: Vec<String> =
+        cx.read(|cx| super::column_picker::available_for_test(false, cx).into_iter().map(|(_, t)| t).collect());
+    assert!(normal.contains(&"Date Created".to_owned()), "{normal:?}");
+    assert!(normal.contains(&"Date Last Opened".to_owned()), "{normal:?}");
+    assert!(normal.contains(&"Date Added".to_owned()), "{normal:?}");
+    assert!(!normal.contains(&"Original Location".to_owned()), "Original Location is Trash-only: {normal:?}");
+
+    go_to_trash(&view, &mut cx);
+    let trash: Vec<String> =
+        cx.read(|cx| super::column_picker::available_for_test(true, cx).into_iter().map(|(_, t)| t).collect());
+    assert!(trash.contains(&"Date Trashed".to_owned()), "{trash:?}");
+    assert!(trash.contains(&"Original Location".to_owned()), "{trash:?}");
+    assert!(trash.contains(&"Date Created".to_owned()), "{trash:?}");
+    assert!(trash.contains(&"Date Last Opened".to_owned()), "{trash:?}");
+}
+
+#[gpui::test]
+fn dropping_files_onto_trash_sidebar_or_pane_uses_request_trash(cx: &mut TestAppContext) {
+    let root = fixture("drop-on-trash");
+    let other = root.join("other.txt");
+    std::fs::write(&other, "other").unwrap();
+    let (view, mut cx) = open_with_trash(cx, &root);
+    write_config(
+        &view,
+        &mut cx,
+        "sidebar.toml",
+        &format!("[[group]]\nname = \"Favorites\"\nitems = [{{ path = {:?} }}, {{ place = \"trash\" }}]\n", root),
+    );
+    settle(&view, &mut cx);
+
+    let drop_at = |cx: &mut VisualTestContext,
+                   at: gpui::Point<gpui::Pixels>,
+                   paths: Vec<PathBuf>,
+                   modifiers: gpui::Modifiers,
+                   operations: gpui::ExternalDragOperations| {
+        cx.simulate_event(gpui::FileDropEvent::Entered {
+            position: at,
+            paths: gpui::ExternalPaths(paths.into()),
+            modifiers,
+            operations,
+        });
+        cx.simulate_event(gpui::FileDropEvent::Pending { position: at, modifiers, operations });
+        cx.run_until_parked();
+        cx.simulate_event(gpui::FileDropEvent::Submit { position: at, modifiers, operations });
+    };
+
+    // 1. Drop notes.txt onto the Trash sidebar row (row 0 = group title, 1 = root, 2 = Trash).
+    let notes = root.join("notes.txt");
+    let trash_row = cx.debug_bounds("sidebar-2").expect("Trash sidebar row").center();
+    drop_at(&mut cx, trash_row, vec![notes.clone()], gpui::Modifiers::default(), Default::default());
+    settle(&view, &mut cx);
+    assert!(!notes.exists(), "dropped onto Trash row: trashed");
+    let last_op = cx.read(|cx| cx.global::<Operations>().log.last().map(|e| e.record.label.clone()));
+    assert_eq!(last_op.as_deref(), Some("Trash “notes.txt”"), "went through Request::Trash, not Move");
+
+    // 2. Open Trash and drop other.txt onto the Trash pane (reject copy gestures).
+    go_to_trash(&view, &mut cx);
+    let list_center = cx.debug_bounds("file-list").expect("Trash file list").center();
+    let alt = gpui::Modifiers { alt: true, ..Default::default() };
+    drop_at(&mut cx, list_center, vec![other.clone()], alt, Default::default());
+    settle(&view, &mut cx);
+    assert!(other.exists(), "Option must not trash the original");
+    drop_at(
+        &mut cx,
+        trash_row,
+        vec![other.clone()],
+        Default::default(),
+        gpui::ExternalDragOperations { copy: true, move_: false },
+    );
+    settle(&view, &mut cx);
+    assert!(other.exists(), "a copy-only source cannot be trashed");
+    drop_at(&mut cx, list_center, vec![other.clone()], Default::default(), Default::default());
+    settle(&view, &mut cx);
+    assert!(!other.exists(), "dropped onto Trash pane: trashed, never copied");
+    let last_op = cx.read(|cx| cx.global::<Operations>().log.last().map(|e| e.record.label.clone()));
+    assert_eq!(last_op.as_deref(), Some("Trash “other.txt”"));
+
+    // 3. Dropping an item already in the Trash onto the Trash pane or sidebar row is a no-op.
+    let log_len = cx.read(|cx| cx.global::<Operations>().log.len());
+    let already_trashed = std::fs::read_dir(root.join(".Trash")).unwrap().next().unwrap().unwrap().path();
+    drop_at(&mut cx, list_center, vec![already_trashed.clone()], gpui::Modifiers::default(), Default::default());
+    drop_at(&mut cx, trash_row, vec![already_trashed], gpui::Modifiers::default(), Default::default());
+    settle(&view, &mut cx);
+    assert_eq!(cx.read(|cx| cx.global::<Operations>().log.len()), log_len, "no-op for items already in Trash");
 }

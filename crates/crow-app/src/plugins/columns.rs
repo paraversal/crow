@@ -104,6 +104,7 @@ mod tests {
             modified: None,
             created: None,
             added: None,
+            opened: None,
         }
     }
 
@@ -131,11 +132,13 @@ mod tests {
         let time = |_: Option<std::time::SystemTime>| String::new();
         let size = |_: &Entry| None;
         let waiting = |_: &Entry| false;
+        let origin = |_: &Entry| None;
         let cx = ColumnContext {
             kind: &kind,
             time: &time,
             size: &size,
             size_waiting: &waiting,
+            origin: &origin,
             plugin_value: Some(&value),
             plugin_version: Some(&version),
         };

@@ -49,7 +49,10 @@ pub use open_with::{OpenWithApp, OpenWithApps, app_name, apps_to_open, open_with
 pub use quick_look::{QuickLookKey, set_quick_look_key_handler, toggle_quick_look, update_quick_look};
 pub use share::{ShareAnchor, show_share_picker};
 pub use sound::{Sound, beep, play, preload, set_volume, stop, ui_sounds_enabled};
-pub use spotlight::{SpotlightHit, SpotlightPredicate, spotlight_expression, spotlight_names};
+pub use spotlight::{
+    RECENTS_EXPRESSION, SpotlightHit, SpotlightPredicate, last_opened_in, recents_expression, spotlight_expression,
+    spotlight_names, spotlight_recents,
+};
 pub use system_colors::{SystemColorWatcher, accent_color, unfocused_selection_color, watch_system_colors};
 pub use titlebar_drag::TitlebarDrag;
 pub use volumes::{MountWatcher, Volume, eject, reduce_motion, reduce_transparency, volumes, watch_mounts};

@@ -3372,3 +3372,126 @@ fn tag_labels_name_the_tags() {
     assert_eq!(label(vec![], vec!["Work"]), "Remove “Work” from “a.png”");
     assert_eq!(label(vec![tag("Red", 6)], vec!["Work"]), "Change Tags of “a.png”");
 }
+
+fn put_back_items(items: &[(&Path, &Path)], recreate_folders: bool) -> Request {
+    let items: Vec<PutBackItem> = items
+        .iter()
+        .map(|(trashed, original)| PutBackItem { trashed: trashed.to_path_buf(), original: original.to_path_buf() })
+        .collect();
+    Request::PutBack { items: items.into(), recreate_folders }
+}
+
+/// Trash `rel` with the fixture's Trash and return where it went.
+fn trashed(f: &Fixture, rel: &str) -> PathBuf {
+    let out = f.run(Request::Trash { paths: paths(vec![f.path(rel)]) });
+    ok(&out);
+    match out.record.steps.as_slice() {
+        [Step::Trashed { trashed, .. }] => trashed.clone(),
+        steps => panic!("unexpected steps {steps:?}"),
+    }
+}
+
+#[test]
+fn put_back_restores_the_item_and_undo_trashes_it_through_the_trash() {
+    let f = Fixture::new("put-back");
+    f.file("docs/a.txt", "a");
+    let before = f.snapshot();
+    let in_trash = trashed(&f, "docs/a.txt");
+
+    let out = f.run(put_back_items(&[(&in_trash, &f.path("docs/a.txt"))], false));
+    ok(&out);
+    assert_eq!(f.snapshot(), before);
+    assert_eq!(out.record.label, "Put Back “a.txt”");
+    assert!(
+        matches!(out.record.steps.as_slice(), [Step::Restored { original, .. }] if *original == f.path("docs/a.txt"))
+    );
+
+    let trash = CountingTrash { inner: FolderTrash(f.root.join(".trash")), calls: AtomicU64::new(0) };
+    let undone = undo(&out.record, &trash).expect("undo");
+    assert_eq!(trash.calls.load(Ordering::Relaxed), 1, "undo trashes through the Trash, so Put Back keeps working");
+    assert!(!f.path("docs/a.txt").exists());
+    assert_eq!(undone.label, "Undo Put Back “a.txt”");
+    undo(&undone, &trash).expect("redo puts it back again");
+    assert_eq!(f.snapshot(), before);
+}
+
+#[test]
+fn put_back_keeps_both_when_the_name_is_taken() {
+    let f = Fixture::new("put-back-taken");
+    f.file("a.txt", "old");
+    let first = trashed(&f, "a.txt");
+    f.file("a.txt", "new");
+    let second = f.file(".trash/other-a.txt", "older");
+
+    let out = f.run(put_back_items(&[(&first, &f.path("a.txt")), (&second, &f.path("a.txt"))], false));
+    ok(&out);
+    assert_eq!(std::fs::read_to_string(f.path("a.txt")).unwrap(), "new", "nothing is replaced");
+    assert_eq!(std::fs::read_to_string(f.path("a 2.txt")).unwrap(), "old");
+    assert_eq!(std::fs::read_to_string(f.path("a 3.txt")).unwrap(), "older");
+    assert_eq!(out.record.label, "Put Back “a.txt” and “a.txt”", "two items, both named");
+}
+
+#[test]
+fn put_back_asks_before_recreating_a_missing_folder_and_undo_removes_it_again() {
+    let f = Fixture::new("put-back-gone");
+    f.file("Projects/2026/a.txt", "a");
+    let in_trash = trashed(&f, "Projects/2026/a.txt");
+    std::fs::remove_dir_all(f.path("Projects")).unwrap();
+    let before = f.snapshot();
+    let original = f.path("Projects/2026/a.txt");
+
+    match plan(put_back_items(&[(&in_trash, &original)], false)) {
+        Err(OpError::FolderGone(folder)) => assert_eq!(folder, f.path("Projects"), "the outermost missing folder"),
+        other => panic!("expected FolderGone, got {other:?}"),
+    }
+    assert!(in_trash.exists(), "nothing moved");
+
+    let out = f.run(put_back_items(&[(&in_trash, &original)], true));
+    ok(&out);
+    assert_eq!(std::fs::read_to_string(&original).unwrap(), "a");
+    assert!(matches!(
+        out.record.steps.as_slice(),
+        [Step::Created(projects, _), Step::Created(year, _), Step::Restored { .. }]
+            if *projects == f.path("Projects") && *year == f.path("Projects/2026")
+    ));
+    assert_eq!(out.record.label, "Put Back “a.txt”");
+
+    let undone = undo(&out.record, &f.trash).expect("undo");
+    assert_eq!(f.snapshot(), before, "the item and the recreated folders are in the Trash again");
+    assert_eq!(undone.label, "Undo Put Back “a.txt”");
+}
+
+#[test]
+fn put_back_of_an_item_no_longer_in_the_trash_fails() {
+    let f = Fixture::new("put-back-missing");
+    let gone = f.path(".trash/9-a.txt");
+    assert!(
+        matches!(plan(put_back_items(&[(&gone, &f.path("a.txt"))], false)), Err(OpError::NotFound(p)) if p == gone)
+    );
+}
+
+#[test]
+fn put_back_refuses_an_item_swapped_in_the_trash_after_planning() {
+    let f = Fixture::new("put-back-swapped");
+    f.file("a.txt", "a");
+    let in_trash = trashed(&f, "a.txt");
+    let planned = plan(put_back_items(&[(&in_trash, &f.path("a.txt"))], false)).expect("plan");
+    std::fs::remove_file(&in_trash).unwrap();
+    std::fs::write(&in_trash, "someone else's").unwrap();
+    let out = execute(&planned, &HashMap::new(), &f.trash, &AtomicBool::new(false), &mut |_| {});
+    assert!(matches!(out.error, Some(OpError::Changed(_))), "{:?}", out.error);
+    assert!(!f.path("a.txt").exists());
+}
+
+#[test]
+fn put_back_does_not_recreate_a_folder_deleted_after_planning_without_consent() {
+    let f = Fixture::new("put-back-late-gone");
+    f.file("docs/a.txt", "a");
+    let in_trash = trashed(&f, "docs/a.txt");
+    let planned = plan(put_back_items(&[(&in_trash, &f.path("docs/a.txt"))], false)).expect("plan");
+    std::fs::remove_dir(f.path("docs")).unwrap();
+    let out = execute(&planned, &HashMap::new(), &f.trash, &AtomicBool::new(false), &mut |_| {});
+    assert!(matches!(&out.error, Some(OpError::FolderGone(p)) if *p == f.path("docs")), "{:?}", out.error);
+    assert!(!f.path("docs").exists());
+    assert!(in_trash.exists());
+}

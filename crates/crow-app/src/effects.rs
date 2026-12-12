@@ -5,9 +5,11 @@
 //! records each call and answers from a script, so no app launches, no sound
 //! plays and the user's pasteboard and Trash are never touched.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::time::SystemTime;
 
 use crow_macos::{ComboDrag, ContextMenuEntry, OpenWithApp, OpenWithApps, QuickLookKey, Sound, SpotlightHit};
 use gpui::{App, Bounds, Global, Pixels, Window};
@@ -105,6 +107,17 @@ pub trait Effects: Send + Sync {
         sink: Box<dyn FnMut(Vec<SpotlightHit>) + Send>,
         cancel: &AtomicBool,
     ) -> Result<(), String>;
+    /// Finder's Recents under `home`, narrowed to names containing `name`; each
+    /// hit carries its last-used date.
+    fn spotlight_recents(
+        &self,
+        home: &Path,
+        name: &str,
+        sink: Box<dyn FnMut(Vec<SpotlightHit>) + Send>,
+        cancel: &AtomicBool,
+    ) -> Result<(), String>;
+    /// Spotlight's last-opened dates for the items directly inside `dir`.
+    fn last_opened_in(&self, dir: &Path, cancel: &AtomicBool) -> Result<HashMap<PathBuf, SystemTime>, String>;
 
     #[cfg(any(test, feature = "fuzz"))]
     fn as_any(&self) -> &dyn std::any::Any;
@@ -296,6 +309,20 @@ impl Effects for SystemEffects {
         crow_macos::spotlight_expression(expression, sink, cancel)
     }
 
+    fn spotlight_recents(
+        &self,
+        home: &Path,
+        name: &str,
+        sink: Box<dyn FnMut(Vec<SpotlightHit>) + Send>,
+        cancel: &AtomicBool,
+    ) -> Result<(), String> {
+        crow_macos::spotlight_recents(home, name, sink, cancel)
+    }
+
+    fn last_opened_in(&self, dir: &Path, cancel: &AtomicBool) -> Result<HashMap<PathBuf, SystemTime>, String> {
+        crow_macos::last_opened_in(dir, cancel)
+    }
+
     #[cfg(any(test, feature = "fuzz"))]
     fn as_any(&self) -> &dyn std::any::Any {
         self
@@ -385,6 +412,9 @@ pub enum Call {
     Eject(PathBuf),
     Spotlight(String),
     SpotlightExpression(String),
+    /// Recents under the home folder, with the name filter.
+    SpotlightRecents(String),
+    LastOpenedIn(PathBuf),
 }
 
 /// Answers the scripted questions; everything else succeeds without doing anything.
@@ -411,6 +441,8 @@ struct Script {
     written: Vec<String>,
     /// Scripted Spotlight answers, one batch queue per call. Empty means no hits.
     spotlight_hits: std::collections::VecDeque<Vec<SpotlightHit>>,
+    /// What `last_opened_in` answers, for any folder: the dates of its children.
+    last_opened: HashMap<PathBuf, SystemTime>,
     /// What `apps_to_open` answers.
     open_with_apps: OpenWithApps,
     /// What `installed_apps` answers.
@@ -527,6 +559,11 @@ impl RecordingEffects {
     /// Answer the next Spotlight calls with these batches, in order.
     pub fn set_spotlight_hits(&self, batches: Vec<Vec<SpotlightHit>>) {
         self.script.lock().expect("the effect script is not poisoned").spotlight_hits = batches.into();
+    }
+
+    /// Last-opened dates `last_opened_in` reports (each folder gets its children's).
+    pub fn set_last_opened(&self, dates: HashMap<PathBuf, SystemTime>) {
+        self.script.lock().expect("the effect script is not poisoned").last_opened = dates;
     }
 
     pub fn clear_spotlight_hits(&self) {
@@ -752,6 +789,31 @@ impl Effects for RecordingEffects {
             sink(batch);
         }
         Ok(())
+    }
+
+    fn spotlight_recents(
+        &self,
+        _home: &Path,
+        name: &str,
+        mut sink: Box<dyn FnMut(Vec<SpotlightHit>) + Send>,
+        _cancel: &AtomicBool,
+    ) -> Result<(), String> {
+        self.record(Call::SpotlightRecents(name.to_owned()));
+        if let Some(batch) = self.script.lock().expect("the effect script is not poisoned").spotlight_hits.pop_front() {
+            sink(batch);
+        }
+        Ok(())
+    }
+
+    fn last_opened_in(&self, dir: &Path, _cancel: &AtomicBool) -> Result<HashMap<PathBuf, SystemTime>, String> {
+        self.record(Call::LastOpenedIn(dir.to_path_buf()));
+        let script = self.script.lock().expect("the effect script is not poisoned");
+        Ok(script
+            .last_opened
+            .iter()
+            .filter(|(path, _)| path.parent() == Some(dir))
+            .map(|(path, date)| (path.clone(), *date))
+            .collect())
     }
 
     fn as_any(&self) -> &dyn std::any::Any {

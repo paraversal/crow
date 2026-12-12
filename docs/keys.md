@@ -78,6 +78,7 @@ Movement keys (arrows, Return, Space and Esc in lists, the sidebar, search resul
 | Back | `⌘[` |  | `go-back` |
 | Forward | `⌘]` |  | `go-forward` |
 | Go to Parent Folder | `⌘↑` |  | `open-parent` |
+| Go to Recents | `⇧⌘F` |  | `go-to-recents` |
 | Go to… | `⌘K` |  | `show-command-palette` |
 | Go to Folder… | `⇧⌘G` |  | `go-to-folder` |
 | Edit Path | `⌘L` |  | `edit-path` |

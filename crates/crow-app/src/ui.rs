@@ -130,6 +130,9 @@ pub struct Ui {
     /// after a newer one started is dropped.
     pub recent_refresh: u64,
     pub volumes_refresh: u64,
+    /// Whether the Trash holds anything, for its sidebar icon; unknown until counted
+    /// (and without Full Disk Access).
+    pub trash_full: Option<bool>,
     pub themes_dir: PathBuf,
     pub themes_state_dir: PathBuf,
     /// Where mood-engine records what it applied (`applied_dir()`): a fade or a scheduled mood
@@ -257,6 +260,7 @@ impl Ui {
             aliases: HashSet::new(),
             recent_refresh: 0,
             volumes_refresh: 0,
+            trash_full: None,
             themes_dir: crow_theme::themes_dir(),
             themes_state_dir: crow_theme::state_dir(),
             themes_applied_dir: crow_theme::applied_dir(),
@@ -1595,7 +1599,8 @@ pub fn refresh_recent(cx: &mut App) {
     // The palette wants more folders than the sidebar shows; keep favorites in this
     // list and filter them out only for the sidebar's rows.
     let count = sidebar_count.max(50);
-    let favorites: Vec<PathBuf> = ui.favorites().into_iter().flat_map(|(_, f)| f).map(|f| f.path).collect();
+    let favorites: Vec<PathBuf> =
+        ui.favorites().into_iter().flat_map(|(_, f)| f).filter_map(|f| f.path().map(Path::to_path_buf)).collect();
     let file = ui.state_dir.join("recent.json");
     let alias_candidates = favorites;
     {
@@ -1703,6 +1708,8 @@ pub fn refresh_volumes(cx: &mut App) {
                 ui.volumes = volumes;
                 cx.refresh_windows();
             }
+            // Every operation, undo and redo ends here: the Trash may have filled or emptied.
+            crate::trash::refresh_fill(cx);
         });
     })
     .detach();

@@ -86,6 +86,8 @@ pub enum SortKey {
     Kind,
     Modified,
     Added,
+    Created,
+    Opened,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -130,6 +132,8 @@ pub fn compare(
         SortKey::Kind => natural_cmp(&kind(a), &kind(b)),
         SortKey::Modified => a.modified.cmp(&b.modified),
         SortKey::Added => a.added.cmp(&b.added),
+        SortKey::Created => a.created.cmp(&b.created),
+        SortKey::Opened => a.opened.cmp(&b.opened),
     };
     let by_name = natural_cmp(&a.name, &b.name);
     match (sort.key, sort.ascending) {
@@ -179,8 +183,9 @@ mod sort_tests {
             dataless: false,
             size,
             modified: Some(UNIX_EPOCH + Duration::from_secs(secs)),
-            created: None,
+            created: Some(UNIX_EPOCH + Duration::from_secs(secs * 7 % 11)),
             added: Some(UNIX_EPOCH + Duration::from_secs(1000 - secs)),
+            opened: None,
         }
     }
 
@@ -207,6 +212,8 @@ mod sort_tests {
         assert_eq!(sorted(base.toggled(SortKey::Size)), ["dir", "b.txt", "c.md", "a.md"]);
         assert_eq!(sorted(base.toggled(SortKey::Modified)), ["dir", "c.md", "b.txt", "a.md"]);
         assert_eq!(sorted(base.toggled(SortKey::Added)), ["dir", "a.md", "b.txt", "c.md"]);
+        // Created (secs·7 mod 11): b.txt 10, a.md 7, c.md 2; newest first like the other dates.
+        assert_eq!(sorted(base.toggled(SortKey::Created)), ["dir", "b.txt", "a.md", "c.md"]);
         assert_eq!(sorted(base.toggled(SortKey::Kind)), ["dir", "a.md", "c.md", "b.txt"]);
         assert_eq!(
             sorted(Sort { folders_first: false, ..base.toggled(SortKey::Kind) }),

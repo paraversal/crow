@@ -7,6 +7,7 @@ mod cloud;
 mod listing;
 pub mod ops;
 mod packages;
+pub mod put_back;
 pub mod sizes;
 mod snapshot;
 mod sort;

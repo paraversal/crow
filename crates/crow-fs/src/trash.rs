@@ -37,19 +37,39 @@ pub struct CountReport {
     pub denied: Vec<PathBuf>,
 }
 
-/// The number of items the Trash folders hold. A missing folder counts zero; a
-/// folder that cannot be listed because of permissions is reported in `denied`
-/// instead of being treated as empty. This is the cheap check before asking.
+/// The number of items the Trash folders hold (ignoring Finder's `.DS_Store`).
+/// A missing folder counts zero; a folder that cannot be listed because of
+/// permissions is reported in `denied` instead of being treated as empty.
+/// This is the cheap check before asking.
 pub fn count(folders: &[PathBuf]) -> CountReport {
     let mut report = CountReport::default();
     for folder in folders {
         match fs::read_dir(folder) {
-            Ok(entries) => report.items += entries.filter_map(Result::ok).count(),
+            Ok(entries) => {
+                report.items += entries.filter_map(Result::ok).filter(|entry| entry.file_name() != ".DS_Store").count();
+            }
             Err(e) if e.kind() == io::ErrorKind::PermissionDenied => report.denied.push(folder.clone()),
             Err(_) => {}
         }
     }
     report
+}
+
+/// Whether any of `folders` holds an item other than Finder's `.DS_Store`: `None`
+/// when the home Trash (the first folder) can't be listed. Stops at the first item.
+pub fn has_items(folders: &[PathBuf]) -> Option<bool> {
+    for (index, folder) in folders.iter().enumerate() {
+        match fs::read_dir(folder) {
+            Ok(mut entries) => {
+                if entries.any(|entry| entry.is_ok_and(|entry| entry.file_name() != ".DS_Store")) {
+                    return Some(true);
+                }
+            }
+            Err(e) if index == 0 && e.kind() == io::ErrorKind::PermissionDenied => return None,
+            Err(_) => {}
+        }
+    }
+    Some(false)
 }
 
 /// Remove every item in `folders`. A missing folder is skipped; an item that
@@ -74,10 +94,19 @@ pub fn empty(folders: &[PathBuf]) -> Report {
                     continue;
                 }
             };
+            let is_ds_store = path.file_name().is_some_and(|name| name == ".DS_Store");
             match remove_item(&path) {
-                Ok(()) => report.removed += 1,
+                Ok(()) => {
+                    if !is_ds_store {
+                        report.removed += 1;
+                    }
+                }
                 // Gone between the listing and the removal: it left the Trash.
-                Err(e) if e.kind() == io::ErrorKind::NotFound => report.removed += 1,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    if !is_ds_store {
+                        report.removed += 1;
+                    }
+                }
                 Err(e) => report.failed.push(Failure { path, error: e.to_string() }),
             }
         }
@@ -98,6 +127,26 @@ mod tests {
 
     fn trash(name: &str) -> crate::test_support::CleanTree {
         crate::test_support::CleanTree::new(&format!("crow-trash-{name}-"))
+    }
+
+    #[test]
+    fn a_trash_with_only_finders_ds_store_is_empty() {
+        let dir = trash("fill");
+        let missing = dir.join("nope");
+        assert_eq!(has_items(&[dir.to_path_buf(), missing.clone()]), Some(false));
+        fs::write(dir.join(".DS_Store"), b"").unwrap();
+        assert_eq!(has_items(&[dir.to_path_buf()]), Some(false), ".DS_Store alone is empty");
+        assert_eq!(
+            count(std::slice::from_ref(&dir.to_path_buf())),
+            CountReport { items: 0, denied: Vec::new() },
+            ".DS_Store alone counts zero items"
+        );
+        fs::write(dir.join("a.txt"), b"").unwrap();
+        assert_eq!(has_items(&[missing, dir.to_path_buf()]), Some(true), "a later volume's trash counts");
+        assert_eq!(count(std::slice::from_ref(&dir.to_path_buf())).items, 1, ".DS_Store isn't counted beside a.txt");
+        let report = empty(std::slice::from_ref(&dir.to_path_buf()));
+        assert_eq!(report, Report { removed: 1, failed: Vec::new() }, "removes .DS_Store without counting it");
+        assert!(read_dir_empty(&dir));
     }
 
     #[test]

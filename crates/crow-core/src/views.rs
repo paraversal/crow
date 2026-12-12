@@ -32,11 +32,11 @@ pub const DEFAULT_VIEWS: &str = r#"# Crow view settings. Changes apply when you 
 #   view = "icons" | "list" | "columns" | "gallery"
 #   icon_size = "compact" | "standard" | "large"
 #   icon_caption = "off" | "<plugin>.<column>"
-#   sort = "name" | "size" | "kind" | "modified" | "added"
+#   sort = "name" | "size" | "kind" | "modified" | "added" | "created" | "opened"
 #   ascending = true | false     (default: A to Z for names and kinds,
 #                                 newest and largest first otherwise)
 #   folders_first = true | false
-#   columns = ["modified", "size", "kind", "added"]   list view columns after Name
+#   columns = ["modified", "size", "kind", "added", "created", "opened"]   list view columns after Name
 #     Include "git.lines-changed" for the Changed column (lines changed) when the bundled Git plugin is enabled.
 #   preview_providers = ["example.pack.preview"]       plugin previews tried before native
 #   icon_source = "native" | "<pack-id>"               icons for this folder; unset
@@ -59,6 +59,9 @@ columns = ["modified", "size", "kind"]
 # path = "~/Pictures/**"
 # view = "columns"
 "#;
+
+/// The Trash's list columns after Name, unless views.toml names its own.
+pub const TRASH_COLUMNS: [&str; 4] = ["added", "origin", "size", "kind"];
 
 /// One layer's settings; unset keys fall through to the layer below.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -111,6 +114,8 @@ pub fn sort_key_name(key: SortKey) -> &'static str {
         SortKey::Kind => "kind",
         SortKey::Modified => "modified",
         SortKey::Added => "added",
+        SortKey::Created => "created",
+        SortKey::Opened => "opened",
     }
 }
 
@@ -121,6 +126,8 @@ fn parse_sort_key(name: &str) -> Option<SortKey> {
         "kind" => SortKey::Kind,
         "modified" => SortKey::Modified,
         "added" => SortKey::Added,
+        "created" => SortKey::Created,
+        "opened" => SortKey::Opened,
         _ => return None,
     })
 }
@@ -192,6 +199,9 @@ struct Rule {
 /// The parsed `views.toml`.
 #[derive(Clone)]
 pub struct Views {
+    /// The home Trash, which shows Date Trashed and Original Location unless a
+    /// rule or its own entry says otherwise.
+    trash: PathBuf,
     defaults: ViewLayer,
     rules: Vec<Rule>,
     folders: BTreeMap<PathBuf, ViewLayer>,
@@ -272,7 +282,7 @@ impl Views {
             validate_icon_caption(layer, &format!("folder \"{path}\""))?;
         }
         let folders = file.folder.into_iter().map(|(path, layer)| (expand_home(&path, home), layer)).collect();
-        Ok(Views { defaults: file.defaults, rules, folders })
+        Ok(Views { trash: home.join(".Trash"), defaults: file.defaults, rules, folders })
     }
 
     /// Resolve `dir`'s view: built-in defaults, then `[defaults]`, matching rules, the folder's own.
@@ -320,6 +330,15 @@ impl Views {
             }
         };
         apply(&self.defaults, Source::Defaults);
+        if dir == self.trash {
+            // Newest trashed first, with where each item came from.
+            let trash = ViewLayer {
+                sort: Some(SortKey::Added),
+                columns: Some(TRASH_COLUMNS.iter().map(|id| (*id).to_owned()).collect()),
+                ..ViewLayer::default()
+            };
+            apply(&trash, Source::Builtin);
+        }
         for rule in self.rules.iter().filter(|r| r.matchers.iter().any(|m| m.is_match(dir))) {
             apply(&rule.layer, Source::Rule(rule.pattern.clone()));
         }
@@ -684,11 +703,14 @@ pub fn add_preview_rule(
 }
 
 /// Save the chosen columns to this folder and `[defaults]` in the same write.
+/// Trash-only columns (`origin`) stay on this folder but never leak into `[defaults]`.
 pub fn save_default_columns(config_dir: &Path, home: &Path, dir: &Path, columns: Vec<String>) -> Result<(), String> {
     edit_toml(&views_path(config_dir), DEFAULT_VIEWS, |doc| {
+        let default_columns: Vec<String> =
+            columns.iter().filter(|id| id.as_str() != crate::ORIGIN_COLUMN).cloned().collect();
         let defaults = doc.entry("defaults").or_insert_with(|| Item::Table(Table::new()));
         let defaults = defaults.as_table_mut().ok_or_else(|| "views.toml: `defaults` must be a table".to_owned())?;
-        write_change(defaults, ViewChange::Columns(columns.clone()));
+        write_change(defaults, ViewChange::Columns(default_columns));
         let key = abbreviate_home(dir, home);
         let table = folder_tables(doc)?.entry(&key).or_insert_with(|| Item::Table(Table::new()));
         let table = table.as_table_mut().ok_or_else(|| format!("views.toml: folder {key:?} must be a table"))?;
@@ -850,6 +872,34 @@ mod tests {
         assert_eq!(v.sort, (SortKey::Name, Source::Defaults));
         assert!(v.ascending.0);
         assert_eq!(v.columns.0, ["modified", "size", "kind"]);
+    }
+
+    #[test]
+    fn the_trash_shows_date_trashed_and_origin_unless_a_rule_says_otherwise() {
+        let plain = views("");
+        let trash = plain.resolve(Path::new("/Users/me/.Trash"));
+        assert_eq!(trash.columns.0, TRASH_COLUMNS);
+        assert_eq!(trash.sort.0, SortKey::Added);
+        assert!(!trash.ascending.0, "newest trashed first");
+        assert_eq!(
+            plain.resolve(Path::new("/Users/me/.Trash/inside")).columns.0,
+            ["modified", "size", "kind"],
+            "only the Trash itself"
+        );
+        let ruled = views("[[rule]]\npath = \"~/.Trash\"\ncolumns = [\"size\"]\n");
+        assert_eq!(ruled.resolve(Path::new("/Users/me/.Trash")).columns.0, ["size"]);
+    }
+
+    #[test]
+    fn saving_default_columns_from_the_trash_does_not_leak_origin_to_other_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Path::new("/Users/me");
+        let trash = home.join(".Trash");
+        let cols: Vec<String> = TRASH_COLUMNS.iter().map(|s| (*s).to_owned()).collect();
+        save_default_columns(dir.path(), home, &trash, cols).unwrap();
+        let loaded = load_views(dir.path(), home).unwrap();
+        assert_eq!(loaded.resolve(&trash).columns.0, TRASH_COLUMNS);
+        assert_eq!(loaded.resolve(&home.join("Projects")).columns.0, ["added", "size", "kind"]);
     }
 
     #[test]

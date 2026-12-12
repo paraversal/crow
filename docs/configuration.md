@@ -158,11 +158,11 @@ How folders are shown, in three layers: `[defaults]`, `[[rule]]` path patterns a
 #   view = "icons" | "list" | "columns" | "gallery"
 #   icon_size = "compact" | "standard" | "large"
 #   icon_caption = "off" | "<plugin>.<column>"
-#   sort = "name" | "size" | "kind" | "modified" | "added"
+#   sort = "name" | "size" | "kind" | "modified" | "added" | "created" | "opened"
 #   ascending = true | false     (default: A to Z for names and kinds,
 #                                 newest and largest first otherwise)
 #   folders_first = true | false
-#   columns = ["modified", "size", "kind", "added"]   list view columns after Name
+#   columns = ["modified", "size", "kind", "added", "created", "opened"]   list view columns after Name
 #     Include "git.lines-changed" for the Changed column (lines changed) when the bundled Git plugin is enabled.
 #   preview_providers = ["example.pack.preview"]       plugin previews tried before native
 #   icon_source = "native" | "<pack-id>"               icons for this folder; unset
@@ -203,6 +203,8 @@ Groups of favorites (a group takes an optional `icon`, a short text or emoji; fa
 # an optional `icon` (a short text or emoji shown before the title; none by default).
 # Items take:
 #   path   the folder ("~" is your home folder)
+#   place  instead of a path, a built-in place: "recents" (the documents you
+#          opened, newest first) or "trash" (every volume's Trash)
 #   name   label, if not the folder's own name
 #   icon   a short text or emoji shown instead of the folder icon
 #   color  a theme role ("accent", "error", …), a color name (red, orange,
@@ -213,11 +215,13 @@ Groups of favorites (a group takes an optional `icon`, a short text or emoji; fa
 [[group]]
 name = "Favorites"
 items = [
+  { place = "recents" },
   { path = "~" },
   { path = "~/Desktop" },
   { path = "~/Documents" },
   { path = "~/Downloads" },
   { path = "/Applications" },
+  { place = "trash" },
 ]
 
 [recent]
