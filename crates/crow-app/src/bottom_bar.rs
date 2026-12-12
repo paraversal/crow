@@ -96,9 +96,11 @@ pub struct BarState {
     pub error: Option<BarError>,
     pub count: Count,
     pub path: Path,
-    /// A virtual destination's title (a saved search): the path slot shows this
-    /// instead of a path, and it is not editable or draggable.
+    /// A virtual destination's title (a saved search, Recents, or the Trash): the
+    /// path slot shows this instead of a path, and it is not editable or draggable.
     pub virtual_path: Option<SharedString>,
+    /// The icon beside `virtual_path` (defaults to Search for saved searches/tags).
+    pub virtual_icon: Option<crate::icons::Glyph>,
     /// The breadcrumb style chosen in `settings.toml`.
     pub path_bar: PathBarMode,
     /// The path field while ⌘L edits it; the segments give way to it.
@@ -1126,20 +1128,25 @@ pub fn render(
         );
         children.push(pencil.into_any_element());
         if let Some(label) = virtual_path.clone() {
+            let icon = state.virtual_icon.unwrap_or(crate::icons::Glyph::Search);
+            let aria = match icon {
+                crate::icons::Glyph::Trash | crate::icons::Glyph::Clock => label.to_string(),
+                _ => format!("Saved search: {label}"),
+            };
             children.clear();
             children.push(
                 div()
                     .id("saved-path")
                     .debug_selector(|| "saved-path".into())
                     .role(Role::Label)
-                    .aria_label(format!("Saved search: {label}"))
+                    .aria_label(aria)
                     .flex()
                     .items_center()
                     .gap_1()
                     .px_1()
                     .h(px(20.))
                     .text_color(fg_path)
-                    .child(icons::glyph(crate::icons::Glyph::Search, 14., "fg-muted", &theme))
+                    .child(icons::glyph(icon, 14., "fg-muted", &theme))
                     .child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(label))
                     .into_any_element(),
             );

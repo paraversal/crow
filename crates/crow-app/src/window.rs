@@ -2049,17 +2049,20 @@ impl CrowWindow {
         };
 
         // Q8: search mode shows the selected result's path; otherwise the cursor's.
-        let virtual_path = active_search
+        let (virtual_path, virtual_icon) = active_search
             .as_ref()
             .and_then(|search| {
                 let search = search.read(cx);
-                (search.is_destination() && search.selected_entry().is_none())
-                    .then(|| SharedString::from(search.title().to_owned()))
+                (search.is_destination() && search.selected_entry().is_none()).then(|| {
+                    let icon = if search.is_recents() { Glyph::Clock } else { Glyph::Search };
+                    (SharedString::from(search.title().to_owned()), icon)
+                })
             })
             .or_else(|| {
                 (pane.in_trash() && pane.cursor_entry(cx).is_none())
-                    .then(|| SharedString::from(crow_core::Place::Trash.title()))
-            });
+                    .then(|| (SharedString::from(crow_core::Place::Trash.title()), Glyph::Trash))
+            })
+            .unzip();
         let (target, last_is_dir) =
             if virtual_path.is_some() { (PathBuf::new(), false) } else { self.bar_target(pane, cx) };
         let parts: Vec<(String, std::path::PathBuf)> = crate::style::display_components(&target)
@@ -2112,6 +2115,7 @@ impl CrowWindow {
             count,
             path,
             virtual_path,
+            virtual_icon,
             path_bar: ui.settings.path_bar,
             editing: self.path_edit.as_ref().map(|edit| edit.input.clone()),
             transient_max: None,
