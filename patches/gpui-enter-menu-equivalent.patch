@@ -1,7 +1,7 @@
-diff --git a/crates/gpui_macos/src/events.rs b/crates/gpui_macos/src/events.rs
-index 89ae111..b21c68a 100644
---- a/crates/gpui_macos/src/events.rs
-+++ b/crates/gpui_macos/src/events.rs
+diff --git a/crates/gpui_platform_macos/src/events.rs b/crates/gpui_platform_macos/src/events.rs
+index 029862d1..32831943 100644
+--- a/crates/gpui_platform_macos/src/events.rs
++++ b/crates/gpui_platform_macos/src/events.rs
 @@ -41,12 +41,14 @@ const SHIFT_TAB_KEY: u32 = 0x19;
  //
  // See https://developer.apple.com/documentation/appkit/nsmenuitem/keyequivalent#Discussion

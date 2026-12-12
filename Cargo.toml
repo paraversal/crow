@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
-# vendor/zed is its own workspace (fetched by scripts/fetch-gpui.sh).
+# vendor/gpui is its own workspace (fetched by scripts/fetch-gpui.sh).
 exclude = ["vendor"]
 
 [workspace.package]
@@ -19,10 +19,10 @@ crow-plugin-git = { path = "crates/crow-plugin-git" }
 crow-search = { path = "crates/crow-search" }
 crow-theme = { path = "crates/crow-theme" }
 
-# Zed's GPUI with AccessKit accessibility; crates.io's 0.2.2 has none.
+# GPUI from zed-industries/gpui, fetched and patched by scripts/fetch-gpui.sh.
 # runtime_shaders: compile Metal shaders at launch, so building needs no Metal Toolchain download.
-gpui = { path = "vendor/zed/crates/gpui", default-features = false, features = ["font-kit"] }
-gpui_platform = { path = "vendor/zed/crates/gpui_platform", default-features = false, features = ["font-kit", "runtime_shaders"] }
+gpui = { path = "vendor/gpui/crates/gpui", default-features = false, features = ["font-kit"] }
+gpui_platform = { path = "vendor/gpui/crates/gpui_platform", default-features = false, features = ["font-kit", "runtime_shaders"] }
 
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 notify = "8"

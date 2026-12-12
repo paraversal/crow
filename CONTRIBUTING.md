@@ -5,7 +5,7 @@ Thanks for taking a look. Crow is a Finder-style file explorer for macOS in Rust
 ## Build
 
 ```bash
-./scripts/fetch-gpui.sh          # once: Zed's GPUI at a pinned commit, into vendor/, with patches applied
+./scripts/fetch-gpui.sh          # once: GPUI at a pinned commit, into vendor/, with patches applied
 cargo run --release -p crow-app  # opens your home folder
 ./scripts/bundle.sh --open       # builds and opens target/bundle/Crow.app
 ```

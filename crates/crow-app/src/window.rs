@@ -70,9 +70,10 @@ pub fn open(
     bench: bool,
     bench_filter: Option<String>,
     cx: &mut App,
-) -> Option<gpui::WindowHandle<CrowWindow>> {
+) -> Task<Option<gpui::WindowHandle<CrowWindow>>> {
     let defaults = cx.global::<Ui>().settings.window.clone();
-    let step = px(24.0 * cx.windows().len() as f32);
+    let opening = cx.default_global::<OpeningWindows>().0;
+    let step = px(24.0 * (cx.windows().len() + opening) as f32);
     let mut bounds = Bounds::centered(None, size(px(defaults.width as f32), px(defaults.height as f32)), cx);
     bounds.origin = point(bounds.origin.x + step, bounds.origin.y + step);
     let options = WindowOptions {
@@ -90,10 +91,27 @@ pub fn open(
         window_background: ui::window_background(cx.global::<Ui>().translucent),
         ..Default::default()
     };
-    cx.open_window(options, |window, cx| cx.new(|cx| CrowWindow::new(dir, bench, bench_filter, window, cx)))
-        .inspect_err(|e| tracing::error!("open window: {e}"))
-        .ok()
+    cx.default_global::<OpeningWindows>().0 += 1;
+    let created = cx.open_window(options, move |window, cx| {
+        cx.default_global::<OpeningWindows>().0 -= 1;
+        cx.new(|cx| CrowWindow::new(dir, bench, bench_filter, window, cx))
+    });
+    cx.spawn(async move |cx| match created.await {
+        Ok(handle) => Some(handle),
+        Err(e) => {
+            tracing::error!("open window: {e}");
+            cx.update(|cx| cx.default_global::<OpeningWindows>().0 = 0);
+            None
+        }
+    })
 }
+
+/// Windows asked for but not yet created. GPUI creates them on a later turn, and the
+/// next one still has to step past them.
+#[derive(Default)]
+pub(crate) struct OpeningWindows(pub(crate) usize);
+
+impl gpui::Global for OpeningWindows {}
 
 /// Open a path from the command line: a folder in a new window, a file in its
 /// folder with the file selected. `is_dir` comes from the caller's background stat.
@@ -104,17 +122,21 @@ pub fn open_path(path: PathBuf, is_dir: bool, cx: &mut App) {
         let parent = path.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("/"));
         (parent, Some(path))
     };
-    let Some(handle) = open(dir, false, None, cx) else { return };
-    cx.defer(move |cx| {
-        handle
-            .update(cx, |this, window, cx| {
-                if let Some(path) = reveal {
-                    this.pane().update(cx, |pane, cx| pane.reveal(path, cx));
-                }
-                window.activate_window();
-            })
-            .ok();
-    });
+    let opening = open(dir, false, None, cx);
+    cx.spawn(async move |cx| {
+        let Some(handle) = opening.await else { return };
+        cx.update(|cx| {
+            handle
+                .update(cx, |this, window, cx| {
+                    if let Some(path) = reveal {
+                        this.pane().update(cx, |pane, cx| pane.reveal(path, cx));
+                    }
+                    window.activate_window();
+                })
+                .ok();
+        });
+    })
+    .detach();
 }
 
 /// Apply the global `show_hidden_files` setting to every open browser window.
@@ -614,15 +636,18 @@ impl CrowWindow {
     fn new_window(&mut self, _: &NewWindow, _window: &mut Window, cx: &mut Context<Self>) {
         if self.pane().read(cx).in_trash() {
             let home = cx.global::<Ui>().home.clone();
-            if let Some(handle) = open(home, false, None, cx) {
+            let opening = open(home, false, None, cx);
+            cx.spawn(async move |_, cx| {
+                let Some(handle) = opening.await else { return };
                 let _ = handle.update(cx, |this, _, cx| {
                     this.pane().update(cx, |pane, cx| pane.open_trash(cx));
                 });
-            }
+            })
+            .detach();
             return;
         }
         let dir = self.pane().read(cx).current_dir(cx);
-        open(dir, false, None, cx);
+        open(dir, false, None, cx).detach();
     }
 
     fn minimize(&mut self, _: &Minimize, window: &mut Window, _: &mut Context<Self>) {
@@ -3894,7 +3919,7 @@ impl CrowWindow {
             CommandId::PreviousTab => self.previous_tab(&PreviousTab, window, cx),
             CommandId::NewWindow => {
                 let dir = self.pane().read(cx).current_dir(cx);
-                open(dir, false, None, cx);
+                open(dir, false, None, cx).detach();
             }
             CommandId::EmptyTrash => self.empty_trash(&EmptyTrash, window, cx),
             CommandId::SwitchFocus => self.switch_focus(&SwitchFocus, window, cx),

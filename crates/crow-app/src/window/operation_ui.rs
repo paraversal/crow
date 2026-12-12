@@ -31,14 +31,24 @@ pub(crate) fn quit(cx: &mut App) {
                 stop_then(StopIntent::Quit, None, cx);
             }
         }),
-        None => match open(launch_folder(cx), false, None, cx) {
-            Some(handle) => cx.defer(move |cx| {
-                if handle.update(cx, |this, window, cx| this.ask_to_stop(StopIntent::Quit, window, cx)).is_err() {
-                    stop_then(StopIntent::Quit, None, cx);
-                }
-            }),
-            None => stop_then(StopIntent::Quit, None, cx),
-        },
+        // A window already on its way will ask; a second ⌘Q must not open another.
+        None if cx.default_global::<OpeningWindows>().0 > 0 => {}
+        None => {
+            let opening = open(launch_folder(cx), false, None, cx);
+            cx.spawn(async move |cx| {
+                let handle = opening.await;
+                cx.update(|cx| match handle {
+                    Some(handle) => {
+                        if handle.update(cx, |this, window, cx| this.ask_to_stop(StopIntent::Quit, window, cx)).is_err()
+                        {
+                            stop_then(StopIntent::Quit, None, cx);
+                        }
+                    }
+                    None => stop_then(StopIntent::Quit, None, cx),
+                });
+            })
+            .detach();
+        }
     }
 }
 

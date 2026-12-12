@@ -1,8 +1,8 @@
-diff --git a/crates/gpui_macos/src/window.rs b/crates/gpui_macos/src/window.rs
-index b3492c0..a597d00 100644
---- a/crates/gpui_macos/src/window.rs
-+++ b/crates/gpui_macos/src/window.rs
-@@ -3949,6 +3949,12 @@ async fn synthetic_drag(
+diff --git a/crates/gpui_platform_macos/src/window.rs b/crates/gpui_platform_macos/src/window.rs
+index fc763059..10a05ea1 100644
+--- a/crates/gpui_platform_macos/src/window.rs
++++ b/crates/gpui_platform_macos/src/window.rs
+@@ -4296,6 +4296,12 @@ async fn synthetic_drag(
          if lock.synthetic_drag_counter != drag_id {
              break;
          }

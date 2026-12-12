@@ -74,14 +74,17 @@ pub fn open(cx: &mut App) {
         }),
         ..Default::default()
     };
-    match cx.open_window(options, |window, cx| {
+    let opening = cx.open_window(options, |window, cx| {
         let lab = cx.new(MotionLab::new);
         window.focus(&lab.focus_handle(cx), cx);
         lab
-    }) {
-        Ok(_) => {}
-        Err(e) => tracing::error!("open motion lab: {e}"),
-    }
+    });
+    cx.spawn(async move |_| {
+        if let Err(e) = opening.await {
+            tracing::error!("open motion lab: {e}");
+        }
+    })
+    .detach();
 }
 
 pub struct MotionLab {

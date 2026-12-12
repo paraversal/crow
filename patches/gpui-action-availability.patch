@@ -1,6 +1,8 @@
+diff --git a/crates/gpui/src/action.rs b/crates/gpui/src/action.rs
+index 03dbc902..ae8e217f 100644
 --- a/crates/gpui/src/action.rs
 +++ b/crates/gpui/src/action.rs
-@@ -121,6 +121,12 @@
+@@ -121,6 +121,12 @@ pub trait Action: Any + Send {
      /// Do a partial equality check on this action and the other
      fn partial_eq(&self, action: &dyn Action) -> bool;
  
@@ -13,15 +15,17 @@
      /// Get the name of this action, for displaying in UI
      fn name(&self) -> &'static str;
  
+diff --git a/crates/gpui/src/window.rs b/crates/gpui/src/window.rs
+index 17a549e4..3b956a4a 100644
 --- a/crates/gpui/src/window.rs
 +++ b/crates/gpui/src/window.rs
-@@ -3720,6 +3720,9 @@
- 
-     /// Determine whether the given action is available along the dispatch path to the currently focused element.
+@@ -4162,6 +4162,9 @@ impl Window {
+     /// Determine whether the given action is available along the dispatch path to the currently
+     /// focused element, or is handled by a global action listener.
      pub fn is_action_available(&self, action: &dyn Action, cx: &App) -> bool {
 +        if !action.is_available(self, cx) {
 +            return false;
 +        }
          let node_id =
              self.focus_node_id_in_rendered_frame(self.focused(cx).map(|handle| handle.id));
-         self.rendered_frame
+         self.is_action_available_on_node(action, node_id, cx)

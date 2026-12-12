@@ -8,7 +8,7 @@
 </picture>
 
 Crow is a Finder-style file manager for macOS that keeps Finder’s directness and adds speed, predictability and a keyboard-first layer.
-It’s native Rust on [GPUI](https://github.com/zed-industries/zed/tree/main/crates/gpui), the GPU-accelerated framework behind the Zed editor.
+It’s native Rust on [GPUI](https://github.com/zed-industries/gpui), the GPU-accelerated framework behind the Zed editor.
 
 [Download](https://github.com/paraversal/crow/releases/latest) · [Install guide](docs/install.md) · [Website](https://paraversal.github.io/crow/) · [Manual](https://paraversal.github.io/crow/manual/) · [All features](docs/features.md)
 

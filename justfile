@@ -4,7 +4,7 @@
 default:
     @just --list
 
-# Fetch Zed's GPUI into vendor/zed (first build, or after scripts/fetch-gpui.sh or a patch changes)
+# Fetch GPUI into vendor/gpui (first build, or after scripts/fetch-gpui.sh or a patch changes)
 setup:
     ./scripts/fetch-gpui.sh
 

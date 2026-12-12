@@ -748,10 +748,11 @@ fn side_dividers_resize_and_left_width_persists(app: &mut TestAppContext) {
     cx.simulate_mouse_up(end, gpui::MouseButton::Left, modifiers);
     settle(&view, &mut cx);
     assert_eq!(saved_width(), 390);
-    let new_window = cx.update(|_, cx| {
+    let opening = cx.update(|_, cx| {
         ui::reload_config(cx);
-        super::open(root.join("alpha"), false, None, cx).expect("open another window")
+        super::open(root.join("alpha"), false, None, cx)
     });
+    let new_window = ui::finish(&cx.cx, opening).expect("open another window");
     let new_view = new_window.root(app).expect("root view");
     let mut other = VisualTestContext::from_window(new_window.into(), app);
     settle(&new_view, &mut other);
@@ -963,9 +964,9 @@ fn open_untouched(
         before(cx);
     });
     let dir = dir.to_path_buf();
-    let window: WindowHandle<CrowWindow> = cx
-        .update(|cx| cx.open_window(options, |window, cx| cx.new(|cx| CrowWindow::new(dir, false, None, window, cx))))
-        .expect("open window");
+    let opening = cx
+        .update(|cx| cx.open_window(options, |window, cx| cx.new(|cx| CrowWindow::new(dir, false, None, window, cx))));
+    let window: WindowHandle<CrowWindow> = crate::ui::finish(cx, opening).expect("open window");
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     let view = window.root(&mut cx).expect("root view");
     settle(&view, &mut cx);
@@ -1748,18 +1749,18 @@ fn sidebar_click_shows_fill_before_window_confirms_navigation(cx: &mut TestAppCo
 
     // Render the sidebar on its own so the click emits navigation but the
     // browser cannot confirm it before we inspect the first frame.
-    let window = cx
-        .update(|cx| {
-            cx.open_window(WindowOptions::default(), |window, cx| {
-                cx.new(|cx| {
-                    let mut sidebar = Sidebar::new(cx);
-                    sidebar.set_current(root.join("alpha"), cx);
-                    window.focus(&sidebar.focus_handle(cx), cx);
-                    sidebar
-                })
+    let current = root.join("alpha");
+    let opening = cx.update(|cx| {
+        cx.open_window(WindowOptions::default(), move |window, cx| {
+            cx.new(|cx| {
+                let mut sidebar = Sidebar::new(cx);
+                sidebar.set_current(current, cx);
+                window.focus(&sidebar.focus_handle(cx), cx);
+                sidebar
             })
         })
-        .expect("sidebar window");
+    });
+    let window = crate::ui::finish(cx, opening).expect("sidebar window");
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     let sidebar = window.root(&mut cx).expect("sidebar");
     cx.run_until_parked();
@@ -13565,8 +13566,8 @@ fn conflicts_ask_first_and_keep_both_by_default(cx: &mut TestAppContext) {
 }
 
 fn second_window(cx: &mut VisualTestContext, dir: &Path) -> (Entity<CrowWindow>, VisualTestContext) {
-    let handle =
-        cx.update(|_, cx| crate::window::open(dir.to_path_buf(), false, None, cx)).expect("open a second window");
+    let opening = cx.update(|_, cx| crate::window::open(dir.to_path_buf(), false, None, cx));
+    let handle = crate::ui::finish(&cx.cx, opening).expect("open a second window");
     let mut second = VisualTestContext::from_window(handle.into(), cx);
     let view = handle.root(&mut second).expect("second root view");
     (view, second)
@@ -17047,14 +17048,12 @@ fn settings_default_view_reaches_two_browser_windows(cx: &mut TestAppContext) {
     let (first, mut fcx) = open(cx, &tree.path);
     let second_dir = tree.path.join("second");
     std::fs::create_dir_all(&second_dir).unwrap();
-    let second: WindowHandle<CrowWindow> = fcx
-        .cx
-        .update(|cx| {
-            cx.open_window(WindowOptions::default(), |window, cx| {
-                cx.new(|cx| CrowWindow::new(second_dir.clone(), false, None, window, cx))
-            })
+    let opening = fcx.cx.update(|cx| {
+        cx.open_window(WindowOptions::default(), move |window, cx| {
+            cx.new(|cx| CrowWindow::new(second_dir, false, None, window, cx))
         })
-        .expect("second window");
+    });
+    let second: WindowHandle<CrowWindow> = crate::ui::finish(&fcx.cx, opening).expect("second window");
     let mut scx = VisualTestContext::from_window(second.into(), &fcx.cx);
     let second_view = second.root(&mut scx).expect("second root");
     settle(&second_view, &mut scx);
@@ -18593,13 +18592,11 @@ fn first_launch_asks_once_and_show_tips_writes_auto(cx: &mut TestAppContext) {
 
     // A relaunch reads the answer and does not ask again.
     cx.update(|_, cx| crate::onboarding::init(cx));
-    let window: WindowHandle<CrowWindow> = cx
-        .update(|_, cx| {
-            cx.open_window(Default::default(), |window, cx| {
-                cx.new(|cx| CrowWindow::new(root.to_path_buf(), false, None, window, cx))
-            })
-        })
-        .expect("second window");
+    let dir = root.to_path_buf();
+    let opening = cx.update(|_, cx| {
+        cx.open_window(Default::default(), move |window, cx| cx.new(|cx| CrowWindow::new(dir, false, None, window, cx)))
+    });
+    let window: WindowHandle<CrowWindow> = crate::ui::finish(&cx.cx, opening).expect("second window");
     let second = window.root(&mut cx).expect("second root");
     assert!(!onboarding_sheet_open(&second, &cx), "the answer survives the relaunch");
 }

@@ -119,7 +119,15 @@ pub(crate) fn open_for_folder(dir: std::path::PathBuf, cx: &mut App) {
     open_window(cx);
 }
 
+/// Set while the Settings window is being created, so a second ⌘, doesn't ask for another.
+struct SettingsOpening;
+
+impl gpui::Global for SettingsOpening {}
+
 fn open_window(cx: &mut App) {
+    if cx.has_global::<SettingsOpening>() {
+        return;
+    }
     if let Some(handle) = cx.windows().into_iter().find_map(|handle| handle.downcast::<SettingsWindow>()) {
         handle
             .update(cx, |this, window, cx| {
@@ -144,18 +152,27 @@ fn open_window(cx: &mut App) {
         window_min_size: Some(size(px(640.), px(420.))),
         ..Default::default()
     };
-    match cx.open_window(options, |window, cx| {
+    cx.set_global(SettingsOpening);
+    let opening = cx.open_window(options, |window, cx| {
         let view = cx.new(|cx| SettingsWindow::new(window, cx));
         let focus = view.read(cx).first_focus(cx);
         window.focus(&focus, cx);
         view
-    }) {
-        Ok(handle) => {
-            handle.update(cx, |_, window, _| window.activate_window()).ok();
-            cx.activate(true);
-        }
-        Err(e) => tracing::error!("open settings window: {e}"),
-    }
+    });
+    cx.spawn(async move |cx| {
+        let opened = opening.await;
+        cx.update(|cx| {
+            cx.remove_global::<SettingsOpening>();
+            match opened {
+                Ok(handle) => {
+                    handle.update(cx, |_, window, _| window.activate_window()).ok();
+                    cx.activate(true);
+                }
+                Err(e) => tracing::error!("open settings window: {e}"),
+            }
+        });
+    })
+    .detach();
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -4059,12 +4076,12 @@ mod tests {
     ) -> (Entity<SettingsWindow>, VisualTestContext) {
         setup(cx);
         before(cx);
-        let window: WindowHandle<SettingsWindow> = cx.update(|cx| {
+        let opening = cx.update(|cx| {
             let bounds = Bounds::centered(None, size(px(560.), px(760.)), cx);
             let options = WindowOptions { window_bounds: Some(WindowBounds::Windowed(bounds)), ..Default::default() };
             cx.open_window(options, |window, cx| cx.new(|cx| SettingsWindow::new(window, cx)))
-                .expect("open settings window")
         });
+        let window: WindowHandle<SettingsWindow> = crate::ui::finish(cx, opening).expect("open settings window");
         let mut vcx = VisualTestContext::from_window(window.into(), cx);
         let view = window.root(&mut vcx).expect("root view");
         vcx.run_until_parked();
@@ -4131,7 +4148,8 @@ mod tests {
     fn cmd_comma_opens_one_settings_window(cx: &mut TestAppContext) {
         setup(cx);
         let (_root, root) = fixture("open");
-        let browser = cx.update(|cx| crate::window::open(root.clone(), false, None, cx)).expect("browser window");
+        let opening = cx.update(|cx| crate::window::open(root.clone(), false, None, cx));
+        let browser = crate::ui::finish(cx, opening).expect("browser window");
         let mut vcx = VisualTestContext::from_window(browser.into(), cx);
         vcx.run_until_parked();
 
@@ -4153,6 +4171,33 @@ mod tests {
             cx.update(|cx| cx.windows().into_iter().filter_map(|handle| handle.downcast::<SettingsWindow>()).collect());
         assert_eq!(settings.len(), 1, "a second ⌘, focuses the one window");
         assert_eq!(cx.update(|cx| cx.windows().len()), 2, "browser + settings");
+    }
+
+    #[gpui::test]
+    fn asking_twice_before_the_window_exists_opens_one_settings_window(cx: &mut TestAppContext) {
+        setup(cx);
+        cx.update(|cx| {
+            super::open(cx);
+            super::open(cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(settings_window_count(cx), 1);
+    }
+
+    #[gpui::test]
+    fn windows_opened_together_still_step_apart(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_root, root) = fixture("cascade");
+        let (first, second) = cx.update(|cx| {
+            let first = crate::window::open(root.clone(), false, None, cx);
+            (first, crate::window::open(root.clone(), false, None, cx))
+        });
+        let first = crate::ui::finish(cx, first).expect("first window");
+        let second = crate::ui::finish(cx, second).expect("second window");
+        let origin = |cx: &mut TestAppContext, handle: WindowHandle<crate::window::CrowWindow>| {
+            handle.update(cx, |_, window, _| window.bounds().origin).expect("window bounds")
+        };
+        assert_ne!(origin(cx, first), origin(cx, second));
     }
 
     #[gpui::test]

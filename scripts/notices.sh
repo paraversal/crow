@@ -34,9 +34,9 @@ def licence_files(p):
     names = []
     for pat in ("LICENSE*", "LICENCE*", "COPYING*", "UNLICENSE*", "NOTICE*"):
         names += glob.glob(os.path.join(d, pat))
-    # Zed's workspace crates keep theirs in the repository root.
+    # GPUI's workspace crates keep theirs in the repository root.
     if not names and os.path.join(root, "vendor") in d:
-        names += glob.glob(os.path.join(root, "vendor", "zed", "LICENSE-*"))
+        names += glob.glob(os.path.join(root, "vendor", "gpui", "LICENSE-*"))
     return sorted({n for n in names if os.path.isfile(n)})
 
 groups = collections.OrderedDict()  # text hash -> (text, [crates])

@@ -524,7 +524,9 @@ impl Session {
             crate::keymap::install(cx);
             cx.set_global(crate::window::LaunchFolder(folder.clone()));
         });
-        let window = cx.update(|cx| crate::window::open(folder, false, None, cx)).ok_or("could not open the window")?;
+        let opening = cx.update(|cx| crate::window::open(folder, false, None, cx));
+        cx.run_until_parked();
+        let window = cx.foreground_executor().block_test(opening).ok_or("could not open the window")?;
         let mut session = Self { cx, window };
         session.pump(600);
         Ok(session)

@@ -291,9 +291,8 @@ mod tests {
     #[gpui::test]
     fn keycaps_render_in_all_weights(cx: &mut TestAppContext) {
         cx.update(crate::ui::init_for_tests);
-        let window = cx
-            .update(|cx| cx.open_window(Default::default(), |_, cx| cx.new(|_| Showcase)))
-            .expect("open a test window");
+        let opening = cx.update(|cx| cx.open_window(Default::default(), |_, cx| cx.new(|_| Showcase)));
+        let window = crate::ui::finish(cx, opening).expect("open a test window");
         let mut cx = VisualTestContext::from_window(window.into(), cx);
         let binding = KeyBinding::new("cmd-shift-a", MoveUp, None);
         cx.draw(point(px(0.), px(0.)), size(px(320.), px(80.)), |_, _| {

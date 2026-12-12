@@ -1,8 +1,8 @@
 diff --git a/crates/gpui/src/app.rs b/crates/gpui/src/app.rs
-index f102819..42882e2 100644
+index 6e66e2a1..c6d61d3b 100644
 --- a/crates/gpui/src/app.rs
 +++ b/crates/gpui/src/app.rs
-@@ -3108,6 +3108,11 @@ impl App {
+@@ -3267,6 +3267,11 @@ impl App {
          self.active_drag.is_some()
      }
  
@@ -14,7 +14,7 @@ index f102819..42882e2 100644
      /// Gets the cursor style of the currently active drag operation.
      pub fn active_drag_cursor_style(&self) -> Option<CursorStyle> {
          self.active_drag.as_ref().and_then(|drag| drag.cursor_style)
-@@ -3658,6 +3663,10 @@ pub struct AnyDrag {
+@@ -3841,6 +3846,10 @@ pub struct AnyDrag {
      /// Resolves the payload to offer the platform if the drag leaves the window.
      /// Invoked at most once per drag gesture, at promotion time.
      pub external_payload_source: Option<ExternalDragPayloadSource>,
@@ -26,10 +26,10 @@ index f102819..42882e2 100644
  
  /// Lazily resolves the payload handed to the platform when an internal drag is
 diff --git a/crates/gpui/src/elements/div.rs b/crates/gpui/src/elements/div.rs
-index ce03804..03b7718 100644
+index bc2e013c..3849e479 100644
 --- a/crates/gpui/src/elements/div.rs
 +++ b/crates/gpui/src/elements/div.rs
-@@ -3104,12 +3104,14 @@ impl Interactivity {
+@@ -3146,12 +3146,14 @@ impl Interactivity {
                                      })
                                          as ExternalDragPayloadSource
                                  });
@@ -45,10 +45,10 @@ index ce03804..03b7718 100644
                              pending_mouse_down.take();
                              window.refresh();
 diff --git a/crates/gpui/src/window.rs b/crates/gpui/src/window.rs
-index f408e9d..46ed3e8 100644
+index f3218263..d4280a1e 100644
 --- a/crates/gpui/src/window.rs
 +++ b/crates/gpui/src/window.rs
-@@ -1225,6 +1225,16 @@ enum InputModality {
+@@ -1481,6 +1481,16 @@ enum InputModality {
      Touch,
  }
  
@@ -62,10 +62,10 @@ index f408e9d..46ed3e8 100644
 +    started: Instant,
 +}
 +
- /// Holds the state for a specific window.
- pub struct Window {
-     pub(crate) handle: AnyWindowHandle,
-@@ -1308,6 +1318,7 @@ pub struct Window {
+ /// What painting a glyph needs from the window.
+ pub(crate) struct GlyphPaintState {
+     content_mask: ContentMask<ScaledPixels>,
+@@ -1656,6 +1666,7 @@ pub struct Window {
      pending_modifier: ModifierState,
      pub(crate) pending_input_observers: SingleSubscriberSet<AnyObserver>,
      prompt: Option<RenderablePromptHandle>,
@@ -73,7 +73,7 @@ index f408e9d..46ed3e8 100644
      pub(crate) client_inset: Option<Pixels>,
      /// The hitbox that has captured the pointer, if any.
      /// While captured, mouse events route to this hitbox regardless of hit testing.
-@@ -2438,6 +2449,7 @@ impl Window {
+@@ -2860,6 +2871,7 @@ impl Window {
              pending_modifier: ModifierState::default(),
              pending_input_observers: SingleSubscriberSet::new(),
              prompt: None,
@@ -81,7 +81,7 @@ index f408e9d..46ed3e8 100644
              client_inset: None,
              image_cache_stack: Vec::new(),
              captured_hitbox: None,
-@@ -4061,6 +4073,30 @@ impl Window {
+@@ -4605,6 +4617,30 @@ impl Window {
              element.prepaint_as_root(offset, AvailableSpace::min_size(), self, cx);
              active_drag_element = Some(element);
              cx.active_drag = Some(active_drag);
@@ -112,7 +112,7 @@ index f408e9d..46ed3e8 100644
          } else {
              tooltip_element = self.prepaint_tooltip(cx);
          }
-@@ -6075,6 +6111,7 @@ impl Window {
+@@ -6813,6 +6849,7 @@ impl Window {
                              cursor_offset: position,
                              cursor_style: None,
                              external_payload_source: None,
@@ -120,7 +120,7 @@ index f408e9d..46ed3e8 100644
                          });
                      }
                      PlatformInput::MouseMove(MouseMoveEvent {
-@@ -6183,26 +6220,60 @@ impl Window {
+@@ -6921,26 +6958,60 @@ impl Window {
          if Bounds::new(Point::default(), self.viewport_size).contains(&mouse_move.position) {
              return;
          }

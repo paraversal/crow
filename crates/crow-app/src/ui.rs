@@ -704,6 +704,14 @@ pub fn edit_shelf(cx: &mut App, edit: impl FnOnce(&mut crow_core::Shelf)) {
     cx.refresh_windows();
 }
 
+/// Run a test app until `task` is done and take its result: GPUI creates windows on a
+/// later turn.
+#[cfg(test)]
+pub(crate) fn finish<R: 'static>(cx: &gpui::TestAppContext, task: gpui::Task<R>) -> R {
+    cx.run_until_parked();
+    cx.foreground_executor().block_test(task)
+}
+
 /// Default settings and the embedded theme, with config files in a fresh temp folder
 /// and nothing watched.
 #[cfg(test)]
@@ -2113,12 +2121,10 @@ mod tests {
         assert_ne!(first, second, "each init gets its own root");
         assert!(first.exists(), "a second init keeps the first root alive");
         assert!(second.exists());
+        let roots = vec![first.clone(), second.clone()];
         test_cx.update(|cx| {
             assert_eq!(cx.global::<Ui>().config_dir, second, "the live Ui uses the newest root");
-            cx.open_window(gpui::WindowOptions::default(), |_, cx| {
-                cx.new(|_| ViewProbe(vec![first.clone(), second.clone()]))
-            })
-            .expect("nested window");
+            cx.open_window(gpui::WindowOptions::default(), move |_, cx| cx.new(|_| ViewProbe(roots))).detach();
         });
         test_cx.run_until_parked();
         test_cx.update(|cx| cx.quit());

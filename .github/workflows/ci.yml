@@ -27,8 +27,8 @@ jobs:
       - name: Cache GPUI sources
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: vendor/zed
-          key: zed-${{ hashFiles('scripts/fetch-gpui.sh', 'patches/gpui-*.patch') }}
+          path: vendor/gpui
+          key: gpui-${{ hashFiles('scripts/fetch-gpui.sh', 'patches/gpui-*.patch') }}
 
       - name: Fetch GPUI
         run: ./scripts/fetch-gpui.sh
@@ -39,7 +39,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
-      # Not --all: that also formats path dependencies, i.e. the vendored Zed crates.
+      # Not --all: that also formats path dependencies, i.e. the vendored GPUI crates.
       - name: Format
         run: cargo fmt --check
 
