@@ -395,12 +395,11 @@ impl CrowWindow {
         let jail = cx.global::<Operations>().jail().map(Path::to_path_buf);
         let jailed = jail.is_some();
         cx.spawn_in(window, async move |this, cx| {
-            let (folders, count, locked) = cx
+            let (folders, count) = cx
                 .background_spawn(async move {
                     let folders = crate::trash::in_jail(crate::trash::folders(&home, &volumes), jail.as_deref());
                     let count = crow_fs::trash::count(&folders);
-                    let locked = crow_fs::attributes::locked_within(&folders);
-                    (folders, count, locked)
+                    (folders, count)
                 })
                 .await;
             this.update_in(cx, |this, window, cx| {
@@ -422,8 +421,35 @@ impl CrowWindow {
                 let focus = cx.focus_handle();
                 window.focus(&focus, cx);
                 let buttons = (0..if denied { 3 } else { 2 }).map(|_| cx.focus_handle()).collect();
-                this.sheet = Some(Sheet::ConfirmEmptyTrash { folders, finder: denied, locked, focus, buttons });
+                // Finder empties a Trash Crow can't read, and Crow can't look inside it.
+                let locked = denied.then(Vec::new);
+                let searched = folders.clone();
+                this.sheet =
+                    Some(Sheet::ConfirmEmptyTrash { folders, finder: denied, locked, focus: focus.clone(), buttons });
                 cx.notify();
+                if !denied {
+                    this.name_locked_in_trash(searched, focus, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// The whole Trash is walked for locked items behind the open question, which
+    /// waits for it to name them: a big Trash takes a while, the count does not.
+    fn name_locked_in_trash(&mut self, folders: Vec<PathBuf>, asked: FocusHandle, cx: &mut Context<Self>) {
+        let search = cx.background_spawn(async move { crow_fs::attributes::locked_within(&folders) });
+        cx.spawn(async move |this, cx| {
+            let found = search.await;
+            this.update(cx, |this, cx| {
+                // Still the same question.
+                if let Some(Sheet::ConfirmEmptyTrash { locked, focus, .. }) = &mut this.sheet
+                    && *focus == asked
+                {
+                    *locked = Some(found);
+                    cx.notify();
+                }
             })
             .ok();
         })
@@ -578,7 +604,7 @@ impl CrowWindow {
         // while the operation starts at once).
         match &self.sheet {
             // Not yet: what it would delete hasn't been named.
-            Some(Sheet::ConfirmDelete { locked: None, .. }) => return,
+            Some(Sheet::ConfirmDelete { locked: None, .. } | Sheet::ConfirmEmptyTrash { locked: None, .. }) => return,
             Some(Sheet::Conflict { job, key, choice, all, .. }) => {
                 let (job, key, choice, all) = (*job, *key, *choice, *all);
                 retire!(self, cx, sheet);
@@ -808,7 +834,10 @@ impl CrowWindow {
                         } else {
                             "Every item in the Trash, on this Mac and your other disks, will be deleted. This can't be undone."
                         }))
-                        .children(locked_note(locked, folders.iter().map(PathBuf::as_path)).map(|note| div().child(note)))
+                        .children(
+                            locked_note(locked.as_deref().unwrap_or_default(), folders.iter().map(PathBuf::as_path))
+                                .map(|note| div().child(note)),
+                        )
                         .child(
                             div()
                                 .flex()
@@ -839,6 +868,8 @@ impl CrowWindow {
                                         true,
                                         Some(confirm),
                                     )
+                                    .aria_disabled(locked.is_none())
+                                    .when(locked.is_none(), |button| button.opacity(0.45))
                                     .on_click(cx.listener(|this, _, window, cx| this.confirm_sheet(window, cx))),
                                 ),
                         )

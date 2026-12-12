@@ -13843,7 +13843,7 @@ fn emptying_a_fixture_trash_releases_the_queue_after_the_origin_closes(app: &mut
     let (view_b, mut cx_b) = second_window(&mut cx_a, &root);
     view_a.update_in(&mut cx_a, |this, window, cx| {
         this.sheet = Some(Sheet::ConfirmEmptyTrash {
-            locked: Vec::new(),
+            locked: Some(Vec::new()),
             folders: vec![trash.clone()],
             finder: false,
             focus: cx.focus_handle(),
@@ -20563,7 +20563,7 @@ fn empty_trash_shows_in_activity_while_running_and_after(cx: &mut TestAppContext
     cx.update(|_, cx| cx.global_mut::<Operations>().maintenance = None);
     view.update_in(&mut cx, |this, window, cx| {
         this.sheet = Some(Sheet::ConfirmEmptyTrash {
-            locked: Vec::new(),
+            locked: Some(Vec::new()),
             folders: vec![trash.clone()],
             finder: false,
             focus: cx.focus_handle(),
@@ -20784,7 +20784,7 @@ fn confirmation_sheets_are_reachable_and_answered_from_the_keyboard(cx: &mut Tes
     view.update_in(&mut cx, |w, window, cx| {
         let buttons = vec![cx.focus_handle(), cx.focus_handle()];
         w.sheet = Some(Sheet::ConfirmEmptyTrash {
-            locked: Vec::new(),
+            locked: Some(Vec::new()),
             folders: vec![root.join("nowhere")],
             finder: false,
             focus: cx.focus_handle(),
@@ -24647,10 +24647,27 @@ fn empty_trash_names_the_locked_items_and_empties_them(cx: &mut TestAppContext) 
     cx.simulate_keystrokes("cmd-shift-backspace");
     settle(&view, &mut cx);
     let named = view.read_with(&cx, |w, _| match &w.sheet {
-        Some(Sheet::ConfirmEmptyTrash { locked, .. }) => Some(locked.clone()),
+        Some(Sheet::ConfirmEmptyTrash { locked, .. }) => locked.clone(),
         _ => None,
     });
     assert_eq!(named, Some(vec![kept.clone()]));
+
+    // Until the walk has named them, Return empties nothing.
+    view.update_in(&mut cx, |this, window, cx| {
+        if let Some(Sheet::ConfirmEmptyTrash { locked, .. }) = &mut this.sheet {
+            *locked = None;
+        }
+        this.confirm_sheet(window, cx);
+        assert!(matches!(this.sheet, Some(Sheet::ConfirmEmptyTrash { .. })), "still asking");
+    });
+    settle(&view, &mut cx);
+    assert!(kept.exists());
+    view.update_in(&mut cx, |this, _, cx| {
+        if let Some(Sheet::ConfirmEmptyTrash { locked, .. }) = &mut this.sheet {
+            *locked = Some(vec![kept.clone()]);
+        }
+        cx.notify();
+    });
     cx.simulate_keystrokes("enter");
     settle(&view, &mut cx);
     assert!(!kept.exists());
