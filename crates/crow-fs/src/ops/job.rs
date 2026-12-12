@@ -664,7 +664,54 @@ impl<'a> Runner<'a> {
             Request::MakeAlias { .. } => self.make_link(item, LinkKind::Alias),
             Request::MakeSymlink { .. } => self.make_link(item, LinkKind::Symlink),
             Request::SetTags { add, remove, .. } => self.set_tags(item, &add, &remove),
+            Request::PutBack { recreate_folders, .. } => self.put_back(item, recreate_folders),
         }
+    }
+
+    /// Move one item out of the Trash to its planned target, recreating the
+    /// folders on the way when the user agreed. Each recreated folder is a
+    /// `Created` step before the item's `Restored` one, so Undo trashes the item
+    /// again (through the system Trash, keeping Put Back working) and then them.
+    fn put_back(&mut self, item: &PlannedItem, recreate_folders: bool) -> Result<ItemResult, Stop> {
+        self.checkpoint()?;
+        let Some(trashed) = item.source.clone() else { return failed(OpError::NotFound(item.target.clone())) };
+        match identity(&trashed) {
+            Ok(now) if item.source_identity.as_ref().is_some_and(|planned| planned.same_object(&now)) => {}
+            Ok(_) => return failed(OpError::Changed(trashed)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return failed(OpError::NotFound(trashed)),
+            Err(e) => return failed(op_io(&trashed, e)),
+        }
+        let Some(parent) = item.target.parent() else { return failed(OpError::NotFound(item.target.clone())) };
+        let mut missing: Vec<&Path> = parent.ancestors().take_while(|folder| !exists(folder)).collect();
+        if !missing.is_empty() && !recreate_folders {
+            return failed(OpError::FolderGone(
+                missing.last().map_or_else(|| parent.to_path_buf(), |p| p.to_path_buf()),
+            ));
+        }
+        missing.reverse();
+        for folder in missing {
+            match std::fs::create_dir(folder) {
+                Ok(()) => {
+                    self.record.steps.push(Step::Created(folder.to_path_buf(), identity(folder).ok()));
+                }
+                // Made by someone else meanwhile: theirs, not part of this step.
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) => return failed(op_io(folder, e)),
+            }
+        }
+        let mut target = item.target.clone();
+        if let Err(error) = move_item(&trashed, &target, None) {
+            let OpError::NameTaken(_) = error else { return failed(error) };
+            // Taken since planning: the next free "Keep both" name.
+            let name = target.file_name().map(std::ffi::OsStr::to_os_string).unwrap_or_default();
+            let is_dir = item.source_identity.as_ref().is_some_and(|i| i.kind == EntryKind::Dir)
+                && !crate::listing::read_package_path(&trashed);
+            target = keep_both_candidates(parent, &name, is_dir).find(|p| !exists(p)).unwrap_or(target);
+            move_item(&trashed, &target, None)?;
+        }
+        let identity = identity(&target).ok();
+        self.record.steps.push(Step::Restored { original: target, trashed, identity });
+        Ok(ItemResult::Done)
     }
 
     /// The item's tags with `add` and `remove` applied; nothing is written (and no

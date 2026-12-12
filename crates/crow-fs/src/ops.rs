@@ -110,6 +110,22 @@ pub enum Request {
         add: Arc<[Tag]>,
         remove: Arc<[String]>,
     },
+    /// Move items out of a Trash folder to where they came from, like Finder's
+    /// Put Back. A taken name gets Finder's "Keep both" name. A missing original
+    /// folder fails planning with [`OpError::FolderGone`] unless `recreate_folders`
+    /// (the user agreed to recreate it); recreated folders are recorded, so Undo
+    /// trashes them again with the items.
+    PutBack {
+        items: Arc<[PutBackItem]>,
+        recreate_folders: bool,
+    },
+}
+
+/// One item to put back: where it is in the Trash and where it came from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PutBackItem {
+    pub trashed: PathBuf,
+    pub original: PathBuf,
 }
 
 /// What to do when the target name is taken.
@@ -714,6 +730,9 @@ pub enum OpError {
         failed: usize,
         first: Box<OpError>,
     },
+    /// Put Back: the folder an item came from no longer exists. Nothing moved;
+    /// the UI offers to recreate it.
+    FolderGone(PathBuf),
 }
 
 impl fmt::Display for OpError {
@@ -770,6 +789,7 @@ impl fmt::Display for OpError {
             OpError::ReadOnly(p) => write!(f, "“{}” is on a read-only volume", name(p)),
             OpError::SomeFailed { failed: 1, first } => first.fmt(f),
             OpError::SomeFailed { failed, first } => write!(f, "{first} ({} more items weren't changed)", failed - 1),
+            OpError::FolderGone(p) => write!(f, "The folder “{}” no longer exists", name(p)),
         }
     }
 }
@@ -1150,6 +1170,21 @@ fn part_label(label: &str, steps: &[Step], inverse: bool) -> String {
         Some("Trash") => format!("Trash {}", named(&items)),
         Some("Duplicate") => format!("Duplicate {}", named(&items)),
         Some("Delete") => format!("Delete {} permanently", named(&items)),
+        // The items are the ones put back, not the folders recreated for them.
+        Some("Put") => {
+            let restored: Vec<PathBuf> = steps
+                .iter()
+                .filter_map(|step| match step {
+                    Step::Restored { original, .. } | Step::Trashed { original, .. } => Some(original.clone()),
+                    _ => None,
+                })
+                .collect();
+            let mut restored = restored;
+            if inverse {
+                restored.reverse();
+            }
+            if restored.is_empty() { label.to_owned() } else { format!("Put Back {}", named_each(&restored)) }
+        }
         // A copy's items are the copies, which sit in the target.
         Some("Copy") => match folder(&items) {
             Some(into) => format!("Copy {} to {into}", named(&items)),
@@ -1183,6 +1218,10 @@ pub fn request_label(request: &Request) -> String {
         Request::MakeAlias { paths } => format!("Make Alias of {}", named(paths)),
         Request::MakeSymlink { paths } => format!("Make Symbolic Link to {}", named(paths)),
         Request::SetTags { paths, add, remove } => tags_label(paths, add, remove),
+        Request::PutBack { items, .. } => {
+            let originals: Vec<PathBuf> = items.iter().map(|item| item.original.clone()).collect();
+            format!("Put Back {}", named_each(&originals))
+        }
     }
 }
 
@@ -1220,6 +1259,68 @@ fn without_nested_paths(request: Request) -> Request {
         Request::Compress { paths } => Request::Compress { paths: reduce(paths) },
         other => other,
     }
+}
+
+/// Put Back: each item's free target in its original folder. Read-only.
+fn plan_put_back(
+    items: &[PutBackItem],
+    recreate_folders: bool,
+    reserved: &mut HashMap<PathBuf, ()>,
+) -> Result<Vec<PlannedItem>, OpError> {
+    let mut planned = Vec::with_capacity(items.len());
+    for item in items {
+        let source = identity(&item.trashed).map_err(|e| match e.kind() {
+            io::ErrorKind::NotFound => OpError::NotFound(item.trashed.clone()),
+            _ => io_err(&item.trashed)(e),
+        })?;
+        let parent = item.original.parent().ok_or_else(|| OpError::NotFound(item.original.clone()))?;
+        let name = file_name_os(&item.original)?;
+        match std::fs::metadata(parent) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => return Err(OpError::NotAFolder(parent.to_path_buf())),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                if !recreate_folders {
+                    return Err(OpError::FolderGone(outermost_missing(parent)));
+                }
+            }
+            Err(e) => return Err(io_err(parent)(e)),
+        }
+        let is_dir = source.kind == EntryKind::Dir && !read_package_path(&item.trashed);
+        let target = if exists(&item.original) || reserved.contains_key(&item.original) {
+            keep_both_avoiding(parent, name, is_dir, reserved)
+        } else {
+            item.original.clone()
+        };
+        reserved.insert(target.clone(), ());
+        planned.push(PlannedItem {
+            source: Some(item.trashed.clone()),
+            target,
+            conflict: false,
+            bytes: 0,
+            source_identity: Some(source),
+            target_identity: None,
+        });
+    }
+    Ok(planned)
+}
+
+/// The outermost missing folder on the way to `path` ("Projects" when
+/// `Projects/2026` are both gone), the one the user is asked to recreate.
+fn outermost_missing(path: &Path) -> PathBuf {
+    let mut missing = path.to_path_buf();
+    for ancestor in path.ancestors().skip(1) {
+        if exists(ancestor) {
+            break;
+        }
+        missing = ancestor.to_path_buf();
+    }
+    missing
+}
+
+fn keep_both_avoiding(dir: &Path, name: &OsStr, is_dir: bool, reserved: &HashMap<PathBuf, ()>) -> PathBuf {
+    keep_both_candidates(dir, name, is_dir)
+        .find(|candidate| !exists(candidate) && !reserved.contains_key(candidate))
+        .expect("keep-both candidates are unbounded")
 }
 
 /// [`plan`], with a cancellation check between entries and inside tree measurement.
@@ -1411,6 +1512,7 @@ pub fn plan_cancellable(request: Request, cancel: &AtomicBool) -> Result<Plan, O
             }
             items
         }
+        Request::PutBack { items, recreate_folders } => plan_put_back(items, *recreate_folders, &mut reserved)?,
         Request::MakeAlias { paths } | Request::MakeSymlink { paths } => {
             let kind = if matches!(request, Request::MakeAlias { .. }) { LinkKind::Alias } else { LinkKind::Symlink };
             let mut items = Vec::new();

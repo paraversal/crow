@@ -326,6 +326,10 @@ impl Places {
             | R::MakeSymlink { paths }
             | R::SetTags { paths, .. } => (parents(&mut paths.iter()), None),
             R::Copy { paths, into } | R::Move { paths, into } => (parents(&mut paths.iter()), Some(into.clone())),
+            // The Trash folders and the folders the items go back to.
+            R::PutBack { items, .. } => {
+                (parents(&mut items.iter().flat_map(|item| [&item.trashed, &item.original])), None)
+            }
         };
         Self { from, into }
     }
@@ -647,6 +651,9 @@ fn plan_paths(plan: &Plan) -> Vec<&Path> {
         | Request::SetTags { paths, .. } => paths.iter().map(PathBuf::as_path).collect(),
         Request::Copy { paths, into } | Request::Move { paths, into } => {
             paths.iter().map(PathBuf::as_path).chain(std::iter::once(into.as_path())).collect()
+        }
+        Request::PutBack { items, .. } => {
+            items.iter().flat_map(|item| [item.trashed.as_path(), item.original.as_path()]).collect()
         }
     };
     for item in &plan.items {
