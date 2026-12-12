@@ -19,7 +19,7 @@ use gpui::{
 
 use crate::actions::{
     AddToShelf, AddToSidebar, ApplyThemeEverywhere, CalculateFolderSizes, ClearShelf, CloseTab, CopyShelfHere,
-    CycleRightSidebar, EditPath, EditSavedSearch, EmptyTrash, GoBack, GoForward, GoToFolder, GoToTrash,
+    CycleRightSidebar, EditPath, EditSavedSearch, EmptyTrash, GoBack, GoForward, GoToFolder, GoToRecents, GoToTrash,
     IconCaptionLines, IconCaptionOff, IconSizeCompact, IconSizeLarge, IconSizeStandard, KeyboardShortcuts, Minimize,
     MoveDown, MoveShelfHere, MoveUp, NewTab, NewWindow, NextTab, OpenParent, PaletteOpenInTab, PathHover, PathUnhover,
     PluginCommand, PluginCommandResult, PreviousTab, RemoveSavedSearch, ResetFolderView, SaveSearch, SearchEverything,
@@ -913,6 +913,15 @@ impl CrowWindow {
         cx.notify();
     }
 
+    fn go_to_recents(&mut self, _: &GoToRecents, window: &mut Window, cx: &mut Context<Self>) {
+        if self.search.is_some() {
+            self.close_search(window, cx);
+        }
+        self.walk_visit = None;
+        self.pane().update(cx, |pane, cx| pane.open_recents(window, cx));
+        cx.notify();
+    }
+
     /// Measure folders once, even when automatic folder sizes are off.
     fn calculate_folder_sizes(&mut self, _: &CalculateFolderSizes, _: &mut Window, cx: &mut Context<Self>) {
         let search = self.active_search(cx);
@@ -1028,6 +1037,7 @@ impl CrowWindow {
             modified: None,
             created: None,
             added: None,
+            opened: None,
         };
         (Some(InfoTarget::Single { entry, items }), Some(InfoKey::Single(path)))
     }
@@ -2996,6 +3006,7 @@ impl CrowWindow {
                 .map_or_else(|| "Saved search (unavailable)".to_owned(), |query| query.name.clone()),
             Location::Tag(id) => id.as_str().to_owned(),
             Location::Trash => crow_core::Place::Trash.title().to_owned(),
+            Location::Recents => crow_core::Place::Recents.title().to_owned(),
         }
     }
 
@@ -3164,6 +3175,10 @@ impl CrowWindow {
                         self.pane().update(cx, |pane, cx| pane.open_trash(cx));
                         self.focus_center(window, cx);
                     }
+                    Location::Recents => {
+                        self.walk_visit = None;
+                        self.pane().update(cx, |pane, cx| pane.open_recents(window, cx));
+                    }
                 }
             }
             SidebarEvent::ShowSpace(dir) => {
@@ -3200,6 +3215,10 @@ impl CrowWindow {
                         self.open_tab_at(origin, window, cx);
                         self.pane().update(cx, |pane, cx| pane.open_trash(cx));
                     }
+                    Location::Recents => {
+                        self.open_tab_at(origin, window, cx);
+                        self.pane().update(cx, |pane, cx| pane.open_recents(window, cx));
+                    }
                 }
             }
             SidebarEvent::EditSavedQuery(id) => self.edit_saved_search_by_id(id.clone(), window, cx),
@@ -3217,10 +3236,9 @@ impl CrowWindow {
     /// Vim marks: `m x` marks the folder shown as favorite `x`; `'x` goes there.
     fn mark(&mut self, key: char, set: bool, window: &mut Window, cx: &mut Context<Self>) {
         let pane = self.pane().read(cx);
-        let target = if pane.in_trash() {
-            crow_core::FavoriteTarget::Place(crow_core::Place::Trash)
-        } else {
-            crow_core::FavoriteTarget::Folder(pane.current_dir(cx))
+        let target = match pane.location().place() {
+            Some(place) => crow_core::FavoriteTarget::Place(place),
+            None => crow_core::FavoriteTarget::Folder(pane.current_dir(cx)),
         };
         if set {
             ui::edit_sidebar(SidebarEdit::SetKey { target, key }, cx);
@@ -3815,6 +3833,7 @@ impl CrowWindow {
             CommandId::ReviewGitChanges => self.review_git_command(&crate::actions::ReviewGitChanges, window, cx),
             CommandId::Quit => operation_ui::quit(cx),
             CommandId::GoToTrash => self.go_to_trash(&GoToTrash, window, cx),
+            CommandId::GoToRecents => self.go_to_recents(&GoToRecents, window, cx),
             CommandId::Paste | CommandId::PasteMove | CommandId::NewFolder | CommandId::NewFile
                 if self.pane().read(cx).folder().is_none() || self.pane().read(cx).in_trash() =>
             {
@@ -4366,6 +4385,7 @@ impl Render for CrowWindow {
             .on_action(cx.listener(Self::open_parent))
             .on_action(cx.listener(Self::go_back))
             .on_action(cx.listener(Self::go_to_trash))
+            .on_action(cx.listener(Self::go_to_recents))
             .on_action(cx.listener(Self::go_forward))
             .on_action(cx.listener(Self::go_to_folder))
             .on_action(cx.listener(Self::edit_path))

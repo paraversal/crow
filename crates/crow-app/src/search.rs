@@ -191,6 +191,8 @@ pub struct SearchView {
     saved: Option<SavedQuery>,
     /// A Tag destination: a fixed tag predicate over Spotlight's index.
     tag: Option<TagId>,
+    /// The Recents destination: Finder's Recents query, newest opened first.
+    recents: bool,
     /// A unique owner id, so a reply can name its tab/session.
     session_id: u64,
     /// Bumped when the persisted spec is replaced by an external edit.
@@ -335,6 +337,8 @@ struct Row {
     /// A dot name or the Finder hidden flag; drawn dimmed, spoken as "hidden".
     hidden: bool,
     modified: Option<SystemTime>,
+    /// When it was last opened: set only for Recents rows, which show it instead.
+    opened: Option<SystemTime>,
     score: u32,
     /// A hit on the file name, as opposed to contents only.
     name_match: bool,
@@ -519,6 +523,26 @@ impl SearchView {
         Self::build(home.clone(), home, show_hidden, String::new(), true, None, Some(tag), cx)
     }
 
+    /// Finder's Recents: the documents under the home folder that have been opened,
+    /// newest first, with their last-opened dates. The text field narrows it by name.
+    pub fn recents(home: PathBuf, show_hidden: bool, cx: &mut Context<Self>) -> Self {
+        let mut search = Self::build(home.clone(), home, show_hidden, String::new(), true, None, None, cx);
+        search.recents = true;
+        search.title = crow_core::Place::Recents.title().to_owned();
+        search.scope = Scope::ThisMac;
+        search.matching = Match::Names;
+        search.search_includes_hidden = true;
+        search.input.update(cx, |input, cx| input.set_placeholder("Search Recents", cx));
+        search.start_search("", cx);
+        search.spawn_clock(cx);
+        search
+    }
+
+    #[cfg(test)]
+    pub fn is_recents(&self) -> bool {
+        self.recents
+    }
+
     #[allow(clippy::too_many_arguments)] // the saved/tag constructors share one setup path
     fn build(
         folder: PathBuf,
@@ -553,7 +577,7 @@ impl SearchView {
                 if this.show_skipped {
                     this.show_skipped = false;
                     cx.notify();
-                } else if this.saved.is_some() || this.tag.is_some() {
+                } else if this.is_destination() {
                     cx.emit(SearchEvent::FocusResults);
                 } else {
                     cx.emit(SearchEvent::Close);
@@ -634,6 +658,7 @@ impl SearchView {
         let mut search = Self {
             saved: saved.clone(),
             tag,
+            recents: false,
             session_id: next_session_id(),
             spec_generation: 0,
             run_started: SystemTime::now(),
@@ -717,7 +742,7 @@ impl SearchView {
         if !query.trim().is_empty() || ((saved.is_some() || search.tag.is_some()) && !search.predicates.is_empty()) {
             search.start_search(&query, cx);
         }
-        if search.saved.is_some() || search.tag.is_some() {
+        if search.is_destination() {
             search.spawn_clock(cx);
         }
         search
@@ -1003,10 +1028,10 @@ impl SearchView {
     /// an external edit, an exclusion reload or a rolling date tick.
     pub fn refresh_now(&mut self, cx: &mut Context<Self>) {
         let query = self.input.read(cx).text().to_owned();
-        if query.trim().is_empty() && self.predicates.is_empty() {
+        if query.trim().is_empty() && self.predicates.is_empty() && !self.recents {
             return;
         }
-        self.start_search_mode(&query, self.saved.is_some() || self.tag.is_some(), cx);
+        self.start_search_mode(&query, self.is_destination(), cx);
     }
 
     /// The saved record changed in `saved-queries.toml` (or this session just
@@ -1081,7 +1106,7 @@ impl SearchView {
     }
 
     pub fn is_destination(&self) -> bool {
-        self.saved.is_some() || self.tag.is_some()
+        self.saved.is_some() || self.tag.is_some() || self.recents
     }
 
     /// The tag predicate the form should prefill when saving from this session.
@@ -1179,7 +1204,8 @@ impl SearchView {
         let control = Control::new();
         self.control = control.clone();
         let query = query.trim().to_owned();
-        let metadata_only = query.is_empty() && !self.predicates.is_empty();
+        // Recents is always a metadata list, ordered by last-opened date.
+        let metadata_only = self.recents || (query.is_empty() && !self.predicates.is_empty());
         let idle = query.is_empty() && !metadata_only;
         self.metadata_only = metadata_only;
         self.run_id = RunId {
@@ -1271,25 +1297,36 @@ impl SearchView {
             let effects = crate::effects::effects(cx);
             let cancel = control.cancel_flag();
             let run = run_id.clone();
+            let recents = self.recents.then(|| self.home.clone());
             cx.background_spawn(async move {
                 let hits = tx.clone();
                 let hits_for_done = tx.clone();
                 let run_for_hits = run.clone();
-                let result = match expression {
-                    Some(expression) => effects.spotlight_expression(
-                        &expression,
-                        Box::new(move |batch| {
-                            let _ = hits.unbounded_send(Update::Spotlight(batch, run_for_hits.clone()));
-                        }),
-                        &cancel,
-                    ),
-                    None => effects.spotlight_names(
+                let result = match (recents, expression) {
+                    (Some(home), _) => effects.spotlight_recents(
+                        &home,
                         &query_text,
                         Box::new(move |batch| {
                             let _ = hits.unbounded_send(Update::Spotlight(batch, run_for_hits.clone()));
                         }),
                         &cancel,
                     ),
+                    (None, expression) => match expression {
+                        Some(expression) => effects.spotlight_expression(
+                            &expression,
+                            Box::new(move |batch| {
+                                let _ = hits.unbounded_send(Update::Spotlight(batch, run_for_hits.clone()));
+                            }),
+                            &cancel,
+                        ),
+                        None => effects.spotlight_names(
+                            &query_text,
+                            Box::new(move |batch| {
+                                let _ = hits.unbounded_send(Update::Spotlight(batch, run_for_hits.clone()));
+                            }),
+                            &cancel,
+                        ),
+                    },
                 };
                 let _ = hits_for_done.unbounded_send(Update::SpotlightDone(result, run));
             })
@@ -1547,7 +1584,17 @@ impl SearchView {
             return;
         }
         self.metadata_order_dirty = false;
-        self.results.sort_by(|a, b| crow_core::natural_order(&a.name, &b.name).then_with(|| a.path.cmp(&b.path)));
+        if self.recents {
+            // Newest opened first, as Finder's Recents.
+            self.results.sort_by(|a, b| {
+                b.opened
+                    .cmp(&a.opened)
+                    .then_with(|| crow_core::natural_order(&a.name, &b.name))
+                    .then_with(|| a.path.cmp(&b.path))
+            });
+        } else {
+            self.results.sort_by(|a, b| crow_core::natural_order(&a.name, &b.name).then_with(|| a.path.cmp(&b.path)));
+        }
         self.reindex_rows();
         if let Some(path) = self.selection.cursor().cloned()
             && let Some(&index) = self.by_path.get(&path)
@@ -2047,7 +2094,7 @@ impl SearchView {
     pub fn disk_violations(&self, cx: &App, strict: bool) -> Vec<crate::fuzz::Violation> {
         use crate::fuzz::Violation;
         let mut out = Vec::new();
-        if self.saved.is_some() || self.tag.is_some() || self.scope != Scope::Folder {
+        if self.is_destination() || self.scope != Scope::Folder {
             return out;
         }
         if self.searching || self.refreshing || self.stale || self.error.is_some() {
@@ -2123,6 +2170,9 @@ impl SearchView {
         }
         if let Some(tag) = &self.tag {
             return format!("No results for tag \"{}\" in {scope}", tag.as_str());
+        }
+        if self.recents {
+            return "No recent documents".to_owned();
         }
         if self.saved.is_some() {
             return format!("No results for \"{}\" in {scope}", self.title);
@@ -2321,7 +2371,7 @@ impl SearchView {
     }
 
     fn set_scope(&mut self, scope: Scope, cx: &mut Context<Self>) {
-        if self.tag.is_some() || self.scope == scope {
+        if self.tag.is_some() || self.recents || self.scope == scope {
             return;
         }
         self.scope = scope;
@@ -2338,7 +2388,7 @@ impl SearchView {
 
     /// Store the user's choice and rerun the current query. Spotlight ignores it.
     pub fn set_match(&mut self, matching: Match, cx: &mut Context<Self>) {
-        if self.tag.is_some() || self.scope == Scope::ThisMac || self.matching == matching {
+        if self.tag.is_some() || self.recents || self.scope == Scope::ThisMac || self.matching == matching {
             return;
         }
         self.matching = matching;
@@ -2654,7 +2704,7 @@ impl SearchView {
     }
 
     fn search_everything(&mut self, _: &SearchEverything, _: &mut Window, cx: &mut Context<Self>) {
-        if self.tag.is_some() {
+        if self.tag.is_some() || self.recents {
             return;
         }
         self.set_everything(!self.everything, cx);
@@ -3074,7 +3124,7 @@ impl SearchView {
                 .when_some(reveal(80.), |save, width| save.max_w(width).overflow_hidden().whitespace_nowrap())
                 .child(save_label),
         );
-        let destination = self.saved.is_some() || self.tag.is_some();
+        let destination = self.is_destination();
         let title = destination.then(|| {
             // The destination title stays visible; Done would imply closing the tab.
             div()
@@ -3654,7 +3704,8 @@ impl SearchView {
             .text_color(muted)
             .border_b_1()
             .border_color(border);
-        for (i, title) in ["Name", "Folder", "Modified"].into_iter().enumerate().filter(|(i, _)| widths[*i] > 0.0) {
+        let date_title = if self.recents { "Last Opened" } else { "Modified" };
+        for (i, title) in ["Name", "Folder", date_title].into_iter().enumerate().filter(|(i, _)| widths[*i] > 0.0) {
             let cell = div()
                 .id(("search-column", i))
                 .debug_selector(move || format!("search-column-{i}"))
@@ -3834,6 +3885,7 @@ impl SearchView {
         let selection_bg = if focused { active_selection(theme) } else { inactive_selection(theme) };
         let count = self.results.len();
         let cursor = self.cursor;
+        let recents = self.recents;
         let cloud_visible: Vec<PathBuf> =
             range.clone().filter_map(|i| self.results.get(i)).map(|row| row.path.clone()).collect();
         if let Some(service) = cx.try_global::<CloudStatusService>() {
@@ -4131,7 +4183,7 @@ impl SearchView {
                                 .text_size(px(12.))
                                 .text_color(muted)
                                 .debug_selector(move || format!("search-modified-{i}"))
-                                .child(format_time_short(row.modified)),
+                                .child(format_time_short(if recents { row.opened } else { row.modified })),
                         )
                     })
                     .into_any_element()
@@ -4469,7 +4521,10 @@ impl Row {
         if self.hidden {
             label.push_str(", hidden");
         }
-        label.push_str(&format!(", in {}, modified {}", self.folder, format_time(self.modified)));
+        match self.opened {
+            Some(opened) => label.push_str(&format!(", in {}, opened {}", self.folder, format_time(Some(opened)))),
+            None => label.push_str(&format!(", in {}, modified {}", self.folder, format_time(self.modified))),
+        }
         if let Some((line, text, _)) = &self.content {
             label.push_str(&format!(", line {line}: {text}"));
         }
@@ -4503,7 +4558,23 @@ impl Row {
         let ranges = ascii_match_ranges(&name, query);
         // Spotlight carries no Finder hidden flag; a dot name is all it can tell.
         let hidden = name.starts_with('.');
-        Self::new(hit.path, hit.is_dir, hit.is_package, hidden, hit.modified, 0, true, true, ranges, None, home, None)
+        let opened = hit.last_used;
+        let mut row = Self::new(
+            hit.path,
+            hit.is_dir,
+            hit.is_package,
+            hidden,
+            hit.modified,
+            0,
+            true,
+            true,
+            ranges,
+            None,
+            home,
+            None,
+        );
+        row.opened = opened;
+        row
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4536,6 +4607,7 @@ impl Row {
             is_package,
             hidden,
             modified,
+            opened: None,
             score,
             name_match,
             strong_name,

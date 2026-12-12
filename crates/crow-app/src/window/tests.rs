@@ -17845,6 +17845,7 @@ fn a_watcher_batch_prunes_only_the_paths_it_removed(cx: &mut TestAppContext) {
                 modified: None,
                 created: None,
                 added: None,
+                opened: None,
             })
             .collect()
     };
@@ -17898,6 +17899,7 @@ fn selection_totals_follow_every_selection_change(cx: &mut TestAppContext) {
         modified: None,
         created: None,
         added: None,
+        opened: None,
     };
     let entries =
         vec![entry("a.txt", 10, false), entry("b.txt", 20, false), entry("dir", 0, true), entry("c.txt", 30, false)];
@@ -17976,6 +17978,7 @@ fn a_removed_selected_row_does_not_keep_the_cursor(cx: &mut TestAppContext) {
         modified: None,
         created: None,
         added: None,
+        opened: None,
     };
     let entries = vec![entry("a.txt"), entry("b.txt")];
     cx.update(|cx| folder.update(cx, |folder, cx| folder.replace_entries_for_test(entries.clone(), None, cx)));
@@ -18022,6 +18025,7 @@ fn synthetic_folder(
             modified: None,
             created: None,
             added: None,
+            opened: None,
         })
         .collect();
     cx.update(|cx| folder.update(cx, |folder, cx| folder.replace_entries_for_test(entries.clone(), None, cx)));
@@ -18347,6 +18351,7 @@ fn a_large_select_when_present_avoids_quadratic_apply(cx: &mut TestAppContext) {
                     modified: None,
                     created: None,
                     added: None,
+                    opened: None,
                 }
             })
             .collect();
@@ -18776,6 +18781,7 @@ fn tag_destination_searches_spotlight_and_survives_history(cx: &mut TestAppConte
         is_package: false,
         modified: None,
         size: 0,
+        last_used: None,
     };
     cx.update(|_, cx| {
         crate::effects::recording(cx).expect("recording effects").set_spotlight_hits(vec![vec![hit.clone()]])
@@ -18804,8 +18810,7 @@ fn tag_destination_searches_spotlight_and_survives_history(cx: &mut TestAppConte
     );
 
     // A batch from an older folder/title or spec cannot change this snapshot.
-    let stale =
-        crow_macos::SpotlightHit { path: root.join("alpha"), is_dir: true, is_package: false, modified: None, size: 0 };
+    let stale = crow_macos::SpotlightHit { path: root.join("alpha"), is_dir: true, ..Default::default() };
     session.update(&mut cx, |search, cx| search.inject_stale_spotlight_for_test(vec![stale], cx));
     assert_eq!(session.read_with(&cx, |search, _| search.result_paths()), [root.join("notes.txt")]);
 
@@ -18871,6 +18876,7 @@ fn saved_query_tags_and_text_use_one_spotlight_expression(cx: &mut TestAppContex
         is_package: false,
         modified: None,
         size: 0,
+        last_used: None,
     };
     cx.update(|_, cx| crate::effects::recording(cx).expect("recording effects").set_spotlight_hits(vec![vec![hit]]));
     cx.simulate_keystrokes("tab down down enter");
@@ -20233,6 +20239,7 @@ fn spotlight_reports(cx: &mut VisualTestContext, paths: &[PathBuf]) {
             is_package: false,
             modified: None,
             size: 0,
+            last_used: None,
         })
         .collect();
     cx.update(|_, cx| crate::effects::recording(cx).expect("recording effects").set_spotlight_hits(vec![hits]));
@@ -24361,4 +24368,104 @@ fn new_items_and_paste_are_refused_in_the_trash_from_the_palette(cx: &mut TestAp
     settle(&view, &mut cx);
     assert_eq!(status(&cx).as_deref(), Some("Nothing new can be made in the Trash"));
     assert_eq!(std::fs::read_dir(root.join(".Trash")).unwrap().count(), 0, "no folder was made");
+}
+
+// ----- M12 B2: Recents, Date Created and Date Last Opened -----
+
+fn at(secs: u64) -> std::time::SystemTime {
+    std::time::UNIX_EPOCH + Duration::from_secs(secs)
+}
+
+#[gpui::test]
+fn cmd_shift_f_opens_recents_newest_opened_first_and_the_sidebar_row_does_too(cx: &mut TestAppContext) {
+    let root = fixture("recents");
+    let (view, mut cx) = open(cx, &root);
+    let hit = |name: &str, opened: u64| crow_macos::SpotlightHit {
+        path: root.join(name),
+        last_used: Some(at(opened)),
+        ..Default::default()
+    };
+    let hits = vec![hit("old.txt", 100), hit("new.txt", 300), hit("mid.txt", 200)];
+    cx.update(|_, cx| {
+        crate::effects::recording(cx).expect("recording effects").set_spotlight_hits(vec![hits.clone(), hits.clone()])
+    });
+    effect_calls(&mut cx);
+    cx.simulate_keystrokes("cmd-shift-f");
+    wait_for_pane_search(&view, &mut cx);
+    assert_eq!(pane(&view, &cx).read_with(&cx, |pane, _| pane.location().clone()), Location::Recents);
+    let session = pane(&view, &cx).read_with(&cx, |pane, _| pane.saved_session()).expect("the Recents session");
+    assert!(session.read_with(&cx, |search, _| search.is_recents()));
+    assert_eq!(session.read_with(&cx, |search, _| search.title().to_owned()), "Recents");
+    assert_eq!(
+        session.read_with(&cx, |search, _| search.result_paths()),
+        [root.join("new.txt"), root.join("mid.txt"), root.join("old.txt")],
+        "newest opened first, whatever order Spotlight sent"
+    );
+    assert!(
+        effect_calls(&mut cx)
+            .iter()
+            .any(|call| matches!(call, crate::effects::Call::SpotlightRecents(name) if name.is_empty())),
+        "Recents asks Spotlight for Finder's query"
+    );
+    assert_eq!(view.read_with(&cx, |w, cx| w.location_name(&Location::Recents, cx)), "Recents");
+
+    // Back leaves it; the sidebar's Recents row (first in Favorites) opens it again.
+    cx.dispatch_action(GoBack);
+    settle(&view, &mut cx);
+    assert_eq!(dir(&view, &cx), root.to_path_buf());
+    let sidebar = view.read_with(&cx, |w, _| w.sidebar.clone());
+    let index = sidebar
+        .read_with(&cx, |sidebar, cx| sidebar.index_of_location(&Location::Recents, cx))
+        .expect("the default sidebar has a Recents row");
+    cx.simulate_keystrokes("tab");
+    sidebar.update(&mut cx, |sidebar, cx| sidebar.set_cursor_for_test(index, cx));
+    cx.simulate_keystrokes("enter");
+    wait_for_pane_search(&view, &mut cx);
+    assert_eq!(pane(&view, &cx).read_with(&cx, |pane, _| pane.location().clone()), Location::Recents);
+}
+
+#[gpui::test]
+fn date_last_opened_fills_from_one_spotlight_query_and_sorts_newest_first(cx: &mut TestAppContext) {
+    let root = fixture("last-opened");
+    std::fs::write(root.join("a.txt"), "a").unwrap();
+    std::fs::write(root.join("b.txt"), "b").unwrap();
+    let (view, mut cx) = open(cx, &root);
+    cx.update(|_, cx| {
+        crate::effects::recording(cx).expect("recording effects").set_last_opened(std::collections::HashMap::from([
+            (root.join("a.txt"), at(100)),
+            (root.join("notes.txt"), at(300)),
+            (root.join("b.txt"), at(200)),
+        ]))
+    });
+    effect_calls(&mut cx);
+    write_config(
+        &view,
+        &mut cx,
+        "views.toml",
+        &format!("[folder.\"{}\"]\nsort = \"opened\"\ncolumns = [\"opened\", \"created\"]\n", root.display()),
+    );
+    wait_until(&mut cx, "the last-opened sort", |cx| {
+        rows(&view, cx).get(2).is_some_and(|(name, _)| name == "notes.txt")
+    });
+    let names: Vec<String> = rows(&view, &cx).into_iter().map(|(name, _)| name).collect();
+    assert_eq!(names, ["alpha", "beta", "notes.txt", "b.txt", "a.txt"], "folders first, then newest opened first");
+    assert_eq!(pane(&view, &cx).read_with(&cx, |pane, _| pane.column_titles()), ["Date Last Opened", "Date Created"]);
+    let calls = effect_calls(&mut cx);
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|call| matches!(call, crate::effects::Call::LastOpenedIn(dir) if *dir == root.to_path_buf()))
+            .count(),
+        1,
+        "one Spotlight query for the folder"
+    );
+
+    // Off again: no more queries for a folder that doesn't show the column.
+    write_config(&view, &mut cx, "views.toml", "");
+    pane(&view, &cx).update(&mut cx, |pane, cx| pane.navigate(root.join("alpha"), cx));
+    settle(&view, &mut cx);
+    assert!(
+        !effect_calls(&mut cx).iter().any(|call| matches!(call, crate::effects::Call::LastOpenedIn(_))),
+        "a folder without the column asks Spotlight nothing"
+    );
 }

@@ -120,6 +120,8 @@ actions!(
         PutBack,
         /// Go ▸ Trash: show every volume's Trash as one folder.
         GoToTrash,
+        /// Go ▸ Recents (⇧⌘F): the documents you opened, newest first.
+        GoToRecents,
         CopyFiles,
         CutFiles,
         PasteFiles,
@@ -364,6 +366,7 @@ pub fn finder_keymap() -> Vec<KeyBinding> {
         KeyBinding::new("cmd-[", GoBack, Some("Crow")),
         KeyBinding::new("cmd-]", GoForward, Some("Crow")),
         KeyBinding::new("cmd-shift-g", GoToFolder, Some("Crow")),
+        KeyBinding::new("cmd-shift-f", GoToRecents, Some("Crow")),
         KeyBinding::new("cmd-l", EditPath, Some("Crow")),
         KeyBinding::new("cmd-t", NewTab, Some("Crow")),
         KeyBinding::new("cmd-w", CloseTab, Some("Crow")),
@@ -448,6 +451,7 @@ pub fn finder_keymap() -> Vec<KeyBinding> {
         KeyBinding::new("cmd-[", NoAction {}, Some("Sheet")),
         KeyBinding::new("cmd-]", NoAction {}, Some("Sheet")),
         KeyBinding::new("cmd-shift-g", NoAction {}, Some("Sheet")),
+        KeyBinding::new("cmd-shift-f", NoAction {}, Some("Sheet")),
         KeyBinding::new("cmd-l", NoAction {}, Some("Sheet")),
         KeyBinding::new("cmd-t", NoAction {}, Some("Sheet")),
         KeyBinding::new("cmd-w", NoAction {}, Some("Sheet")),

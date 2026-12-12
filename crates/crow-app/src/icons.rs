@@ -246,6 +246,7 @@ fn symbol_name(glyph: Glyph) -> Option<&'static str> {
         Glyph::ExternalDrive => "externaldrive",
         Glyph::Trash => "trash",
         Glyph::TrashFull => "trash.fill",
+        Glyph::Clock => "clock",
         _ => return None,
     })
 }

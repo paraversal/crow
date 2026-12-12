@@ -785,6 +785,7 @@ mod tests {
             modified: None,
             created: None,
             added: None,
+            opened: None,
         }
     }
 

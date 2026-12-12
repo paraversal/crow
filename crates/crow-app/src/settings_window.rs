@@ -3653,7 +3653,7 @@ fn font_index(fonts: &[String], family: &str) -> usize {
     fonts.iter().position(|name| (name == "System" && family.is_empty()) || name == family).unwrap_or(0)
 }
 
-const SORT_LABELS: [&str; 5] = ["Name", "Size", "Kind", "Modified", "Added"];
+const SORT_LABELS: [&str; 7] = ["Name", "Size", "Kind", "Modified", "Added", "Created", "Opened"];
 
 /// In `direction_index` order: no `ascending` key, then ascending, then descending.
 const DIRECTION_LABELS: [&str; 3] = ["Usual order (A to Z, newest first)", "Ascending", "Descending"];
@@ -3678,6 +3678,8 @@ fn sort_key_index(key: SortKey) -> usize {
         SortKey::Kind => 2,
         SortKey::Modified => 3,
         SortKey::Added => 4,
+        SortKey::Created => 5,
+        SortKey::Opened => 6,
     }
 }
 
@@ -3687,7 +3689,9 @@ fn sort_key_at(index: usize) -> SortKey {
         1 => SortKey::Size,
         2 => SortKey::Kind,
         3 => SortKey::Modified,
-        _ => SortKey::Added,
+        4 => SortKey::Added,
+        5 => SortKey::Created,
+        _ => SortKey::Opened,
     }
 }
 

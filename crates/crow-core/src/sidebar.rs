@@ -18,7 +18,8 @@ pub const DEFAULT_SIDEBAR: &str = r##"# Crow sidebar. Crow updates this file whe
 # an optional `icon` (a short text or emoji shown before the title; none by default).
 # Items take:
 #   path   the folder ("~" is your home folder)
-#   place  instead of a path, a built-in place: "trash" (every volume's Trash)
+#   place  instead of a path, a built-in place: "recents" (the documents you
+#          opened, newest first) or "trash" (every volume's Trash)
 #   name   label, if not the folder's own name
 #   icon   a short text or emoji shown instead of the folder icon
 #   color  a theme role ("accent", "error", …), a color name (red, orange,
@@ -29,6 +30,7 @@ pub const DEFAULT_SIDEBAR: &str = r##"# Crow sidebar. Crow updates this file whe
 [[group]]
 name = "Favorites"
 items = [
+  { place = "recents" },
   { path = "~" },
   { path = "~/Desktop" },
   { path = "~/Documents" },
@@ -822,7 +824,8 @@ mod tests {
         assert_eq!(c.group.len(), 1);
         assert_eq!(c.recent, RecentConfig::default());
         let favorites = c.favorites(Path::new(HOME));
-        assert_eq!(favorites[0].1[1].path(), Some(Path::new("/Users/me/Desktop")));
+        assert_eq!(favorites[0].1[0].location(), Location::Recents, "Recents starts Favorites");
+        assert_eq!(favorites[0].1[2].path(), Some(Path::new("/Users/me/Desktop")));
         let last = favorites[0].1.last().unwrap();
         assert_eq!((last.place(), last.location()), (Some(Place::Trash), Location::Trash), "Trash ends Favorites");
     }
@@ -916,12 +919,18 @@ show = true
         let dir = tempfile::tempdir().unwrap();
         let d = dir.path();
         load_sidebar(d).unwrap();
-        // Desktop (1) to the end of the list.
-        edit(d, SidebarEdit::Move { from: (0, 1), to: (0, 6) });
-        assert_eq!(paths(d, 0), ["~", "~/Documents", "~/Downloads", "/Applications", "place:trash", "~/Desktop"]);
+        // Desktop (2) to the end of the list.
+        edit(d, SidebarEdit::Move { from: (0, 2), to: (0, 7) });
+        assert_eq!(
+            paths(d, 0),
+            ["place:recents", "~", "~/Documents", "~/Downloads", "/Applications", "place:trash", "~/Desktop"]
+        );
         // And back to the top.
-        edit(d, SidebarEdit::Move { from: (0, 5), to: (0, 0) });
-        assert_eq!(paths(d, 0), ["~/Desktop", "~", "~/Documents", "~/Downloads", "/Applications", "place:trash"]);
+        edit(d, SidebarEdit::Move { from: (0, 6), to: (0, 0) });
+        assert_eq!(
+            paths(d, 0),
+            ["~/Desktop", "place:recents", "~", "~/Documents", "~/Downloads", "/Applications", "place:trash"]
+        );
 
         std::fs::write(
             d.join("sidebar.toml"),
@@ -943,12 +952,15 @@ show = true
         let d = dir.path();
         load_sidebar(d).unwrap();
         // Documents past Downloads: the bottom half of a row inserts after that row.
-        edit(d, SidebarEdit::Move { from: (0, 2), to: (0, 4) });
-        assert_eq!(paths(d, 0), ["~", "~/Desktop", "~/Downloads", "~/Documents", "/Applications", "place:trash"]);
+        edit(d, SidebarEdit::Move { from: (0, 3), to: (0, 5) });
+        assert_eq!(
+            paths(d, 0),
+            ["place:recents", "~", "~/Desktop", "~/Downloads", "~/Documents", "/Applications", "place:trash"]
+        );
         let before = paths(d, 0);
         // Dropping on either half of the dragged favorite itself changes nothing.
-        edit(d, SidebarEdit::Move { from: (0, 2), to: (0, 2) });
-        edit(d, SidebarEdit::Move { from: (0, 2), to: (0, 3) });
+        edit(d, SidebarEdit::Move { from: (0, 3), to: (0, 3) });
+        edit(d, SidebarEdit::Move { from: (0, 3), to: (0, 4) });
         assert_eq!(paths(d, 0), before);
     }
 
@@ -960,7 +972,7 @@ show = true
         edit(d, SidebarEdit::Add { target: projects.clone(), at: (0, 1) });
         assert_eq!(paths(d, 0)[1], "~/Projects", "written home-relative");
         edit(d, SidebarEdit::Add { target: projects, at: (0, 3) });
-        assert_eq!(paths(d, 0).len(), 7, "already there: not added twice");
+        assert_eq!(paths(d, 0).len(), 8, "already there: not added twice");
         edit(d, SidebarEdit::Remove((0, 1)));
         assert!(!paths(d, 0).contains(&"~/Projects".to_owned()));
 
@@ -989,12 +1001,22 @@ show = true
         );
         assert_eq!(
             paths(d, 0),
-            ["~", "~/Projects", "~/Work", "~/Desktop", "~/Documents", "~/Downloads", "/Applications", "place:trash"]
+            [
+                "place:recents",
+                "~/Projects",
+                "~/Work",
+                "~",
+                "~/Desktop",
+                "~/Documents",
+                "~/Downloads",
+                "/Applications",
+                "place:trash"
+            ]
         );
         // A duplicate is skipped and does not push the new path past the slot.
         edit(d, SidebarEdit::AddMany { paths: vec!["/Users/me/Work".into(), "/Users/me/Play".into()], at: (0, 0) });
-        assert_eq!(paths(d, 0)[0..2], ["~/Play", "~"], "the duplicate does not shift the new path");
-        assert_eq!(paths(d, 0).len(), 9);
+        assert_eq!(paths(d, 0)[0..2], ["~/Play", "place:recents"], "the duplicate does not shift the new path");
+        assert_eq!(paths(d, 0).len(), 10);
     }
 
     #[test]
@@ -1003,7 +1025,7 @@ show = true
         let d = dir.path();
         let trash = FavoriteTarget::Place(Place::Trash);
         // Removed like any favorite, and added back by its place, never twice.
-        edit(d, SidebarEdit::Remove((0, 5)));
+        edit(d, SidebarEdit::Remove((0, 6)));
         assert!(!paths(d, 0).contains(&"place:trash".to_owned()));
         edit(d, SidebarEdit::Add { target: trash.clone(), at: (0, 0) });
         edit(d, SidebarEdit::Add { target: trash.clone(), at: (0, 3) });
@@ -1025,7 +1047,7 @@ show = true
     #[test]
     fn an_item_needs_exactly_one_known_target() {
         let parse = |item: &str| SidebarConfig::parse(&format!("[[group]]\nname = \"F\"\nitems = [{item}]\n"));
-        assert!(parse("{ place = \"bin\" }").unwrap_err().contains("\"bin\" is not a place (one of trash)"));
+        assert!(parse("{ place = \"bin\" }").unwrap_err().contains("\"bin\" is not a place (one of recents, trash)"));
         assert!(parse("{ place = \"trash\", path = \"~\" }").unwrap_err().contains("not both"));
         assert!(parse("{ name = \"x\" }").unwrap_err().contains("needs `path` or `place`"));
         assert!(parse("{ place = \"trash\" }").is_ok());

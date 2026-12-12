@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use crow_core::motion::{self, Effective, Fx, Look};
 use crow_core::{Selection, TypeSelect};
@@ -29,6 +29,8 @@ use crate::style::{kind, kind_for_sort};
 const TAG_SCAN_CHUNK: usize = 256;
 
 /// Show what has been read so far at most this often while a big folder loads.
+/// Watcher batches re-read last-opened dates at most this often.
+const OPENED_REFETCH: Duration = Duration::from_secs(5);
 const PARTIAL_EVERY: Duration = Duration::from_millis(50);
 /// More changes than this at once: relisting is cheaper than diffing.
 const MAX_DIFF: usize = 500;
@@ -246,6 +248,16 @@ enum TagFact {
 
 pub struct Folder {
     dir: PathBuf,
+    /// The Date Last Opened column is shown or is the sort key: read Spotlight's
+    /// last-opened dates for this folder's items (one query, off the main thread).
+    wants_opened: bool,
+    /// The dates that query found, patched into the entries before every sort.
+    opened: Option<Arc<HashMap<PathBuf, SystemTime>>>,
+    opened_fetching: bool,
+    /// Dates arrived while a listing was loading: that listing doesn't have them yet.
+    opened_unapplied: bool,
+    /// When the last query started: watcher batches re-query at most this often.
+    opened_fetched_at: Option<Instant>,
     /// This folder's `views.toml` icon source, if a layer set one.
     icon_source: Option<String>,
     plugin_surface: crate::plugins::SurfaceId,
@@ -417,6 +429,11 @@ impl Folder {
         });
         let mut folder = Self {
             dir,
+            wants_opened: false,
+            opened: None,
+            opened_fetching: false,
+            opened_unapplied: false,
+            opened_fetched_at: None,
             icon_source: None,
             plugin_surface: crate::plugins::new_surface(),
             plugin_epoch: 0,
@@ -1603,6 +1620,55 @@ impl Folder {
         self.set_sort_with_sizes(sort, None, cx);
     }
 
+    /// Whether this folder (and the folders open inside it) reads last-opened
+    /// dates: the pane asks while Date Last Opened is a column or the sort key.
+    pub fn set_wants_opened(&mut self, wants: bool, cx: &mut Context<Self>) {
+        if self.wants_opened != wants {
+            self.wants_opened = wants;
+            let children: Vec<Entity<Folder>> = self.children.values().map(|c| c.folder.clone()).collect();
+            for child in children {
+                child.update(cx, |child, cx| child.set_wants_opened(wants, cx));
+            }
+        }
+        if wants && self.opened.is_none() && !self.loading {
+            self.fetch_opened(cx);
+        }
+    }
+
+    /// Ask Spotlight for this folder's last-opened dates, then re-sort quietly with
+    /// them (the rows fill in; a Date Last Opened sort re-orders).
+    fn fetch_opened(&mut self, cx: &mut Context<Self>) {
+        if self.opened_fetching {
+            return;
+        }
+        self.opened_fetching = true;
+        self.opened_fetched_at = Some(Instant::now());
+        let dir = self.dir.clone();
+        let effects = crate::effects::effects(cx);
+        cx.spawn(async move |this, cx| {
+            let dates = cx.background_spawn(async move { effects.last_opened_in(&dir) }).await;
+            this.update(cx, |this, cx| {
+                this.opened_fetching = false;
+                let dates = dates.inspect_err(|e| tracing::debug!("last opened {}: {e}", this.dir.display()));
+                let dates = Arc::new(dates.unwrap_or_default());
+                let changed = this.opened.as_ref().is_none_or(|known| *known != dates);
+                if changed {
+                    this.opened = Some(dates);
+                }
+                if this.loading {
+                    // The listing in flight was patched with the old dates; its
+                    // Loaded asks again and applies these.
+                    this.opened_unapplied |= changed;
+                } else if changed || std::mem::take(&mut this.opened_unapplied) {
+                    this.opened_unapplied = false;
+                    this.resort_with_sizes(None, 0, true, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     /// `sizes` patches folder rows with the size service's bytes before sorting.
     /// The pane passes it when the sort key is Size; the children are re-sorted
     /// by the pane when every visible size is in.
@@ -1677,6 +1743,7 @@ impl Folder {
         let entries = self.entries.clone();
         let to_sort = entries.clone();
         let sizes_for_task = sizes.clone();
+        let opened = self.opened.clone();
         #[cfg(test)]
         let delay = self.sort_delay;
         cx.spawn(async move |this, cx| {
@@ -1685,6 +1752,9 @@ impl Folder {
                     let mut entries = to_sort.as_ref().clone();
                     if let Some(sizes) = &sizes_for_task {
                         apply_folder_sizes(&mut entries, sizes);
+                    }
+                    if let Some(opened) = &opened {
+                        apply_opened(&mut entries, opened);
                     }
                     if sort.key == crow_fs::SortKey::Kind {
                         entries.iter_mut().for_each(Entry::reset_package_sort);
@@ -1728,6 +1798,7 @@ impl Folder {
         self.load_done = false;
         let (generation, dir, hidden, sort) = (self.generation, self.dir.clone(), self.show_hidden, self.sort);
         let extra_dirs = self.extra_dirs.clone();
+        let opened = self.opened.clone();
         let (tx, mut rx) = unbounded();
         let started = Instant::now();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -1760,7 +1831,7 @@ impl Folder {
                     .ok();
                 attached.send((watcher, extra_watchers)).ok();
             }
-            list_in_stages(&dir, &extra_dirs, hidden, sort, started, &tx, &cancel)
+            list_in_stages(&dir, &extra_dirs, hidden, sort, opened.as_deref(), started, &tx, &cancel)
         })
         .detach();
         cx.spawn(async move |this, cx| {
@@ -1787,6 +1858,9 @@ impl Folder {
                             this.load_ms = ms;
                             tracing::debug!(items = entries.len(), ms, dir = %this.dir.display(), "loaded");
                             this.replace_entries(entries, cx);
+                            if this.wants_opened {
+                                this.fetch_opened(cx);
+                            }
                             cx.emit(FolderEvent::Loaded);
                         }
                         Load::Done(Err(e)) => {
@@ -2127,8 +2201,11 @@ impl Folder {
             if self.children.contains_key(&path) {
                 continue;
             }
-            let (hidden, sort) = (self.show_hidden, self.sort);
+            let (hidden, sort, wants_opened) = (self.show_hidden, self.sort, self.wants_opened);
             let child = cx.new(|cx| Folder::new(path.clone(), hidden, sort, false, cx));
+            if wants_opened {
+                child.update(cx, |child, cx| child.set_wants_opened(true, cx));
+            }
             let subscription = cx.subscribe(&child, |this, child, event, cx| match event {
                 FolderEvent::Loaded | FolderEvent::Changed => {
                     // A folder that loaded deeper down counts too: it passes up level by level.
@@ -2235,6 +2312,9 @@ impl Folder {
             // other sees a mismatch. A sync rebuild during the stream keeps it true.
             self.load_done = false;
             self.loading = false;
+            if std::mem::take(&mut self.opened_unapplied) {
+                self.resort_with_sizes(None, 0, true, cx);
+            }
         }
         let pending_selected = self.apply_pending_selection(cx);
         if let ApplyKind::Full { prune } = kind {
@@ -2476,6 +2556,7 @@ impl Folder {
         }
         let (dir, hidden, sort, generation) = (self.dir.clone(), self.show_hidden, self.sort, self.generation);
         let extra_dirs = self.extra_dirs.clone();
+        let opened = self.opened.clone();
         #[cfg(test)]
         let delay = self.apply_delay;
         cx.spawn(async move |this, cx| {
@@ -2488,7 +2569,14 @@ impl Folder {
             let snapshot = entries.clone();
             let (paths, stats, updated) = cx
                 .background_spawn(async move {
-                    let stats = stat_merged(&dir, &extra_dirs, &paths, hidden);
+                    let mut stats = stat_merged(&dir, &extra_dirs, &paths, hidden);
+                    if let Some(opened) = &opened {
+                        for (_, entry) in &mut stats {
+                            if let Some(entry) = entry {
+                                entry.opened = opened.get(&entry.path).copied();
+                            }
+                        }
+                    }
                     let updated = crow_fs::apply_stats(&snapshot, &stats, &sort, &kind_for_sort);
                     (paths, stats, updated)
                 })
@@ -2517,6 +2605,10 @@ impl Folder {
                     }
                     let added: Vec<PathBuf> = added.into_iter().collect();
                     this.replace_entries_after(updated, Some(&stats), cx);
+                    // Opening a file changes its date in Spotlight a moment later.
+                    if this.wants_opened && this.opened_fetched_at.is_none_or(|at| at.elapsed() >= OPENED_REFETCH) {
+                        this.fetch_opened(cx);
+                    }
                     cx.emit(FolderEvent::WatcherApplied {
                         paths: stats.iter().map(|(path, _)| path.clone()).collect(),
                     });
@@ -3046,11 +3138,13 @@ fn name_match(name: &str, query: &str, lower_query: &str) -> Option<Range<usize>
 
 /// Runs on a background thread: list `dir`, sending sorted partial listings at most every
 /// 50 ms, then the full sorted listing.
+#[allow(clippy::too_many_arguments)] // one background job's whole context
 fn list_in_stages(
     dir: &Path,
     extra_dirs: &[PathBuf],
     hidden: bool,
     sort: Sort,
+    opened: Option<&HashMap<PathBuf, SystemTime>>,
     started: Instant,
     tx: &UnboundedSender<Load>,
     cancel: &AtomicBool,
@@ -3058,7 +3152,11 @@ fn list_in_stages(
     let mut all: Vec<Entry> = Vec::new();
     let mut last_partial = started;
     let result = crow_fs::list_dir_cached(dir, hidden, |batch| {
+        let start = all.len();
         all.extend(batch);
+        if let Some(opened) = opened {
+            apply_opened(&mut all[start..], opened);
+        }
         if cancel.load(Ordering::Relaxed) {
             return;
         }
@@ -3110,6 +3208,13 @@ fn stat_merged(dir: &Path, extra_dirs: &[PathBuf], paths: &[PathBuf], hidden: bo
         stats.extend(crow_fs::stat_changes(extra, paths, hidden));
     }
     stats
+}
+
+/// Patch rows with the last-opened dates Spotlight reported for this folder.
+fn apply_opened(entries: &mut [Entry], opened: &HashMap<PathBuf, SystemTime>) {
+    for entry in entries {
+        entry.opened = opened.get(&entry.path).copied();
+    }
 }
 
 /// Patch folder rows with the size service's known bytes; an unknown folder is
@@ -3247,6 +3352,7 @@ mod tests {
             modified: None,
             created: None,
             added: None,
+            opened: None,
         }
     }
 

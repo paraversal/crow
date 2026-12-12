@@ -437,6 +437,10 @@ pub struct Pane {
     active_saved: Option<SavedQueryId>,
     /// The tag destination currently shown, if any.
     active_tag: Option<TagId>,
+    /// The Recents session while Recents is in this tab's history.
+    recents_session: Option<SavedSession>,
+    /// The tab shows Recents.
+    active_recents: bool,
     /// While the tab shows the Trash: the home Trash, listed as the tab's folder with
     /// the other volumes' trashes merged in.
     trash_root: Option<PathBuf>,
@@ -662,6 +666,8 @@ impl Pane {
             tag_sessions: HashMap::new(),
             active_saved: None,
             active_tag: None,
+            recents_session: None,
+            active_recents: false,
             trash_root: None,
             trash_extra: Vec::new(),
             mode: ViewMode::List,
@@ -851,6 +857,7 @@ impl Pane {
             .as_ref()
             .and_then(|id| self.saved_sessions.get(id))
             .or_else(|| self.active_tag.as_ref().and_then(|id| self.tag_sessions.get(id)))
+            .or_else(|| self.recents_session.as_ref().filter(|_| self.active_recents))
             .map(|session| session.view.clone())
     }
 
@@ -1314,6 +1321,7 @@ impl Pane {
                 modified: None,
                 created: None,
                 added: None,
+                opened: None,
             });
         // No count while it is still listing or could not be listed: "0 items" would be wrong.
         let items = (!focused.is_loading() && focused.error().is_none()).then(|| focused.entries().len());
@@ -1411,7 +1419,15 @@ impl Pane {
             Location::Trash => self.open_trash(cx),
             Location::SavedQuery(id) => self.open_saved_query(id, window, cx),
             Location::Tag(id) => self.open_tag(id, window, cx),
+            Location::Recents => self.open_recents(window, cx),
         }
+    }
+
+    /// Open Recents as the tab's location.
+    pub fn open_recents(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sidebar_walk = false;
+        self.plugin_walk_dirs = None;
+        self.visit_location(Location::Recents, false, Some(window), cx);
     }
 
     /// Open a Finder tag destination as the tab's location.
@@ -1448,6 +1464,7 @@ impl Pane {
             }
             Location::SavedQuery(id) => self.activate_saved(id, window, cx),
             Location::Tag(id) => self.activate_tag(id, window, cx),
+            Location::Recents => self.activate_recents(window, cx),
         }
         self.prune_saved_sessions(cx);
         cx.emit(PaneEvent::DestinationChanged);
@@ -1506,7 +1523,40 @@ impl Pane {
         }
     }
 
+    fn activate_recents(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        self.deactivate_saved(cx);
+        self.active_recents = true;
+        let Some(window) = window else { return };
+        let (home, show_hidden) = (cx.global::<Ui>().home.clone(), self.show_hidden);
+        let fresh = self.recents_session.is_none();
+        if fresh {
+            let view = cx.new(|cx| SearchView::recents(home, show_hidden, cx));
+            let subscription = cx.subscribe_in(&view, window, |pane, view, event, window, cx| {
+                pane.on_saved_event(view.clone(), event, window, cx)
+            });
+            self.recents_session = Some(SavedSession { view, _subscription: subscription });
+        }
+        if let Some(session) = &self.recents_session {
+            let view = session.view.clone();
+            view.update(cx, |view, cx| {
+                view.set_active(true, cx);
+                // Opening a document is what changes Recents: show it fresh each visit.
+                if !fresh {
+                    view.refresh_now(cx);
+                }
+            });
+            if !view.update(cx, |view, cx| view.focus_results(window, cx)) {
+                view.update(cx, |view, cx| view.focus_input(window, cx));
+            }
+        }
+    }
+
     fn deactivate_saved(&mut self, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.active_recents)
+            && let Some(session) = &self.recents_session
+        {
+            session.view.update(cx, |view, cx| view.leave_destination(cx));
+        }
         if let Some(id) = self.active_saved.take()
             && let Some(session) = self.saved_sessions.get(&id)
         {
@@ -1520,6 +1570,14 @@ impl Pane {
     }
 
     fn prune_saved_sessions(&mut self, cx: &mut Context<Self>) {
+        if !self.history.locations().any(Location::is_recents)
+            && let Some(session) = self.recents_session.take()
+        {
+            session.view.update(cx, |view, cx| {
+                view.set_active(false, cx);
+                view.cancel(cx);
+            });
+        }
         let retained: HashSet<SavedQueryId> =
             self.history.locations().filter_map(|location| location.saved_query_id().cloned()).collect();
         let remove: Vec<SavedQueryId> =
@@ -1796,6 +1854,7 @@ impl Pane {
             .drain()
             .map(|(_, session)| session)
             .chain(self.tag_sessions.drain().map(|(_, session)| session))
+            .chain(self.recents_session.take())
             .collect();
         for session in sessions {
             if cx.try_global::<crate::plugins::Plugins>().is_some() {
@@ -1809,6 +1868,7 @@ impl Pane {
         }
         self.active_saved = None;
         self.active_tag = None;
+        self.active_recents = false;
         self.preview_cancel.store(true, Ordering::Relaxed);
         self.clear_preview(cx);
         self.preview_key = None;
@@ -2028,8 +2088,22 @@ impl Pane {
             };
             folder.update(cx, |f, cx| f.set_sort_with_sizes(sort, sizes, cx));
         }
+        self.sync_wants_opened(cx);
         cx.notify();
         true
+    }
+
+    /// Date Last Opened is a column or the sort key: the folders read Spotlight's
+    /// last-opened dates (one query each), and stop when it no longer is.
+    fn wants_opened(&self) -> bool {
+        self.sort.key == SortKey::Opened || self.columns.iter().any(|c| c.id() == crow_core::OPENED_COLUMN)
+    }
+
+    fn sync_wants_opened(&mut self, cx: &mut Context<Self>) {
+        let wants = self.wants_opened();
+        for folder in &self.folders {
+            folder.update(cx, |folder, cx| folder.set_wants_opened(wants, cx));
+        }
     }
 
     /// The cloud-status service changed: repaint, and re-arm a blocked preview
@@ -2200,6 +2274,7 @@ impl Pane {
             self.columns =
                 resolved.columns.0.iter().filter_map(|id| available.iter().find(|c| c.id() == id).cloned()).collect();
             self.table = default_table(&self.columns);
+            self.sync_wants_opened(cx);
         }
         // Columns are one browsing session: entering a folder may switch to column
         // view, but a views.toml reload while its columns are open (the parent's
@@ -2361,9 +2436,11 @@ impl Pane {
         // The Trash's first column lists every volume's trash as one folder.
         let extra = if self.folders.is_empty() && self.in_trash() { self.trash_extra.clone() } else { Vec::new() };
         let folder = cx.new(|cx| Folder::merged(dir, extra, hidden, sort, auto_select, cx));
+        let wants_opened = self.wants_opened();
         folder.update(cx, |folder, cx| {
             folder.set_icon_source(icon_source);
             folder.set_show_tree(show_tree, cx);
+            folder.set_wants_opened(wants_opened, cx);
         });
         self.subscriptions
             .push(cx.subscribe(&folder, |this, folder, event, cx| this.on_folder_event(folder, event, cx)));
@@ -6895,7 +6972,7 @@ impl Pane {
     /// mode. Offers Retry, and Full Disk Access when privacy protection is the cause.
     fn render_unreadable(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         use crate::folder::FolderErrorKind;
-        if self.active_saved.is_some() || self.active_tag.is_some() {
+        if self.active_saved.is_some() || self.active_tag.is_some() || self.active_recents {
             return None;
         }
         let root = self.folders.first()?.clone();

@@ -12,20 +12,24 @@ pub enum Location {
     Tag(TagId),
     /// The Trash: the home Trash and each mounted volume's, shown as one folder.
     Trash,
+    /// Finder's Recents: the user's documents by when they were last opened.
+    Recents,
 }
 
 /// A built-in place that isn't one folder: a sidebar.toml `{ place = "…" }` item.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Place {
+    Recents,
     Trash,
 }
 
 impl Place {
-    pub const ALL: [Place; 1] = [Place::Trash];
+    pub const ALL: [Place; 2] = [Place::Recents, Place::Trash];
 
     /// The name sidebar.toml spells it with.
     pub fn key(self) -> &'static str {
         match self {
+            Place::Recents => "recents",
             Place::Trash => "trash",
         }
     }
@@ -37,12 +41,14 @@ impl Place {
     /// Its label in the sidebar and the title bar.
     pub fn title(self) -> &'static str {
         match self {
+            Place::Recents => "Recents",
             Place::Trash => "Trash",
         }
     }
 
     pub fn location(self) -> Location {
         match self {
+            Place::Recents => Location::Recents,
             Place::Trash => Location::Trash,
         }
     }
@@ -61,7 +67,7 @@ impl Location {
     pub fn as_folder(&self) -> Option<&Path> {
         match self {
             Location::Folder(path) => Some(path),
-            Location::SavedQuery(_) | Location::Tag(_) | Location::Trash => None,
+            Location::SavedQuery(_) | Location::Tag(_) | Location::Trash | Location::Recents => None,
         }
     }
 
@@ -69,6 +75,7 @@ impl Location {
     pub fn place(&self) -> Option<Place> {
         match self {
             Location::Trash => Some(Place::Trash),
+            Location::Recents => Some(Place::Recents),
             Location::Folder(_) | Location::SavedQuery(_) | Location::Tag(_) => None,
         }
     }
@@ -80,15 +87,19 @@ impl Location {
     pub fn saved_query_id(&self) -> Option<&SavedQueryId> {
         match self {
             Location::SavedQuery(id) => Some(id),
-            Location::Folder(_) | Location::Tag(_) | Location::Trash => None,
+            Location::Folder(_) | Location::Tag(_) | Location::Trash | Location::Recents => None,
         }
     }
 
     pub fn tag_id(&self) -> Option<&TagId> {
         match self {
             Location::Tag(id) => Some(id),
-            Location::Folder(_) | Location::SavedQuery(_) | Location::Trash => None,
+            Location::Folder(_) | Location::SavedQuery(_) | Location::Trash | Location::Recents => None,
         }
+    }
+
+    pub fn is_recents(&self) -> bool {
+        matches!(self, Location::Recents)
     }
 
     pub fn is_folder(&self) -> bool {

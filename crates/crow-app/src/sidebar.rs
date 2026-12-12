@@ -2541,9 +2541,10 @@ impl Render for Sidebar {
                 // A place draws its own line glyph in either style; a custom icon or colour still applies.
                 Row::Favorite(_, f) if f.place().is_some() => {
                     let tint = f.color.as_deref().and_then(|c| favorite_color(c, &theme));
-                    let glyph = match ui.trash_full {
-                        Some(true) => crate::icons::Glyph::TrashFull,
-                        Some(false) | None => crate::icons::Glyph::Trash,
+                    let glyph = match (f.place(), ui.trash_full) {
+                        (Some(crow_core::Place::Recents), _) => crate::icons::Glyph::Clock,
+                        (_, Some(true)) => crate::icons::Glyph::TrashFull,
+                        (_, Some(false) | None) => crate::icons::Glyph::Trash,
                     };
                     (f.icon.clone(), f.icon.is_none().then_some(glyph), tint)
                 }

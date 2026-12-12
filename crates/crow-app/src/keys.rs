@@ -419,6 +419,7 @@ mod tests {
                 (CommandId::GoBack, "⌘["),
                 (CommandId::GoForward, "⌘]"),
                 (CommandId::GoToFolder, "⇧⌘G"),
+                (CommandId::GoToRecents, "⇧⌘F"),
                 (CommandId::EditPath, "⌘L"),
                 (CommandId::ViewAsIcons, "⌘1"),
                 (CommandId::ViewAsList, "⌘2"),

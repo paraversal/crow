@@ -32,11 +32,11 @@ pub const DEFAULT_VIEWS: &str = r#"# Crow view settings. Changes apply when you 
 #   view = "icons" | "list" | "columns" | "gallery"
 #   icon_size = "compact" | "standard" | "large"
 #   icon_caption = "off" | "<plugin>.<column>"
-#   sort = "name" | "size" | "kind" | "modified" | "added"
+#   sort = "name" | "size" | "kind" | "modified" | "added" | "created" | "opened"
 #   ascending = true | false     (default: A to Z for names and kinds,
 #                                 newest and largest first otherwise)
 #   folders_first = true | false
-#   columns = ["modified", "size", "kind", "added"]   list view columns after Name
+#   columns = ["modified", "size", "kind", "added", "created", "opened"]   list view columns after Name
 #     Include "git.lines-changed" for the Changed column (lines changed) when the bundled Git plugin is enabled.
 #   preview_providers = ["example.pack.preview"]       plugin previews tried before native
 #   icon_source = "native" | "<pack-id>"               icons for this folder; unset
@@ -114,6 +114,8 @@ pub fn sort_key_name(key: SortKey) -> &'static str {
         SortKey::Kind => "kind",
         SortKey::Modified => "modified",
         SortKey::Added => "added",
+        SortKey::Created => "created",
+        SortKey::Opened => "opened",
     }
 }
 
@@ -124,6 +126,8 @@ fn parse_sort_key(name: &str) -> Option<SortKey> {
         "kind" => SortKey::Kind,
         "modified" => SortKey::Modified,
         "added" => SortKey::Added,
+        "created" => SortKey::Created,
+        "opened" => SortKey::Opened,
         _ => return None,
     })
 }

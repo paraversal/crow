@@ -77,6 +77,9 @@ pub struct Entry {
     pub created: Option<SystemTime>,
     /// When the item was put in this folder (Finder's "Date Added").
     pub added: Option<SystemTime>,
+    /// When it was last opened, as Spotlight knows it (`kMDItemLastUsedDate`). Not
+    /// in the bulk listing: the app patches it in from one Spotlight query per folder.
+    pub opened: Option<SystemTime>,
 }
 
 impl Entry {
@@ -280,6 +283,7 @@ fn stat_entry_cached(path: &Path) -> std::io::Result<Option<Entry>> {
         modified: meta.modified().ok(),
         created: meta.created().ok(),
         added,
+        opened: None,
     }))
 }
 
@@ -505,6 +509,7 @@ mod bulk {
                 modified: self.modified,
                 created: self.created,
                 added: self.added,
+                opened: None,
             })
         }
     }

@@ -413,6 +413,7 @@ mod tests {
                 "Forward",
                 "Enclosing Folder",
                 "—",
+                "Recents",
                 "Trash",
                 "—",
                 "Go to…",
