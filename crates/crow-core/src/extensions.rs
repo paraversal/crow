@@ -765,9 +765,9 @@ impl Column for OriginColumn {
     }
 }
 
-/// The Original Location column's id.
 /// The Date Last Opened column's id: a folder reads last-opened dates only while it is shown.
 pub const OPENED_COLUMN: &str = "opened";
+/// The Original Location column's id (Trash only).
 pub const ORIGIN_COLUMN: &str = "origin";
 
 /// Plain-text preview: the first 40 lines of files that are valid UTF-8 text.

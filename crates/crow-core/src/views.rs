@@ -703,11 +703,14 @@ pub fn add_preview_rule(
 }
 
 /// Save the chosen columns to this folder and `[defaults]` in the same write.
+/// Trash-only columns (`origin`) stay on this folder but never leak into `[defaults]`.
 pub fn save_default_columns(config_dir: &Path, home: &Path, dir: &Path, columns: Vec<String>) -> Result<(), String> {
     edit_toml(&views_path(config_dir), DEFAULT_VIEWS, |doc| {
+        let default_columns: Vec<String> =
+            columns.iter().filter(|id| id.as_str() != crate::ORIGIN_COLUMN).cloned().collect();
         let defaults = doc.entry("defaults").or_insert_with(|| Item::Table(Table::new()));
         let defaults = defaults.as_table_mut().ok_or_else(|| "views.toml: `defaults` must be a table".to_owned())?;
-        write_change(defaults, ViewChange::Columns(columns.clone()));
+        write_change(defaults, ViewChange::Columns(default_columns));
         let key = abbreviate_home(dir, home);
         let table = folder_tables(doc)?.entry(&key).or_insert_with(|| Item::Table(Table::new()));
         let table = table.as_table_mut().ok_or_else(|| format!("views.toml: folder {key:?} must be a table"))?;
@@ -885,6 +888,18 @@ mod tests {
         );
         let ruled = views("[[rule]]\npath = \"~/.Trash\"\ncolumns = [\"size\"]\n");
         assert_eq!(ruled.resolve(Path::new("/Users/me/.Trash")).columns.0, ["size"]);
+    }
+
+    #[test]
+    fn saving_default_columns_from_the_trash_does_not_leak_origin_to_other_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Path::new("/Users/me");
+        let trash = home.join(".Trash");
+        let cols: Vec<String> = TRASH_COLUMNS.iter().map(|s| (*s).to_owned()).collect();
+        save_default_columns(dir.path(), home, &trash, cols).unwrap();
+        let loaded = load_views(dir.path(), home).unwrap();
+        assert_eq!(loaded.resolve(&trash).columns.0, TRASH_COLUMNS);
+        assert_eq!(loaded.resolve(&home.join("Projects")).columns.0, ["added", "size", "kind"]);
     }
 
     #[test]

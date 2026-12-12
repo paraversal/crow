@@ -24532,3 +24532,69 @@ fn sidebar_place_context_menus_open_reorder_and_remove(cx: &mut TestAppContext) 
         ]
     );
 }
+
+#[gpui::test]
+fn trash_stays_a_place_across_parent_tabs_sidebar_add_and_external_fill(cx: &mut TestAppContext) {
+    let root = fixture("trash-place-invariants");
+    let (view, mut cx) = open_with_trash(cx, &root);
+    write_config(&view, &mut cx, "sidebar.toml", &favorites_toml(&[&root.join("alpha")]));
+    settle(&view, &mut cx);
+
+    go_to_trash(&view, &mut cx);
+    wait_until(&mut cx, "trash_full false", |cx| cx.read(|cx| cx.global::<Ui>().trash_full == Some(false)));
+
+    // ⌘↑ (OpenParent) stays in the Trash instead of climbing to `~`.
+    cx.simulate_keystrokes("cmd-up");
+    settle(&view, &mut cx);
+    assert_eq!(pane(&view, &cx).read_with(&cx, |p, _| p.location().clone()), Location::Trash);
+
+    // ⌘T (NewTab) opens a Trash tab, not a plain ~/.Trash folder tab.
+    cx.simulate_keystrokes("cmd-t");
+    settle(&view, &mut cx);
+    assert_eq!(view.read_with(&cx, |w, _| w.tabs.len()), 2);
+    assert_eq!(pane(&view, &cx).read_with(&cx, |p, _| p.location().clone()), Location::Trash);
+
+    // ⌃⌘T (AddToSidebar) adds `{ place = "trash" }`, never `{ path = "~/.Trash" }`.
+    cx.simulate_keystrokes("ctrl-cmd-t");
+    settle(&view, &mut cx);
+    let favs = |cx: &VisualTestContext| -> Vec<crow_core::FavoriteTarget> {
+        cx.read(|cx| cx.global::<Ui>().favorites()[0].1.iter().map(|f| f.target.clone()).collect())
+    };
+    assert!(favs(&cx).contains(&crow_core::FavoriteTarget::Place(crow_core::Place::Trash)));
+    assert!(!favs(&cx).contains(&crow_core::FavoriteTarget::Folder(root.join(".Trash"))));
+
+    // An external file added to the Trash updates `ui.trash_full` when the Trash reloads.
+    std::fs::write(root.join(".Trash/external.txt"), "x").unwrap();
+    pane(&view, &cx).update(&mut cx, |pane, cx| pane.focused_folder_for_test().update(cx, |f, cx| f.reload(cx)));
+    wait_until(&mut cx, "trash_full true after external add", |cx| {
+        cx.read(|cx| cx.global::<Ui>().trash_full == Some(true))
+    });
+
+    // ⌃⌘T in Recents adds `{ place = "recents" }`.
+    cx.simulate_keystrokes("cmd-shift-f");
+    wait_for_pane_search(&view, &mut cx);
+    cx.simulate_keystrokes("ctrl-cmd-t");
+    settle(&view, &mut cx);
+    assert!(favs(&cx).contains(&crow_core::FavoriteTarget::Place(crow_core::Place::Recents)));
+}
+
+#[gpui::test]
+fn column_picker_lists_created_opened_and_trash_only_origin(cx: &mut TestAppContext) {
+    let root = fixture("column-picker-b2");
+    let (view, mut cx) = open_with_trash(cx, &root);
+
+    let normal: Vec<String> =
+        cx.read(|cx| super::column_picker::available_for_test(false, cx).into_iter().map(|(_, t)| t).collect());
+    assert!(normal.contains(&"Date Created".to_owned()), "{normal:?}");
+    assert!(normal.contains(&"Date Last Opened".to_owned()), "{normal:?}");
+    assert!(normal.contains(&"Date Added".to_owned()), "{normal:?}");
+    assert!(!normal.contains(&"Original Location".to_owned()), "Original Location is Trash-only: {normal:?}");
+
+    go_to_trash(&view, &mut cx);
+    let trash: Vec<String> =
+        cx.read(|cx| super::column_picker::available_for_test(true, cx).into_iter().map(|(_, t)| t).collect());
+    assert!(trash.contains(&"Date Trashed".to_owned()), "{trash:?}");
+    assert!(trash.contains(&"Original Location".to_owned()), "{trash:?}");
+    assert!(trash.contains(&"Date Created".to_owned()), "{trash:?}");
+    assert!(trash.contains(&"Date Last Opened".to_owned()), "{trash:?}");
+}

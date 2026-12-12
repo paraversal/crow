@@ -604,6 +604,15 @@ impl CrowWindow {
     // ----- window actions -----
 
     fn new_window(&mut self, _: &NewWindow, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.pane().read(cx).in_trash() {
+            let home = cx.global::<Ui>().home.clone();
+            if let Some(handle) = open(home, false, None, cx) {
+                let _ = handle.update(cx, |this, _, cx| {
+                    this.pane().update(cx, |pane, cx| pane.open_trash(cx));
+                });
+            }
+            return;
+        }
         let dir = self.pane().read(cx).current_dir(cx);
         open(dir, false, None, cx);
     }
@@ -617,6 +626,12 @@ impl CrowWindow {
     }
 
     fn new_tab(&mut self, _: &NewTab, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pane().read(cx).in_trash() {
+            let home = cx.global::<Ui>().home.clone();
+            self.open_tab_at(home, window, cx);
+            self.pane().update(cx, |pane, cx| pane.open_trash(cx));
+            return;
+        }
         let dir = self.pane().read(cx).current_dir(cx);
         self.open_tab_at(dir, window, cx);
     }
@@ -1257,7 +1272,7 @@ impl CrowWindow {
             let (slide, _) = self.title_slide(mode, crate::clock::now());
             let folder = {
                 let pane = self.pane().read(cx);
-                pane.folder().is_some().then(|| pane.current_dir(cx))
+                pane.location().as_folder().map(|_| pane.current_dir(cx))
             };
             let mut content = div()
                 .id("title-content")
@@ -3261,11 +3276,14 @@ impl CrowWindow {
         }
     }
 
-    /// Finder's File ▸ Add to Sidebar: the selected folders, or the folder shown.
+    /// Finder's File ▸ Add to Sidebar: the selected folders, or the folder/place shown.
     fn add_to_sidebar(&mut self, _: &AddToSidebar, _: &mut Window, cx: &mut Context<Self>) {
         let pane = self.pane().read(cx);
+        let at = cx.global::<Ui>().favorites().first().map_or(0, |(_, f)| f.len());
         let paths: Vec<PathBuf> = if let Some(search) = self.active_search(cx) {
             search.read(cx).selected_entry().filter(|(_, is_dir)| *is_dir).map(|(path, _)| path).into_iter().collect()
+        } else if pane.in_trash() {
+            Vec::new()
         } else if pane.folder().is_some() {
             let selected: Vec<_> =
                 pane.selected_entries(cx).iter().filter(|(_, is_dir)| *is_dir).map(|(path, _)| path.clone()).collect();
@@ -3274,9 +3292,11 @@ impl CrowWindow {
             Vec::new()
         };
         if paths.is_empty() {
+            if let Some(place) = pane.location().place() {
+                ui::edit_sidebar(SidebarEdit::Add { target: crow_core::FavoriteTarget::Place(place), at: (0, at) }, cx);
+            }
             return;
         }
-        let at = cx.global::<Ui>().favorites().first().map_or(0, |(_, f)| f.len());
         ui::edit_sidebar(SidebarEdit::AddMany { paths, at: (0, at) }, cx);
     }
 

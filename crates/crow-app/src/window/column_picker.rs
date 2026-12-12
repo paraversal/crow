@@ -28,6 +28,11 @@ impl ColumnPicker {
     }
 }
 
+#[cfg(test)]
+pub(super) fn available_for_test(in_trash: bool, cx: &gpui::App) -> Vec<(String, String)> {
+    available(in_trash, cx)
+}
+
 /// The columns the picker offers: Original Location (titled for the Trash) only in the Trash.
 fn available(in_trash: bool, cx: &gpui::App) -> Vec<(String, String)> {
     let mut choices: Vec<_> = cx

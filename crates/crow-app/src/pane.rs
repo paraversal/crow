@@ -1803,6 +1803,20 @@ impl Pane {
     }
 
     pub fn open_parent(&mut self, cx: &mut Context<Self>) {
+        if self.in_trash() {
+            // The Trash has no enclosing folder; in column view inside a trashed
+            // folder, step back one column without leaving Trash mode.
+            if self.focused > 0 {
+                self.drop_filter(cx);
+                let leaving = self.focused_folder().clone();
+                self.focused -= 1;
+                leaving.update(cx, |f, cx| f.clear_selection(cx));
+                self.strip_scroll.scroll_to_item(self.focused);
+                self.load_preview(cx);
+                cx.notify();
+            }
+            return;
+        }
         let Some(child) = self.focused_path(cx) else { return };
         if let Some(parent) = child.parent().map(Path::to_path_buf) {
             self.navigate(parent, cx);
@@ -2514,9 +2528,10 @@ impl Pane {
             // must not select whatever moved into them.
             self.cancel_marquee(cx);
         }
-        // The Trash's Original Location column follows its listing.
+        // The Trash's Original Location column and full/empty indicator follow its listing.
         if k == 0 && self.in_trash() && matches!(event, FolderEvent::Loaded | FolderEvent::WatcherApplied { .. }) {
             crate::trash::refresh_origins(cx);
+            crate::trash::refresh_fill(cx);
         }
         // A tag change on disk arrives as a change to the item: read its dots again.
         match event {
@@ -3155,6 +3170,9 @@ impl Pane {
             self.focused -= 1;
             leaving.update(cx, |f, cx| f.clear_selection(cx));
         } else {
+            if self.in_trash() {
+                return;
+            }
             let child = self.folders[0].read(cx).dir().to_path_buf();
             let Some(parent) = child.parent().map(Path::to_path_buf) else { return };
             self.drop_filter(cx);
