@@ -145,6 +145,27 @@ pub fn locked_by(path: &Path) -> Option<PathBuf> {
     [Some(path), path.parent()].into_iter().flatten().find(|p| is_locked(p)).map(Path::to_path_buf)
 }
 
+/// Every locked item at or under `paths`, a folder before what is in it. Links
+/// are not followed. Walks the trees: call it off the main thread.
+pub fn locked_within(paths: &[PathBuf]) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut pending: Vec<PathBuf> = paths.iter().rev().cloned().collect();
+    while let Some(path) = pending.pop() {
+        let Ok(meta) = path.symlink_metadata() else { continue };
+        if meta.is_dir()
+            && let Ok(entries) = std::fs::read_dir(&path)
+        {
+            let mut children: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
+            children.sort_unstable_by(|a, b| b.cmp(a));
+            pending.extend(children);
+        }
+        if platform::flags(&meta) & platform::UF_IMMUTABLE != 0 {
+            found.push(path);
+        }
+    }
+    found
+}
+
 /// Where Finder keeps one file's "Open with" choice.
 const OPEN_WITH_XATTR: &str = "com.apple.LaunchServices.OpenWith";
 

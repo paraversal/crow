@@ -3018,6 +3018,9 @@ enum Sheet {
     },
     ConfirmDelete {
         paths: Arc<[PathBuf]>,
+        /// What is locked in them: named, and deleted too. `None` while it is
+        /// being looked for, when Delete does nothing.
+        locked: Option<Vec<PathBuf>>,
         focus: FocusHandle,
         /// Cancel, then the confirming button, in Tab order.
         buttons: Vec<FocusHandle>,
@@ -3028,6 +3031,8 @@ enum Sheet {
         /// macOS keeps Crow from listing a Trash folder (no Full Disk Access),
         /// so Finder does the emptying and the sheet says why.
         finder: bool,
+        /// What is locked in the Trash: named, and deleted too.
+        locked: Vec<PathBuf>,
         focus: FocusHandle,
         /// Cancel, [Open Full Disk Access], then the confirming button, in Tab order.
         buttons: Vec<FocusHandle>,

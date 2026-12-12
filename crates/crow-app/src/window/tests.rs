@@ -13843,6 +13843,7 @@ fn emptying_a_fixture_trash_releases_the_queue_after_the_origin_closes(app: &mut
     let (view_b, mut cx_b) = second_window(&mut cx_a, &root);
     view_a.update_in(&mut cx_a, |this, window, cx| {
         this.sheet = Some(Sheet::ConfirmEmptyTrash {
+            locked: Vec::new(),
             folders: vec![trash.clone()],
             finder: false,
             focus: cx.focus_handle(),
@@ -14258,7 +14259,10 @@ fn permanent_delete_needs_confirmation(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("escape");
     settle(&view, &mut cx);
     assert!(root.join("notes.txt").exists(), "Escape cancels");
-    cx.simulate_keystrokes("cmd-alt-backspace enter");
+    // The question looks for locked items first; Return answers once it has.
+    cx.simulate_keystrokes("cmd-alt-backspace");
+    settle(&view, &mut cx);
+    cx.simulate_keystrokes("enter");
     settle(&view, &mut cx);
     assert!(!root.join("notes.txt").exists(), "Return confirms");
 }
@@ -20559,6 +20563,7 @@ fn empty_trash_shows_in_activity_while_running_and_after(cx: &mut TestAppContext
     cx.update(|_, cx| cx.global_mut::<Operations>().maintenance = None);
     view.update_in(&mut cx, |this, window, cx| {
         this.sheet = Some(Sheet::ConfirmEmptyTrash {
+            locked: Vec::new(),
             folders: vec![trash.clone()],
             finder: false,
             focus: cx.focus_handle(),
@@ -20779,6 +20784,7 @@ fn confirmation_sheets_are_reachable_and_answered_from_the_keyboard(cx: &mut Tes
     view.update_in(&mut cx, |w, window, cx| {
         let buttons = vec![cx.focus_handle(), cx.focus_handle()];
         w.sheet = Some(Sheet::ConfirmEmptyTrash {
+            locked: Vec::new(),
             folders: vec![root.join("nowhere")],
             finder: false,
             focus: cx.focus_handle(),
@@ -24591,6 +24597,63 @@ fn moving_a_locked_item_to_the_trash_asks_once(cx: &mut TestAppContext) {
     settle(&view, &mut cx);
     assert!(notes.exists() && locked(&notes));
     crow_fs::attributes::write(&notes, crow_fs::attributes::Value::Locked(false)).expect("unlock");
+}
+
+#[gpui::test]
+fn deleting_for_good_names_the_locked_items_and_takes_them_too(cx: &mut TestAppContext) {
+    let root = fixture("delete-locked");
+    let inner = root.join("beta/inner.txt");
+    std::fs::write(&inner, "i").expect("write");
+    crow_fs::attributes::write(&inner, crow_fs::attributes::Value::Locked(true)).expect("lock");
+    let (view, mut cx) = open(cx, &root);
+    settle(&view, &mut cx);
+    let row = row_center(&mut cx, "row-beta");
+    cx.simulate_click(row, Default::default());
+    let named = |cx: &VisualTestContext| {
+        view.read_with(cx, |w, _| match &w.sheet {
+            Some(Sheet::ConfirmDelete { locked, .. }) => locked.clone(),
+            _ => None,
+        })
+    };
+    cx.simulate_keystrokes("cmd-alt-backspace");
+    settle(&view, &mut cx);
+    assert_eq!(named(&cx), Some(vec![inner.clone()]), "found inside the folder");
+    cx.simulate_keystrokes("escape");
+    settle(&view, &mut cx);
+    assert!(inner.exists() && crow_fs::attributes::is_locked(&inner), "Cancel touches nothing");
+
+    // A Return typed before the locked items are named deletes nothing.
+    cx.simulate_keystrokes("cmd-alt-backspace enter");
+    settle(&view, &mut cx);
+    assert!(inner.exists() && named(&cx).is_some(), "still asking");
+    cx.simulate_keystrokes("escape");
+    settle(&view, &mut cx);
+
+    cx.simulate_keystrokes("cmd-alt-backspace");
+    settle(&view, &mut cx);
+    cx.simulate_keystrokes("enter");
+    settle(&view, &mut cx);
+    assert!(!root.join("beta").exists());
+}
+
+#[gpui::test]
+fn empty_trash_names_the_locked_items_and_empties_them(cx: &mut TestAppContext) {
+    let root = fixture("empty-locked");
+    let (view, mut cx) = open_with_trash(cx, &root);
+    let kept = root.join(".Trash/kept.txt");
+    std::fs::write(&kept, "k").expect("write");
+    crow_fs::attributes::write(&kept, crow_fs::attributes::Value::Locked(true)).expect("lock");
+    settle(&view, &mut cx);
+    cx.simulate_keystrokes("cmd-shift-backspace");
+    settle(&view, &mut cx);
+    let named = view.read_with(&cx, |w, _| match &w.sheet {
+        Some(Sheet::ConfirmEmptyTrash { locked, .. }) => Some(locked.clone()),
+        _ => None,
+    });
+    assert_eq!(named, Some(vec![kept.clone()]));
+    cx.simulate_keystrokes("enter");
+    settle(&view, &mut cx);
+    assert!(!kept.exists());
 }
 
 #[gpui::test]

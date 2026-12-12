@@ -661,7 +661,7 @@ impl<'a> Runner<'a> {
             }
             Request::DeletePermanently { .. } => {
                 self.checkpoint()?;
-                remove_tree(&item.target).map_err(|e| op_io(&item.target, e))?;
+                super::remove_locked_tree(&item.target)?;
                 self.record.steps.push(Step::Deleted(item.target.clone()));
                 Ok(ItemResult::Done)
             }

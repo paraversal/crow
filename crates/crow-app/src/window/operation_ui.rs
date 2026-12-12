@@ -157,15 +157,37 @@ impl CrowWindow {
     /// A permanent delete asks first; everything else enters the app-wide queue.
     pub(super) fn run_request(&mut self, request: Request, window: &mut Window, cx: &mut Context<Self>) {
         if let Request::DeletePermanently { paths } = request {
-            let focus = cx.focus_handle();
-            window.focus(&focus, cx);
-            let buttons = (0..2).map(|_| cx.focus_handle()).collect();
-            self.sheet = Some(Sheet::ConfirmDelete { paths, focus, buttons });
-            cx.notify();
+            self.ask_delete(paths, window, cx);
             return;
         }
         operations::enqueue(request, self.origin(window, cx), cx);
         cx.notify();
+    }
+
+    /// Ask at once, so the next key goes to the question, and look for locked
+    /// items off the main thread: Delete waits for that, to have named them.
+    fn ask_delete(&mut self, paths: Arc<[PathBuf]>, window: &mut Window, cx: &mut Context<Self>) {
+        let focus = cx.focus_handle();
+        window.focus(&focus, cx);
+        let buttons = (0..2).map(|_| cx.focus_handle()).collect();
+        let searched = paths.clone();
+        self.sheet = Some(Sheet::ConfirmDelete { paths, locked: None, focus: focus.clone(), buttons });
+        cx.notify();
+        let search = cx.background_spawn(async move { crow_fs::attributes::locked_within(&searched) });
+        cx.spawn(async move |this, cx| {
+            let found = search.await;
+            this.update(cx, |this, cx| {
+                // Still the same question.
+                if let Some(Sheet::ConfirmDelete { locked, focus: asked, .. }) = &mut this.sheet
+                    && *asked == focus
+                {
+                    *locked = Some(found);
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// The head began: row effects belong to the moment the engine starts, not
@@ -373,11 +395,12 @@ impl CrowWindow {
         let jail = cx.global::<Operations>().jail().map(Path::to_path_buf);
         let jailed = jail.is_some();
         cx.spawn_in(window, async move |this, cx| {
-            let (folders, count) = cx
+            let (folders, count, locked) = cx
                 .background_spawn(async move {
                     let folders = crate::trash::in_jail(crate::trash::folders(&home, &volumes), jail.as_deref());
                     let count = crow_fs::trash::count(&folders);
-                    (folders, count)
+                    let locked = crow_fs::attributes::locked_within(&folders);
+                    (folders, count, locked)
                 })
                 .await;
             this.update_in(cx, |this, window, cx| {
@@ -399,7 +422,7 @@ impl CrowWindow {
                 let focus = cx.focus_handle();
                 window.focus(&focus, cx);
                 let buttons = (0..if denied { 3 } else { 2 }).map(|_| cx.focus_handle()).collect();
-                this.sheet = Some(Sheet::ConfirmEmptyTrash { folders, finder: denied, focus, buttons });
+                this.sheet = Some(Sheet::ConfirmEmptyTrash { folders, finder: denied, locked, focus, buttons });
                 cx.notify();
             })
             .ok();
@@ -554,6 +577,8 @@ impl CrowWindow {
         // The answer is read from the sheet, then the sheet retires (its picture fades
         // while the operation starts at once).
         match &self.sheet {
+            // Not yet: what it would delete hasn't been named.
+            Some(Sheet::ConfirmDelete { locked: None, .. }) => return,
             Some(Sheet::Conflict { job, key, choice, all, .. }) => {
                 let (job, key, choice, all) = (*job, *key, *choice, *all);
                 retire!(self, cx, sheet);
@@ -734,7 +759,7 @@ impl CrowWindow {
                     )
                     .into_any_element(),
             ),
-            Sheet::ConfirmDelete { paths, buttons, .. } => {
+            Sheet::ConfirmDelete { paths, locked, buttons, .. } => {
                 let what = match &paths[..] {
                     [one] => {
                         let name = one.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
@@ -749,6 +774,7 @@ impl CrowWindow {
                         .flex_col()
                         .gap_3()
                         .child(div().text_color(color(muted)).child(trash_hint))
+                        .children(locked_note(locked.as_deref().unwrap_or_default(), paths.iter().filter_map(|path| path.parent())).map(|note| div().child(note)))
                         .child(
                             div()
                                 .flex()
@@ -760,13 +786,15 @@ impl CrowWindow {
                                 )
                                 .child(
                                     button("sheet-confirm", "Delete".into(), true, Some(&buttons[1]))
+                                        .aria_disabled(locked.is_none())
+                                        .when(locked.is_none(), |button| button.opacity(0.45))
                                         .on_click(cx.listener(|this, _, window, cx| this.confirm_sheet(window, cx))),
                                 ),
                         )
                         .into_any_element(),
                 )
             }
-            Sheet::ConfirmEmptyTrash { finder, buttons, .. } => {
+            Sheet::ConfirmEmptyTrash { folders, finder, locked, buttons, .. } => {
                 let finder = *finder;
                 let confirm = buttons.last().expect("a confirming button");
                 (
@@ -780,6 +808,7 @@ impl CrowWindow {
                         } else {
                             "Every item in the Trash, on this Mac and your other disks, will be deleted. This can't be undone."
                         }))
+                        .children(locked_note(locked, folders.iter().map(PathBuf::as_path)).map(|note| div().child(note)))
                         .child(
                             div()
                                 .flex()
@@ -1611,4 +1640,44 @@ pub(super) fn history_rows(log: &[operations::LogEntry]) -> Vec<HistoryLine> {
 fn measure_height(height: &std::rc::Rc<std::cell::Cell<gpui::Pixels>>) -> impl IntoElement {
     let height = height.clone();
     gpui::canvas(move |bounds, _, _| height.set(bounds.size.height), |_, _, _, _| {}).absolute().inset_0()
+}
+
+/// The line naming the locked items a permanent delete takes with it: each by its
+/// place under the folder in `bases` it is in, a few of them and a count.
+fn locked_note<'a>(locked: &[PathBuf], bases: impl Iterator<Item = &'a Path> + Clone) -> Option<String> {
+    const NAMED: usize = 5;
+    let mut names: Vec<String> = locked
+        .iter()
+        .take(NAMED)
+        .map(|path| {
+            let under = bases.clone().find_map(|base| path.strip_prefix(base).ok());
+            format!("“{}”", crate::style::display_text(&under.unwrap_or(path).to_string_lossy()))
+        })
+        .collect();
+    if locked.len() > NAMED {
+        names.push(format!("{} more", locked.len() - NAMED));
+    }
+    match &names[..] {
+        [] => None,
+        [one] => Some(format!("{one} is locked and will be deleted too.")),
+        [first @ .., last] => Some(format!("{} and {last} are locked and will be deleted too.", first.join(", "))),
+    }
+}
+
+#[cfg(test)]
+mod locked_note_tests {
+    use super::*;
+
+    #[test]
+    fn locked_items_are_named_under_the_folder_asked_about() {
+        let note = |paths: &[&str]| {
+            let locked: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
+            locked_note(&locked, std::iter::once(Path::new("/home")))
+        };
+        assert_eq!(note(&[]), None);
+        assert_eq!(note(&["/home/beta/a"]).as_deref(), Some("“beta/a” is locked and will be deleted too."));
+        assert_eq!(note(&["/home/a", "/home/b"]).as_deref(), Some("“a” and “b” are locked and will be deleted too."));
+        let many = note(&["/home/a", "/home/b", "/home/c", "/home/d", "/home/e", "/home/f", "/home/g"]).unwrap();
+        assert!(many.contains("“e” and 2 more are locked"), "{many}");
+    }
 }

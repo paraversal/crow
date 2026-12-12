@@ -1768,6 +1768,32 @@ pub(crate) fn remove_tree(path: &Path) -> io::Result<()> {
     }
 }
 
+/// Delete `path` for good, locked items in it included: the confirmation named
+/// them. Every lock is lifted before anything is removed, so one that can't be
+/// leaves the whole item as it was.
+pub(crate) fn remove_locked_tree(path: &Path) -> Result<(), OpError> {
+    // The folder around it is not part of what was asked.
+    if let Some(folder) = path.parent().filter(|folder| attributes::is_locked(folder)) {
+        return Err(OpError::Locked(folder.to_path_buf()));
+    }
+    let mut lifted = Vec::new();
+    let result = attributes::locked_within(std::slice::from_ref(&path.to_path_buf()))
+        .into_iter()
+        .try_for_each(|item| {
+            let unlocked = attributes::write(&item, attributes::Value::Locked(false));
+            unlocked.map_err(|e| metadata_error(&item, e))?;
+            lifted.push(item);
+            Ok(())
+        })
+        .and_then(|()| remove_tree(path).map_err(|e| io_error(path, e)));
+    if result.is_err() {
+        for item in lifted.iter().rev().filter(|item| item.symlink_metadata().is_ok()) {
+            relock(item);
+        }
+    }
+    result
+}
+
 /// crow-fs has no logging dependency; failures to clean up are rare enough for stderr.
 pub(crate) fn warn(message: &str) {
     eprintln!("crow-fs: {message}");

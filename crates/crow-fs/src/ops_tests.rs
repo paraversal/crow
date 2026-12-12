@@ -3691,8 +3691,6 @@ fn rename_and_move_refuse_a_locked_item_and_name_it() {
         let error = plan(request).expect_err("refused before anything runs");
         assert_eq!(error.to_string(), "“a.txt” is locked");
     }
-    let deleted = f.run(Request::DeletePermanently { paths: paths(vec![a.clone()]) });
-    assert_eq!(deleted.error.map(|e| e.to_string()).as_deref(), Some("“a.txt” is locked"));
     assert!(a.exists() && locked(&a));
 
     // Inside a locked folder, the folder is what's in the way.
@@ -3852,4 +3850,42 @@ fn open_with_is_set_per_file_and_undone() {
     assert_eq!(read_open_with(&a).unwrap().as_deref(), Some(&b"new"[..]));
     crate::attributes::write_open_with(&a, None).unwrap();
     assert!(matches!(undo(&out.record, &f.trash), Err(OpError::Changed(_) | OpError::PartlyUndone { .. })));
+}
+
+#[test]
+fn deleting_for_good_takes_locked_items_and_folders_with_locked_items_inside() {
+    let f = Fixture::new("locked-delete");
+    let a = f.file("a.txt", "a");
+    let tree = f.dir("tree");
+    f.file("tree/plain.txt", "p");
+    f.file("tree/sub/kept.txt", "k");
+    let outside = f.file("outside.txt", "o");
+    std::os::unix::fs::symlink(&outside, f.path("tree/link")).unwrap();
+    for locked in [&a, &outside, &f.path("tree/sub/kept.txt"), &f.path("tree/sub"), &tree] {
+        set_lock(locked, true);
+    }
+    assert_eq!(
+        crate::attributes::locked_within(&[a.clone(), tree.clone()]),
+        [a.clone(), tree.clone(), f.path("tree/sub"), f.path("tree/sub/kept.txt")],
+        "folders before their contents, links not followed"
+    );
+    let out = f.run(Request::DeletePermanently { paths: paths(vec![a.clone(), tree.clone()]) });
+    ok(&out);
+    assert!(!a.exists() && !tree.exists());
+    assert!(locked(&outside), "the link's target keeps its lock");
+    unlock_all(&f.path(""));
+}
+
+#[test]
+fn a_delete_that_cannot_finish_removes_nothing_and_keeps_the_locks() {
+    let f = Fixture::new("locked-parent");
+    let folder = f.dir("folder");
+    let inner = f.dir("folder/inner");
+    f.file("folder/inner/kept.txt", "k");
+    set_lock(&f.path("folder/inner/kept.txt"), true);
+    set_lock(&folder, true);
+    let out = f.run(Request::DeletePermanently { paths: paths(vec![inner.clone()]) });
+    assert_eq!(out.error.map(|e| e.to_string()).as_deref(), Some("“folder” is locked"));
+    assert!(locked(&f.path("folder/inner/kept.txt")) && inner.exists());
+    unlock_all(&f.path(""));
 }
