@@ -1,6 +1,7 @@
 //! Go ▸ Connect to Server…: a sheet with an address field over the favorite and
 //! recent servers, and the mount it starts. The system signs in (its own window);
-//! Crow only names the server and, once mounted, shows the folder.
+//! Crow only names the server and, once mounted, shows the folder, unless the user
+//! has gone on to something else: then the status line says it connected.
 //!
 //! Keys: in the field, Return connects and Down moves into the list; in the list,
 //! Up/Down (j/k with the Vim layer) move and put that server in the field, Return
@@ -29,8 +30,18 @@ const BAR_NAME: usize = 40;
 /// The mount this window is waiting for. Dropping it stops waiting.
 pub(super) struct Connecting {
     address: ServerAddress,
+    from: View,
     cancel: Option<MountCancel>,
     _task: Task<()>,
+}
+
+/// What the window showed when Connect was pressed.
+#[derive(PartialEq)]
+struct View {
+    pane: gpui::EntityId,
+    location: crow_core::Location,
+    /// The search over the pane, and what it was asked.
+    search: Option<(gpui::EntityId, String)>,
 }
 
 impl Drop for Connecting {
@@ -145,6 +156,7 @@ impl CrowWindow {
     fn connect(&mut self, address: ServerAddress, window: &mut Window, cx: &mut Context<Self>) {
         self.connecting = None;
         crate::operations::clear_message(cx);
+        let from = self.view_now(cx);
         let (report, result) = futures::channel::oneshot::channel();
         let started = crate::effects::effects(cx).mount_server(
             &address.url(),
@@ -158,11 +170,29 @@ impl CrowWindow {
                     let Ok(mounted) = result.await else { return };
                     this.update_in(cx, |this, window, cx| this.mount_finished(mounted, window, cx)).ok();
                 });
-                self.connecting = Some(Connecting { address, cancel: Some(cancel), _task: task });
+                self.connecting = Some(Connecting { address, from, cancel: Some(cancel), _task: task });
             }
             Err(error) => connect_failed(&address, error, cx),
         }
         cx.notify();
+    }
+
+    fn view_now(&self, cx: &App) -> View {
+        let pane = self.pane();
+        View {
+            pane: pane.entity_id(),
+            location: pane.read(cx).location().clone(),
+            search: self.search.as_ref().map(|search| (search.entity_id(), search.read(cx).query_text(cx))),
+        }
+    }
+
+    /// Whether showing another folder now would move the user from where they
+    /// were, or take the keys from something they opened or are typing in.
+    fn may_show(&self, from: &View, window: &Window, cx: &App) -> bool {
+        *from == self.view_now(cx)
+            && !self.overlay_open()
+            && self.path_edit.is_none()
+            && (self.search.is_some() || !self.pane().read(cx).text_focused(window, cx))
     }
 
     fn mount_finished(&mut self, mounted: Result<PathBuf, MountError>, window: &mut Window, cx: &mut Context<Self>) {
@@ -174,14 +204,16 @@ impl CrowWindow {
             Ok(folder) => {
                 ui::record_server(&address, cx);
                 ui::refresh_volumes(cx);
-                // A sheet or the palette opened while waiting keeps the keys.
-                if !self.overlay_open() {
+                if self.may_show(&connecting.from, window, cx) {
                     if self.search.is_some() {
                         self.close_search(window, cx);
                     }
                     self.focus_center(window, cx);
+                    self.pane().update(cx, |pane, cx| pane.navigate(folder, cx));
+                } else {
+                    let name = crate::style::display_text(&address.short()).into_owned();
+                    crate::operations::message(format!("Connected to “{name}”"), false, cx);
                 }
-                self.pane().update(cx, |pane, cx| pane.navigate(folder, cx));
             }
             Err(error) => connect_failed(&address, error, cx),
         }

@@ -2338,7 +2338,6 @@ impl SearchView {
         self.everything
     }
 
-    #[cfg(test)]
     pub fn query_text(&self, cx: &App) -> String {
         self.query(cx)
     }

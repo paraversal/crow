@@ -1157,7 +1157,6 @@ impl Pane {
     }
 
     /// Whether a text field inside this pane (the filter or a rename) has focus.
-    #[cfg(any(test, feature = "fuzz"))]
     pub fn text_focused(&self, window: &gpui::Window, cx: &gpui::App) -> bool {
         self.filtering.as_ref().is_some_and(|f| f.input.read(cx).focus_handle(cx).is_focused(window))
             || self.renaming.as_ref().is_some_and(|r| r.input.read(cx).focus_handle(cx).is_focused(window))

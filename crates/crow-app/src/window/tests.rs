@@ -25543,3 +25543,85 @@ fn a_broken_servers_file_is_reported_and_left_alone(cx: &mut TestAppContext) {
     assert_eq!(connect_lines(&view, &cx), None, "Tab reached Cancel");
     assert_eq!(servers_toml(&cx), broken);
 }
+
+#[gpui::test]
+fn a_mount_that_arrives_after_moving_on_leaves_the_window_where_it_is(cx: &mut TestAppContext) {
+    let root = fixture("connect-moved");
+    let share = root.join("alpha");
+    let (view, mut cx) = open(cx, &root);
+    settle(&view, &mut cx);
+    let connected = Some(("Connected to “nas”".to_owned(), false));
+
+    // Another folder.
+    connect_to(&view, &mut cx, "nas");
+    cx.simulate_keystrokes("cmd-up");
+    settle(&view, &mut cx);
+    let moved = dir(&view, &cx);
+    assert_ne!(moved, root.path);
+    finish_mount(&mut cx, Ok(share.clone()));
+    settle(&view, &mut cx);
+    assert_eq!(dir(&view, &cx), moved);
+    assert_eq!(message_line(&cx), connected);
+    assert_eq!(bar_state(&view, &mut cx).connecting, None);
+    assert_eq!(cx.read(|cx| cx.global::<Ui>().recent_servers.addresses().len()), 1, "it did connect");
+
+    // Away and back again is the same place, so the share is shown.
+    cx.simulate_keystrokes("cmd-[");
+    settle(&view, &mut cx);
+    assert_eq!(dir(&view, &cx), root.path);
+    connect_to(&view, &mut cx, "nas");
+    cx.simulate_keystrokes("cmd-up cmd-[");
+    settle(&view, &mut cx);
+    finish_mount(&mut cx, Ok(share.clone()));
+    settle(&view, &mut cx);
+    assert_eq!(dir(&view, &cx), share);
+}
+
+#[gpui::test]
+fn a_mount_that_arrives_on_another_tab_moves_neither_tab(cx: &mut TestAppContext) {
+    let root = fixture("connect-tab");
+    let share = root.join("alpha");
+    let (view, mut cx) = open(cx, &root);
+    settle(&view, &mut cx);
+
+    connect_to(&view, &mut cx, "nas");
+    cx.simulate_keystrokes("cmd-t");
+    settle(&view, &mut cx);
+    assert_eq!(view.read_with(&cx, |w, _| w.tab_count()), 2);
+    let second = pane(&view, &cx);
+    finish_mount(&mut cx, Ok(share));
+    settle(&view, &mut cx);
+    assert_eq!(pane(&view, &cx), second, "the tab stays in front");
+    assert_eq!(dir(&view, &cx), root.path);
+    assert_eq!(message_line(&cx), Some(("Connected to “nas”".to_owned(), false)));
+    cx.simulate_keystrokes("cmd-shift-[");
+    settle(&view, &mut cx);
+    assert_ne!(pane(&view, &cx), second);
+    assert_eq!(dir(&view, &cx), root.path, "nor does the tab that asked");
+}
+
+#[gpui::test]
+fn a_mount_takes_no_keys_from_the_palette_or_a_rename(cx: &mut TestAppContext) {
+    let root = fixture("connect-busy");
+    let share = root.join("alpha");
+    let (view, mut cx) = open(cx, &root);
+    settle(&view, &mut cx);
+
+    connect_to(&view, &mut cx, "nas");
+    cx.simulate_keystrokes("cmd-k");
+    finish_mount(&mut cx, Ok(share.clone()));
+    settle(&view, &mut cx);
+    assert_eq!(dir(&view, &cx), root.path);
+    assert!(cx.update(|window, cx| view.read(cx).text_focused(window, cx)), "the palette keeps the keys");
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+
+    connect_to(&view, &mut cx, "nas");
+    cx.simulate_keystrokes("down enter");
+    settle(&view, &mut cx);
+    assert!(pane(&view, &cx).read_with(&cx, |p, _| p.is_renaming()));
+    finish_mount(&mut cx, Ok(share));
+    settle(&view, &mut cx);
+    assert_eq!(dir(&view, &cx), root.path);
+    assert!(pane(&view, &cx).read_with(&cx, |p, _| p.is_renaming()), "the rename goes on");
+}
