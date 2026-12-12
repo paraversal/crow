@@ -366,6 +366,10 @@ pub struct Folder {
     #[cfg(test)]
     sort_delay: Duration,
     _watcher: Option<FolderWatcher>,
+    /// Folders listed with `dir` as one listing (the other volumes' trashes in the
+    /// Trash). Missing or unreadable ones add nothing; `dir` decides any error.
+    extra_dirs: Arc<Vec<PathBuf>>,
+    _extra_watchers: Vec<FolderWatcher>,
     /// A load attaches the watcher on its background thread while there is none:
     /// the first load, and later loads when the folder was missing at the time.
     watch_tx: Sender<FolderChange>,
@@ -387,6 +391,18 @@ impl EventEmitter<FolderEvent> for Folder {}
 
 impl Folder {
     pub fn new(dir: PathBuf, show_hidden: bool, sort: Sort, auto_select: bool, cx: &mut Context<Self>) -> Self {
+        Self::merged(dir, Vec::new(), show_hidden, sort, auto_select, cx)
+    }
+
+    /// `dir` and `extra_dirs` shown as one folder (the Trash).
+    pub fn merged(
+        dir: PathBuf,
+        extra_dirs: Vec<PathBuf>,
+        show_hidden: bool,
+        sort: Sort,
+        auto_select: bool,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let (changes_tx, changes_rx) = std::sync::mpsc::channel();
         #[cfg(test)]
         let test_tx = changes_tx.clone();
@@ -468,6 +484,8 @@ impl Folder {
             #[cfg(test)]
             sort_delay: Duration::ZERO,
             _watcher: None,
+            extra_dirs: Arc::new(extra_dirs),
+            _extra_watchers: Vec::new(),
             watch_tx: changes_tx,
             attaching: false,
             error: None,
@@ -1709,6 +1727,7 @@ impl Folder {
         self.loading = true;
         self.load_done = false;
         let (generation, dir, hidden, sort) = (self.generation, self.dir.clone(), self.show_hidden, self.sort);
+        let extra_dirs = self.extra_dirs.clone();
         let (tx, mut rx) = unbounded();
         let started = Instant::now();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -1721,10 +1740,11 @@ impl Folder {
             self.attaching = true;
             let (attached_tx, attached_rx) = futures::channel::oneshot::channel();
             cx.spawn(async move |this, cx| {
-                let watcher = attached_rx.await.ok().flatten();
+                let (watcher, extra_watchers) = attached_rx.await.unwrap_or((None, Vec::new()));
                 this.update(cx, |this, _| {
                     this.attaching = false;
                     this._watcher = watcher;
+                    this._extra_watchers = extra_watchers;
                 })
                 .ok();
             })
@@ -1733,12 +1753,14 @@ impl Folder {
         });
         cx.background_spawn(async move {
             if let Some((changes, attached)) = watch {
+                let extra_watchers =
+                    extra_dirs.iter().filter_map(|extra| crow_fs::watch_folder(extra, changes.clone()).ok()).collect();
                 let watcher = crow_fs::watch_folder(&dir, changes)
                     .inspect_err(|e| tracing::warn!("watch {}: {e}", dir.display()))
                     .ok();
-                attached.send(watcher).ok();
+                attached.send((watcher, extra_watchers)).ok();
             }
-            list_in_stages(&dir, hidden, sort, started, &tx, &cancel)
+            list_in_stages(&dir, &extra_dirs, hidden, sort, started, &tx, &cancel)
         })
         .detach();
         cx.spawn(async move |this, cx| {
@@ -2453,6 +2475,7 @@ impl Folder {
             self.apply_batches += 1;
         }
         let (dir, hidden, sort, generation) = (self.dir.clone(), self.show_hidden, self.sort, self.generation);
+        let extra_dirs = self.extra_dirs.clone();
         #[cfg(test)]
         let delay = self.apply_delay;
         cx.spawn(async move |this, cx| {
@@ -2465,7 +2488,7 @@ impl Folder {
             let snapshot = entries.clone();
             let (paths, stats, updated) = cx
                 .background_spawn(async move {
-                    let stats = crow_fs::stat_changes(&dir, &paths, hidden);
+                    let stats = stat_merged(&dir, &extra_dirs, &paths, hidden);
                     let updated = crow_fs::apply_stats(&snapshot, &stats, &sort, &kind_for_sort);
                     (paths, stats, updated)
                 })
@@ -2519,6 +2542,7 @@ impl Folder {
         self.reconciling = true;
         let generation = self.reconcile_gen;
         let (dir, hidden, sort) = (self.dir.clone(), self.show_hidden, self.sort);
+        let extra_dirs = self.extra_dirs.clone();
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(RECONCILE_DELAY).await;
             let paths = this
@@ -2546,7 +2570,7 @@ impl Folder {
             let snapshot = entries.clone();
             let (stats, updated) = cx
                 .background_spawn(async move {
-                    let stats = crow_fs::stat_changes(&dir, &paths, hidden);
+                    let stats = stat_merged(&dir, &extra_dirs, &paths, hidden);
                     // Every added path still existing means no apply; skip the
                     // merge then, since most reconciles find nothing gone.
                     let updated = stats
@@ -2788,6 +2812,7 @@ impl Folder {
     #[cfg(test)]
     pub(crate) fn stop_watcher_for_test(&mut self) {
         self._watcher = None;
+        self._extra_watchers.clear();
         for _ in self.changes_rx.try_iter() {}
     }
 
@@ -3023,6 +3048,7 @@ fn name_match(name: &str, query: &str, lower_query: &str) -> Option<Range<usize>
 /// 50 ms, then the full sorted listing.
 fn list_in_stages(
     dir: &Path,
+    extra_dirs: &[PathBuf],
     hidden: bool,
     sort: Sort,
     started: Instant,
@@ -3044,6 +3070,17 @@ fn list_in_stages(
             tx.unbounded_send(Load::Partial(partial)).ok();
         }
     });
+    // The other volumes' trashes: a missing or unreadable one adds nothing.
+    if result.is_ok() {
+        for extra in extra_dirs {
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            crow_fs::list_dir(extra, hidden, |batch| all.extend(batch))
+                .inspect_err(|e| tracing::debug!("list {}: {e}", extra.display()))
+                .ok();
+        }
+    }
     if cancel.load(Ordering::Relaxed) {
         // Superseded or released: nobody reads the result, so skip the sort.
         return;
@@ -3064,6 +3101,15 @@ fn list_in_stages(
         (all, started.elapsed().as_secs_f64() * 1000.0)
     });
     tx.unbounded_send(Load::Done(done)).ok();
+}
+
+/// Stat the changed paths that are children of `dir` or of one of `extra_dirs`.
+fn stat_merged(dir: &Path, extra_dirs: &[PathBuf], paths: &[PathBuf], hidden: bool) -> Vec<(PathBuf, Option<Entry>)> {
+    let mut stats = crow_fs::stat_changes(dir, paths, hidden);
+    for extra in extra_dirs {
+        stats.extend(crow_fs::stat_changes(extra, paths, hidden));
+    }
+    stats
 }
 
 /// Patch folder rows with the size service's known bytes; an unknown folder is

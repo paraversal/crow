@@ -60,6 +60,9 @@ columns = ["modified", "size", "kind"]
 # view = "columns"
 "#;
 
+/// The Trash's list columns after Name, unless views.toml names its own.
+pub const TRASH_COLUMNS: [&str; 4] = ["added", "origin", "size", "kind"];
+
 /// One layer's settings; unset keys fall through to the layer below.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -192,6 +195,9 @@ struct Rule {
 /// The parsed `views.toml`.
 #[derive(Clone)]
 pub struct Views {
+    /// The home Trash, which shows Date Trashed and Original Location unless a
+    /// rule or its own entry says otherwise.
+    trash: PathBuf,
     defaults: ViewLayer,
     rules: Vec<Rule>,
     folders: BTreeMap<PathBuf, ViewLayer>,
@@ -272,7 +278,7 @@ impl Views {
             validate_icon_caption(layer, &format!("folder \"{path}\""))?;
         }
         let folders = file.folder.into_iter().map(|(path, layer)| (expand_home(&path, home), layer)).collect();
-        Ok(Views { defaults: file.defaults, rules, folders })
+        Ok(Views { trash: home.join(".Trash"), defaults: file.defaults, rules, folders })
     }
 
     /// Resolve `dir`'s view: built-in defaults, then `[defaults]`, matching rules, the folder's own.
@@ -320,6 +326,15 @@ impl Views {
             }
         };
         apply(&self.defaults, Source::Defaults);
+        if dir == self.trash {
+            // Newest trashed first, with where each item came from.
+            let trash = ViewLayer {
+                sort: Some(SortKey::Added),
+                columns: Some(TRASH_COLUMNS.iter().map(|id| (*id).to_owned()).collect()),
+                ..ViewLayer::default()
+            };
+            apply(&trash, Source::Builtin);
+        }
         for rule in self.rules.iter().filter(|r| r.matchers.iter().any(|m| m.is_match(dir))) {
             apply(&rule.layer, Source::Rule(rule.pattern.clone()));
         }
@@ -850,6 +865,22 @@ mod tests {
         assert_eq!(v.sort, (SortKey::Name, Source::Defaults));
         assert!(v.ascending.0);
         assert_eq!(v.columns.0, ["modified", "size", "kind"]);
+    }
+
+    #[test]
+    fn the_trash_shows_date_trashed_and_origin_unless_a_rule_says_otherwise() {
+        let plain = views("");
+        let trash = plain.resolve(Path::new("/Users/me/.Trash"));
+        assert_eq!(trash.columns.0, TRASH_COLUMNS);
+        assert_eq!(trash.sort.0, SortKey::Added);
+        assert!(!trash.ascending.0, "newest trashed first");
+        assert_eq!(
+            plain.resolve(Path::new("/Users/me/.Trash/inside")).columns.0,
+            ["modified", "size", "kind"],
+            "only the Trash itself"
+        );
+        let ruled = views("[[rule]]\npath = \"~/.Trash\"\ncolumns = [\"size\"]\n");
+        assert_eq!(ruled.resolve(Path::new("/Users/me/.Trash")).columns.0, ["size"]);
     }
 
     #[test]

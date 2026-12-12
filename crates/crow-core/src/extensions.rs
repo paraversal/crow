@@ -454,6 +454,9 @@ pub struct ColumnContext<'a> {
     /// A folder whose first size is on its way: it shows a dimmed placeholder
     /// instead of `--`, which keeps meaning "not calculated".
     pub size_waiting: &'a dyn Fn(&Entry) -> bool,
+    /// Where a trashed item came from (the folder), for the Trash's Original
+    /// Location column; `None` outside the Trash and when unknown.
+    pub origin: &'a dyn Fn(&Entry) -> Option<String>,
     /// A ready plugin cell for this entry, keyed by descriptor and version.
     pub plugin_value: Option<PluginValueFn<'a>>,
     /// The entry version the cache was keyed by.
@@ -550,6 +553,7 @@ impl Extensions {
         ext.register_column(Arc::new(SizeColumn));
         ext.register_column(Arc::new(KindColumn));
         ext.register_column(Arc::new(AddedColumn));
+        ext.register_column(Arc::new(OriginColumn));
         ext.register_previewer(Arc::new(TextPreviewer));
         ext
     }
@@ -688,6 +692,33 @@ impl Column for AddedColumn {
         false
     }
 }
+
+/// The Trash's Original Location: the folder a trashed item came from. Offered
+/// only in the Trash (the column picker leaves it out elsewhere).
+struct OriginColumn;
+impl Column for OriginColumn {
+    fn id(&self) -> &str {
+        ORIGIN_COLUMN
+    }
+    fn title(&self) -> &str {
+        "Original Location"
+    }
+    fn width(&self) -> f32 {
+        200.0
+    }
+    fn sort_key(&self) -> Option<SortKey> {
+        None
+    }
+    fn text(&self, entry: &Entry, cx: &ColumnContext) -> String {
+        (cx.origin)(entry).unwrap_or_default()
+    }
+    fn visible_by_default(&self) -> bool {
+        false
+    }
+}
+
+/// The Original Location column's id.
+pub const ORIGIN_COLUMN: &str = "origin";
 
 /// Plain-text preview: the first 40 lines of files that are valid UTF-8 text.
 pub struct TextPreviewer;
@@ -874,7 +905,7 @@ mod tests {
     fn builtin_columns_are_registered_in_finder_order() {
         let ext = Extensions::with_builtins();
         let ids: Vec<_> = ext.columns().iter().map(|c| c.id()).collect();
-        assert_eq!(ids, ["modified", "size", "kind", "added"]);
+        assert_eq!(ids, ["modified", "size", "kind", "added", "origin"]);
         let columns = ext.default_columns();
         let shown: Vec<_> = columns.iter().map(|c| c.id()).collect();
         assert_eq!(shown, ["modified", "size", "kind"], "Finder's defaults; Date Added is optional");
@@ -901,11 +932,13 @@ mod tests {
         let time = |_: Option<SystemTime>| "—".to_owned();
         let size = |_: &Entry| Some(KnownSize { bytes: 1024, stale: false, version: 1 });
         let waiting = |_: &Entry| false;
+        let origin = |_: &Entry| None;
         let cx = ColumnContext {
             kind: &kind,
             time: &time,
             size: &size,
             size_waiting: &waiting,
+            origin: &origin,
             plugin_value: None,
             plugin_version: None,
         };

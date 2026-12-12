@@ -53,6 +53,8 @@ pub enum Glyph {
     Drive,
     /// Any other volume in Locations.
     ExternalDrive,
+    /// The sidebar's Trash place while it holds items (`Trash` when empty).
+    TrashFull,
     /// The toolbar's folder-menu button.
     More,
     NewFolder,
@@ -109,6 +111,7 @@ impl Glyph {
         Glyph::Developer,
         Glyph::Drive,
         Glyph::ExternalDrive,
+        Glyph::TrashFull,
         Glyph::More,
         Glyph::NewFolder,
         Glyph::NewFile,
@@ -161,6 +164,7 @@ impl Glyph {
             Glyph::Library => "icons/library.svg",
             Glyph::Developer => "icons/hammer.svg",
             Glyph::Drive | Glyph::ExternalDrive => "icons/hard-drive.svg",
+            Glyph::TrashFull => "icons/trash-2.svg",
             Glyph::More => "icons/ellipsis.svg",
             Glyph::NewFolder => "icons/folder-plus.svg",
             Glyph::NewFile => "icons/file-plus.svg",
@@ -240,6 +244,8 @@ fn symbol_name(glyph: Glyph) -> Option<&'static str> {
         Glyph::Developer => "hammer",
         Glyph::Drive => "internaldrive",
         Glyph::ExternalDrive => "externaldrive",
+        Glyph::Trash => "trash",
+        Glyph::TrashFull => "trash.fill",
         _ => return None,
     })
 }

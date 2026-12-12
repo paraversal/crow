@@ -52,6 +52,23 @@ pub fn count(folders: &[PathBuf]) -> CountReport {
     report
 }
 
+/// Whether any of `folders` holds an item other than Finder's `.DS_Store`: `None`
+/// when the home Trash (the first folder) can't be listed. Stops at the first item.
+pub fn has_items(folders: &[PathBuf]) -> Option<bool> {
+    for (index, folder) in folders.iter().enumerate() {
+        match fs::read_dir(folder) {
+            Ok(mut entries) => {
+                if entries.any(|entry| entry.is_ok_and(|entry| entry.file_name() != ".DS_Store")) {
+                    return Some(true);
+                }
+            }
+            Err(e) if index == 0 && e.kind() == io::ErrorKind::PermissionDenied => return None,
+            Err(_) => {}
+        }
+    }
+    Some(false)
+}
+
 /// Remove every item in `folders`. A missing folder is skipped; an item that
 /// cannot be removed is reported and the rest continue. Symlinks are removed,
 /// never followed.
@@ -98,6 +115,17 @@ mod tests {
 
     fn trash(name: &str) -> crate::test_support::CleanTree {
         crate::test_support::CleanTree::new(&format!("crow-trash-{name}-"))
+    }
+
+    #[test]
+    fn a_trash_with_only_finders_ds_store_is_empty() {
+        let dir = trash("fill");
+        let missing = dir.join("nope");
+        assert_eq!(has_items(&[dir.to_path_buf(), missing.clone()]), Some(false));
+        fs::write(dir.join(".DS_Store"), b"").unwrap();
+        assert_eq!(has_items(&[dir.to_path_buf()]), Some(false), ".DS_Store alone is empty");
+        fs::write(dir.join("a.txt"), b"").unwrap();
+        assert_eq!(has_items(&[missing, dir.to_path_buf()]), Some(true), "a later volume's trash counts");
     }
 
     #[test]

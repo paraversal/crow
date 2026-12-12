@@ -16,6 +16,10 @@ pub enum MenuKind {
     Items,
     /// Empty space: the folder shown.
     Folder,
+    /// A row in the Trash: Finder's Trash menu, Put Back first.
+    TrashItems,
+    /// Empty space in the Trash.
+    TrashFolder,
 }
 
 /// One line of a menu: a command, or a separator (`None`).
@@ -74,10 +78,31 @@ const FOLDER: &[Slot] = &[
     Some(CommandId::ShowSpaceUsed),
 ];
 
+const TRASH_ITEMS: &[Slot] = &[
+    Some(CommandId::Open),
+    Some(CommandId::QuickLook),
+    Some(CommandId::ShowInfo),
+    None,
+    Some(CommandId::PutBack),
+    None,
+    Some(CommandId::Copy),
+    Some(CommandId::CopyPath),
+    Some(CommandId::ShowInFinder),
+    None,
+    Some(CommandId::DeletePermanently),
+    None,
+    Some(CommandId::EmptyTrash),
+];
+
+const TRASH_FOLDER: &[Slot] =
+    &[Some(CommandId::EmptyTrash), None, Some(CommandId::CopyPath), Some(CommandId::ShowInFinder)];
+
 pub fn slots(kind: MenuKind) -> &'static [Slot] {
     match kind {
         MenuKind::Items => ITEMS,
         MenuKind::Folder => FOLDER,
+        MenuKind::TrashItems => TRASH_ITEMS,
+        MenuKind::TrashFolder => TRASH_FOLDER,
     }
 }
 
@@ -151,6 +176,8 @@ pub struct MenuState {
     pub has_package: bool,
     /// The selection can be opened in an app (Open With ▸).
     pub can_open_with: bool,
+    /// In the Trash: every selected item has a known original location.
+    pub can_put_back: bool,
 }
 
 impl MenuState {
@@ -185,6 +212,7 @@ pub fn enabled(id: CommandId, state: MenuState) -> bool {
         CommandId::RemoveDownload => state.can_remove_download,
         CommandId::KeepDownloaded => state.can_keep,
         CommandId::Share => state.selected >= 1,
+        CommandId::PutBack => state.can_put_back,
         CommandId::Compress | CommandId::MakeAlias | CommandId::MakeSymlink => state.selected >= 1 && !state.read_only,
         _ => true,
     }
@@ -611,7 +639,7 @@ mod tests {
 
     #[test]
     fn every_slot_is_a_registered_command_without_doubled_separators() {
-        for kind in [MenuKind::Items, MenuKind::Folder] {
+        for kind in [MenuKind::Items, MenuKind::Folder, MenuKind::TrashItems, MenuKind::TrashFolder] {
             let slots = slots(kind);
             assert!(slots.first().is_some_and(Option::is_some) && slots.last().is_some_and(Option::is_some));
             assert!(!slots.windows(2).any(|pair| pair[0].is_none() && pair[1].is_none()));

@@ -116,6 +116,10 @@ actions!(
         DeletePermanently,
         /// ⌘⇧⌫: ask, then permanently empty every Trash folder.
         EmptyTrash,
+        /// In the Trash: move the selection back to where it came from (⌘⌫ there).
+        PutBack,
+        /// Go ▸ Trash: show every volume's Trash as one folder.
+        GoToTrash,
         CopyFiles,
         CutFiles,
         PasteFiles,
@@ -309,6 +313,8 @@ pub fn finder_keymap() -> Vec<KeyBinding> {
         KeyBinding::new("cmd-backspace", MoveToTrash, Some(LIST)),
         KeyBinding::new("cmd-alt-backspace", DeletePermanently, Some(LIST)),
         KeyBinding::new("cmd-shift-backspace", EmptyTrash, Some("Crow")),
+        // Finder's key in the Trash: ⌘⌫ puts the selection back (after Move to Trash, so it wins there).
+        KeyBinding::new("cmd-backspace", PutBack, Some("FileList && Trash && !Filter")),
         KeyBinding::new("cmd-c", CopyFiles, Some(LIST)),
         KeyBinding::new("cmd-x", CutFiles, Some(LIST)),
         KeyBinding::new("cmd-v", PasteFiles, Some(LIST)),

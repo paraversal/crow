@@ -5200,6 +5200,8 @@ fn every_list_menu_command_has_a_handler_in_the_list(cx: &mut TestAppContext) {
                     | CommandId::RemoveDownload
                     | CommandId::KeepDownloaded
                     | CommandId::ShowPackageContents
+                    // Only in the Trash (tested there).
+                    | CommandId::PutBack
             )
         })
         .filter(|command| !action_available(command.action, &mut cx))
@@ -24174,4 +24176,189 @@ fn tags_sheet_moves_with_vim_keys_and_tab_reaches_cancel(cx: &mut TestAppContext
     settle(&view, &mut cx);
     assert!(view.read_with(&cx, |w, _| w.tag_editor_lines()).is_none(), "closed");
     assert_eq!(disk_tags(&root.join("notes.txt")), []);
+}
+
+// ----- M12 B1: the Trash as a place, Put Back -----
+
+/// A window on `root` whose home is `root` and whose Trash is `root/.Trash`, so the
+/// Trash view, Move to Trash and Put Back stay inside the fixture.
+fn open_with_trash(cx: &mut TestAppContext, root: &Path) -> (Entity<CrowWindow>, VisualTestContext) {
+    let trash = root.join(".Trash");
+    std::fs::create_dir_all(&trash).expect("create the fixture Trash");
+    let home = root.to_path_buf();
+    open_with_before(cx, root, Default::default(), move |cx| {
+        let ui = cx.global_mut::<Ui>();
+        ui.views = crow_core::Views::parse(crow_core::DEFAULT_VIEWS, &home).expect("default views");
+        ui.home = home;
+        crate::operations::init(cx, Arc::new(crate::operations::FolderTrash(trash)));
+    })
+}
+
+fn sorted_names(view: &Entity<CrowWindow>, cx: &VisualTestContext) -> Vec<String> {
+    let mut names: Vec<String> = rows(view, cx).into_iter().map(|(name, _)| name).collect();
+    names.sort();
+    names
+}
+
+fn status(cx: &VisualTestContext) -> Option<String> {
+    cx.read(|cx| cx.global::<Operations>().message.clone().map(|(text, _)| text.to_string()))
+}
+
+/// Open the Trash the way Go ▸ Trash does, then wait for its listing and origins.
+fn go_to_trash(view: &Entity<CrowWindow>, cx: &mut VisualTestContext) {
+    cx.dispatch_action(crate::actions::GoToTrash);
+    settle(view, cx);
+    wait_until(cx, "the Trash's origins", |cx| cx.read(|cx| cx.try_global::<crate::trash::TrashOrigins>().is_some()));
+    settle(view, cx);
+    // Like any folder, the Trash opens with nothing selected; the tests start on its first row.
+    pane(view, cx).update(cx, |pane, cx| pane.select_first_for_test(cx));
+    settle(view, cx);
+}
+
+#[gpui::test]
+fn the_sidebar_trash_row_opens_every_volumes_trash_as_one_folder(cx: &mut TestAppContext) {
+    let root = fixture("trash-place");
+    let (view, mut cx) = open_with_trash(cx, &root);
+    std::fs::write(root.join(".Trash/a.txt"), "a").unwrap();
+    // A mounted volume's own Trash merges in.
+    let uid = unsafe { libc::getuid() };
+    let volume = root.join("Volume");
+    std::fs::create_dir_all(volume.join(".Trashes").join(uid.to_string())).unwrap();
+    std::fs::write(volume.join(".Trashes").join(uid.to_string()).join("b.txt"), "b").unwrap();
+    cx.update(|_, cx| {
+        cx.global_mut::<Ui>().volumes = vec![crow_macos::Volume {
+            name: "Volume".into(),
+            path: volume.clone(),
+            total_bytes: 0,
+            free_bytes: 0,
+            ejectable: true,
+            read_only: false,
+        }];
+    });
+    let sidebar = view.read_with(&cx, |w, _| w.sidebar.clone());
+    let index = sidebar
+        .read_with(&cx, |sidebar, cx| sidebar.index_of_location(&Location::Trash, cx))
+        .expect("the default sidebar has a Trash row");
+    cx.simulate_keystrokes("tab");
+    sidebar.update(&mut cx, |sidebar, cx| sidebar.set_cursor_for_test(index, cx));
+    cx.simulate_keystrokes("enter");
+    settle(&view, &mut cx);
+    let pane = pane(&view, &cx);
+    assert!(pane.read_with(&cx, |pane, _| pane.in_trash()), "the row opens the Trash");
+    assert_eq!(sorted_names(&view, &cx), ["a.txt", "b.txt"], "the home Trash and the volume's, merged");
+    assert_eq!(
+        pane.read_with(&cx, |pane, _| pane.column_titles()),
+        ["Date Trashed", "Original Location", "Size", "Kind"],
+        "Date Added reads Date Trashed, and Original Location is shown"
+    );
+    assert_eq!(view.read_with(&cx, |w, cx| w.location_name(&Location::Trash, cx)), "Trash");
+    // Back leaves it like any folder.
+    cx.dispatch_action(GoBack);
+    settle(&view, &mut cx);
+    assert!(!pane.read_with(&cx, |pane, _| pane.in_trash()));
+    assert_eq!(dir(&view, &cx), root.to_path_buf());
+}
+
+#[gpui::test]
+fn cmd_backspace_trashes_elsewhere_and_puts_back_in_the_trash_and_undo_trashes_again(cx: &mut TestAppContext) {
+    let root = fixture("put-back");
+    let (view, mut cx) = open_with_trash(cx, &root);
+    let notes = root.join("notes.txt");
+    let row = rows(&view, &cx).iter().position(|(name, _)| name == "notes.txt").unwrap();
+    pane(&view, &cx).update(&mut cx, |pane, cx| {
+        pane.focused_folder_for_test().update(cx, |folder, cx| folder.select_only(row, cx))
+    });
+    cx.simulate_keystrokes("cmd-backspace");
+    settle(&view, &mut cx);
+    assert!(!notes.exists(), "outside the Trash ⌘⌫ is Move to Trash");
+
+    go_to_trash(&view, &mut cx);
+    let trashed = sorted_names(&view, &cx);
+    assert_eq!(trashed.len(), 1);
+    assert!(trashed[0].ends_with("notes.txt"));
+    let origin = pane(&view, &cx).read_with(&cx, |pane, cx| {
+        let entry = pane.cursor_entry(cx).expect("a row");
+        crate::trash::origin_labels(cx)(&entry)
+    });
+    assert_eq!(origin.as_deref(), Some("~"), "Original Location comes from History for Crow's own trash");
+    assert!(action_available(&crate::actions::PutBack, &mut cx));
+    assert!(!action_available(&crate::actions::NewFolder, &mut cx), "nothing new is made in the Trash");
+    assert!(!action_available(&crate::actions::NewFile, &mut cx));
+    assert!(!action_available(&crate::actions::PasteFiles, &mut cx));
+    assert!(!action_available(&crate::actions::MoveToTrash, &mut cx));
+
+    cx.simulate_keystrokes("cmd-backspace");
+    settle(&view, &mut cx);
+    assert!(notes.exists(), "⌘⌫ in the Trash puts it back");
+    assert!(sorted_names(&view, &cx).is_empty());
+
+    cx.simulate_keystrokes("cmd-z");
+    settle(&view, &mut cx);
+    assert!(!notes.exists(), "Undo trashes it again");
+    assert_eq!(sorted_names(&view, &cx).len(), 1);
+}
+
+#[gpui::test]
+fn put_back_of_an_item_without_a_known_origin_says_so_and_moves_nothing(cx: &mut TestAppContext) {
+    let root = fixture("put-back-unknown");
+    let (view, mut cx) = open_with_trash(cx, &root);
+    std::fs::write(root.join(".Trash/stray.txt"), "x").unwrap();
+    go_to_trash(&view, &mut cx);
+    let state = pane(&view, &cx).read_with(&cx, |pane, cx| pane.menu_state(cx));
+    assert!(!state.can_put_back, "the menu line is off");
+    cx.simulate_keystrokes("cmd-backspace");
+    settle(&view, &mut cx);
+    assert!(root.join(".Trash/stray.txt").exists());
+    assert_eq!(status(&cx).as_deref(), Some("Crow doesn't know where “stray.txt” came from"));
+}
+
+#[gpui::test]
+fn put_back_into_a_folder_that_is_gone_asks_to_recreate_it(cx: &mut TestAppContext) {
+    let root = fixture("put-back-gone");
+    let gone = root.join("Projects");
+    std::fs::create_dir_all(&gone).unwrap();
+    std::fs::write(gone.join("plan.txt"), "p").unwrap();
+    let (view, mut cx) = open_with_trash(cx, &root);
+    view.update_in(&mut cx, |this, window, cx| {
+        this.run_request(Request::Trash { paths: Arc::from([gone.join("plan.txt")]) }, window, cx);
+    });
+    settle(&view, &mut cx);
+    std::fs::remove_dir(&gone).unwrap();
+    go_to_trash(&view, &mut cx);
+
+    // Cancel leaves everything where it is.
+    cx.simulate_keystrokes("cmd-backspace");
+    settle(&view, &mut cx);
+    assert!(
+        view.read_with(&cx, |w, _| matches!(&w.sheet, Some(Sheet::RecreateFolder { folder, .. }) if *folder == gone)),
+        "the sheet names the missing folder"
+    );
+    cx.simulate_keystrokes("escape");
+    settle(&view, &mut cx);
+    assert!(view.read_with(&cx, |w, _| w.sheet.is_none()));
+    assert!(!gone.exists());
+    assert_eq!(sorted_names(&view, &cx).len(), 1);
+
+    // Recreate makes the folder and puts the item back into it; Undo removes both.
+    pane(&view, &cx)
+        .update(&mut cx, |pane, cx| pane.focused_folder_for_test().update(cx, |folder, cx| folder.select_only(0, cx)));
+    cx.simulate_keystrokes("cmd-backspace");
+    settle(&view, &mut cx);
+    cx.simulate_keystrokes("enter");
+    settle(&view, &mut cx);
+    assert!(gone.join("plan.txt").exists(), "Recreate puts it back");
+    cx.simulate_keystrokes("cmd-z");
+    settle(&view, &mut cx);
+    assert!(!gone.exists(), "Undo trashes the item and the recreated folder");
+}
+
+#[gpui::test]
+fn new_items_and_paste_are_refused_in_the_trash_from_the_palette(cx: &mut TestAppContext) {
+    let root = fixture("trash-refuse");
+    let (view, mut cx) = open_with_trash(cx, &root);
+    go_to_trash(&view, &mut cx);
+    view.update_in(&mut cx, |this, window, cx| this.run_command(crate::palette::CommandId::NewFolder, window, cx));
+    settle(&view, &mut cx);
+    assert_eq!(status(&cx).as_deref(), Some("Nothing new can be made in the Trash"));
+    assert_eq!(std::fs::read_dir(root.join(".Trash")).unwrap().count(), 0, "no folder was made");
 }

@@ -19,9 +19,9 @@ use gpui::{
 
 use crate::actions::{
     AddToShelf, AddToSidebar, ApplyThemeEverywhere, CalculateFolderSizes, ClearShelf, CloseTab, CopyShelfHere,
-    CycleRightSidebar, EditPath, EditSavedSearch, EmptyTrash, GoBack, GoForward, GoToFolder, IconCaptionLines,
-    IconCaptionOff, IconSizeCompact, IconSizeLarge, IconSizeStandard, KeyboardShortcuts, Minimize, MoveDown,
-    MoveShelfHere, MoveUp, NewTab, NewWindow, NextTab, OpenParent, PaletteOpenInTab, PathHover, PathUnhover,
+    CycleRightSidebar, EditPath, EditSavedSearch, EmptyTrash, GoBack, GoForward, GoToFolder, GoToTrash,
+    IconCaptionLines, IconCaptionOff, IconSizeCompact, IconSizeLarge, IconSizeStandard, KeyboardShortcuts, Minimize,
+    MoveDown, MoveShelfHere, MoveUp, NewTab, NewWindow, NextTab, OpenParent, PaletteOpenInTab, PathHover, PathUnhover,
     PluginCommand, PluginCommandResult, PreviousTab, RemoveSavedSearch, ResetFolderView, SaveSearch, SearchEverything,
     SearchHome, ShowCommandPalette, ShowFolderMenu, ShowInfo, ShowSearch, ShowSpaceUsed, ShowThemePicker, StopScan,
     SwitchFocus, ToggleHiddenFiles, TogglePreview, ToggleSidebar, UseViewAsDefaults, ViewAsColumns, ViewAsGallery,
@@ -893,7 +893,23 @@ impl CrowWindow {
     }
 
     fn refuse_folder_command(&self, cx: &mut Context<Self>) {
-        operations::message("Open a folder to use this command", false, cx);
+        let text = if self.pane().read(cx).in_trash() {
+            "Nothing new can be made in the Trash"
+        } else {
+            "Open a folder to use this command"
+        };
+        operations::message(text, false, cx);
+        cx.notify();
+    }
+
+    /// Go ▸ Trash: the Trash in this tab, like a sidebar click.
+    fn go_to_trash(&mut self, _: &GoToTrash, window: &mut Window, cx: &mut Context<Self>) {
+        if self.search.is_some() {
+            self.close_search(window, cx);
+        }
+        self.walk_visit = None;
+        self.pane().update(cx, |pane, cx| pane.open_trash(cx));
+        self.focus_center(window, cx);
         cx.notify();
     }
 
@@ -2930,6 +2946,15 @@ enum Sheet {
     SavedQuery(Box<saved_query_form::SavedQueryForm>),
     /// Rename two or more selected entries with one rule and one preview.
     BatchRename(Box<batch_rename::BatchRenameSheet>),
+    /// Put Back found an original folder gone: recreate it, or leave the items.
+    RecreateFolder {
+        /// The outermost missing folder.
+        folder: PathBuf,
+        items: Arc<[crow_fs::ops::PutBackItem]>,
+        focus: FocusHandle,
+        /// Cancel, then Recreate, in Tab order.
+        buttons: Vec<FocusHandle>,
+    },
 }
 
 impl Sheet {
@@ -2938,7 +2963,8 @@ impl Sheet {
         match self {
             Sheet::ConfirmDelete { buttons, .. }
             | Sheet::ConfirmEmptyTrash { buttons, .. }
-            | Sheet::StopOperation { buttons, .. } => Some(buttons),
+            | Sheet::StopOperation { buttons, .. }
+            | Sheet::RecreateFolder { buttons, .. } => Some(buttons),
             _ => None,
         }
     }
@@ -2949,6 +2975,7 @@ impl Sheet {
             | Sheet::ConfirmDelete { focus, .. }
             | Sheet::ConfirmEmptyTrash { focus, .. }
             | Sheet::StopOperation { focus, .. }
+            | Sheet::RecreateFolder { focus, .. }
             | Sheet::Onboarding { focus, .. } => focus,
             Sheet::SavedQuery(form) => &form.focus,
             Sheet::BatchRename(sheet) => &sheet.focus,
@@ -2968,6 +2995,7 @@ impl CrowWindow {
                 .get(id)
                 .map_or_else(|| "Saved search (unavailable)".to_owned(), |query| query.name.clone()),
             Location::Tag(id) => id.as_str().to_owned(),
+            Location::Trash => crow_core::Place::Trash.title().to_owned(),
         }
     }
 
@@ -3131,6 +3159,11 @@ impl CrowWindow {
                         let id = id.clone();
                         self.pane().update(cx, |pane, cx| pane.open_tag(id, window, cx));
                     }
+                    Location::Trash => {
+                        self.walk_visit = None;
+                        self.pane().update(cx, |pane, cx| pane.open_trash(cx));
+                        self.focus_center(window, cx);
+                    }
                 }
             }
             SidebarEvent::ShowSpace(dir) => {
@@ -3163,6 +3196,10 @@ impl CrowWindow {
                         let id = id.clone();
                         self.pane().update(cx, |pane, cx| pane.open_tag(id, window, cx));
                     }
+                    Location::Trash => {
+                        self.open_tab_at(origin, window, cx);
+                        self.pane().update(cx, |pane, cx| pane.open_trash(cx));
+                    }
                 }
             }
             SidebarEvent::EditSavedQuery(id) => self.edit_saved_search_by_id(id.clone(), window, cx),
@@ -3179,16 +3216,24 @@ impl CrowWindow {
 
     /// Vim marks: `m x` marks the folder shown as favorite `x`; `'x` goes there.
     fn mark(&mut self, key: char, set: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let dir = self.pane().read(cx).current_dir(cx);
+        let pane = self.pane().read(cx);
+        let target = if pane.in_trash() {
+            crow_core::FavoriteTarget::Place(crow_core::Place::Trash)
+        } else {
+            crow_core::FavoriteTarget::Folder(pane.current_dir(cx))
+        };
         if set {
-            ui::edit_sidebar(SidebarEdit::SetKey { path: dir, key }, cx);
+            ui::edit_sidebar(SidebarEdit::SetKey { target, key }, cx);
             operations::message(format!("Marked as {key}"), false, cx);
             cx.notify();
             return;
         }
         let ui = cx.global::<Ui>();
         match ui.sidebar.find_key(key, &ui.home) {
-            Some(target) => self.pane().update(cx, |pane, cx| pane.navigate(target, cx)),
+            Some(target) => {
+                let location = target.location();
+                self.pane().update(cx, |pane, cx| pane.open_location(location, window, cx));
+            }
             None => {
                 crate::feedback::refuse(crate::feedback::RefuseTarget::None, window, cx);
                 // A typo, not a lasting problem: an info message that retires.
@@ -3769,8 +3814,9 @@ impl CrowWindow {
             CommandId::RefreshProjects => self.refresh_projects(&crate::actions::RefreshProjects, window, cx),
             CommandId::ReviewGitChanges => self.review_git_command(&crate::actions::ReviewGitChanges, window, cx),
             CommandId::Quit => operation_ui::quit(cx),
+            CommandId::GoToTrash => self.go_to_trash(&GoToTrash, window, cx),
             CommandId::Paste | CommandId::PasteMove | CommandId::NewFolder | CommandId::NewFile
-                if self.pane().read(cx).folder().is_none() =>
+                if self.pane().read(cx).folder().is_none() || self.pane().read(cx).in_trash() =>
             {
                 self.refuse_folder_command(cx);
             }
@@ -4319,6 +4365,7 @@ impl Render for CrowWindow {
             .on_action(cx.listener(Self::calculate_folder_sizes))
             .on_action(cx.listener(Self::open_parent))
             .on_action(cx.listener(Self::go_back))
+            .on_action(cx.listener(Self::go_to_trash))
             .on_action(cx.listener(Self::go_forward))
             .on_action(cx.listener(Self::go_to_folder))
             .on_action(cx.listener(Self::edit_path))

@@ -18,7 +18,8 @@ use std::time::{Duration, Instant};
 
 use crow_core::motion::{self, Effective, Fx};
 use crow_core::{
-    Favorite, Location, SavedQueryId, Section, SectionDestination, SectionRow, SidebarEdit, SidebarStyle, Slot, TagId,
+    Favorite, FavoriteTarget, Location, SavedQueryId, Section, SectionDestination, SectionRow, SidebarEdit,
+    SidebarStyle, Slot, TagId,
 };
 use gpui::{
     Animation, AnimationExt, Bounds, ClickEvent, Context, EventEmitter, FocusHandle, Focusable, FontWeight,
@@ -78,7 +79,7 @@ enum DropTarget {
 /// The row a sidebar menu was opened on, independent of its display index.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum MenuTarget {
-    Favorite(PathBuf),
+    Favorite(FavoriteTarget),
     Recent(PathBuf),
     ICloud(PathBuf),
     Volume(PathBuf),
@@ -141,7 +142,7 @@ impl Row {
     fn path(&self) -> Option<&Path> {
         match self {
             Row::SectionHeader { .. } => None,
-            Row::Favorite(_, f) => Some(&f.path),
+            Row::Favorite(_, f) => f.path(),
             Row::Recent(p) | Row::ICloud(p) => Some(p),
             Row::Volume(v) => Some(&v.path),
             Row::PluginItem { row, .. } => row.folder_path(),
@@ -150,7 +151,7 @@ impl Row {
 
     fn location(&self) -> Option<Location> {
         match self {
-            Row::Favorite(_, f) => Some(Location::Folder(f.path.clone())),
+            Row::Favorite(_, f) => Some(f.location()),
             Row::Recent(path) | Row::ICloud(path) | Row::Volume(crow_macos::Volume { path, .. }) => {
                 Some(Location::Folder(path.clone()))
             }
@@ -275,14 +276,14 @@ struct SectionMotion {
 /// Favorites that moved: each moved row starts this far (px) from where it now sits.
 struct Reorder {
     started: Instant,
-    offsets: HashMap<PathBuf, f32>,
+    offsets: HashMap<FavoriteTarget, f32>,
 }
 
-/// The favorites of `rows` as `(group, path)` in drawn order.
-fn favorite_order(rows: &[Row]) -> Vec<(usize, PathBuf)> {
+/// The favorites of `rows` as `(group, target)` in drawn order.
+fn favorite_order(rows: &[Row]) -> Vec<(usize, FavoriteTarget)> {
     rows.iter()
         .filter_map(|row| match row {
-            Row::Favorite((group, _), favorite) => Some((*group, favorite.path.clone())),
+            Row::Favorite((group, _), favorite) => Some((*group, favorite.target.clone())),
             _ => None,
         })
         .collect()
@@ -291,13 +292,13 @@ fn favorite_order(rows: &[Row]) -> Vec<(usize, PathBuf)> {
 /// For rows that changed places within the same set of favorites: how far above
 /// (negative) or below (positive) its new place each one was. `old_tops` and
 /// `heights` are the rows' drawn tops and heights, by path, in the old order.
-fn reorder_offsets(
-    before: &[(usize, PathBuf)],
-    after: &[(usize, PathBuf)],
-    old_tops: &HashMap<PathBuf, f32>,
-    heights: &HashMap<PathBuf, f32>,
+fn reorder_offsets<K: Clone + Ord + std::hash::Hash>(
+    before: &[(usize, K)],
+    after: &[(usize, K)],
+    old_tops: &HashMap<K, f32>,
+    heights: &HashMap<K, f32>,
     gap: f32,
-) -> HashMap<PathBuf, f32> {
+) -> HashMap<K, f32> {
     let mut offsets = HashMap::new();
     let (mut sorted_before, mut sorted_after) = (before.to_vec(), after.to_vec());
     sorted_before.sort();
@@ -349,7 +350,7 @@ fn sidebar_layout_generation(rows: &[Row]) -> u64 {
             Row::Favorite(slot, favorite) => {
                 2u8.hash(&mut hasher);
                 slot.hash(&mut hasher);
-                favorite.path.hash(&mut hasher);
+                favorite.target.hash(&mut hasher);
             }
             Row::Recent(path) => {
                 3u8.hash(&mut hasher);
@@ -1171,12 +1172,19 @@ impl Sidebar {
         })
     }
 
+    /// A favorite's label: its configured name, else Finder's name for the folder or the place's title.
+    fn favorite_label(&self, f: &Favorite) -> String {
+        match (&f.name, &f.target) {
+            (Some(name), _) => display_text(name).into_owned(),
+            (None, FavoriteTarget::Folder(path)) => self.display_name(path),
+            (None, FavoriteTarget::Place(place)) => place.title().to_owned(),
+        }
+    }
+
     /// A label for a row that is closing away.
     fn ghost_label(&self, row: &Row) -> String {
         match row {
-            Row::Favorite(_, f) => {
-                f.name.as_deref().map_or_else(|| self.display_name(&f.path), |name| display_text(name).into_owned())
-            }
+            Row::Favorite(_, f) => self.favorite_label(f),
             Row::Recent(path) => self.display_name(path),
             Row::ICloud(_) => ICLOUD_DRIVE.to_owned(),
             Row::Volume(v) => display_text(&v.name).into_owned(),
@@ -1203,8 +1211,8 @@ impl Sidebar {
                             gap = top - bottom;
                         }
                         previous_bottom = Some(f32::from(bounds.bottom()));
-                        tops.insert(favorite.path.clone(), top);
-                        heights.insert(favorite.path.clone(), f32::from(bounds.size.height));
+                        tops.insert(favorite.target.clone(), top);
+                        heights.insert(favorite.target.clone(), f32::from(bounds.size.height));
                     } else {
                         previous_bottom = None;
                     }
@@ -1256,9 +1264,7 @@ impl Sidebar {
         let labels: Vec<String> = selectable
             .iter()
             .map(|row| match row {
-                Row::Favorite(_, f) => {
-                    f.name.as_deref().map_or_else(|| self.display_name(&f.path), |name| display_text(name).into_owned())
-                }
+                Row::Favorite(_, f) => self.favorite_label(f),
                 Row::Recent(path) => self.display_name(path),
                 Row::ICloud(_) => ICLOUD_DRIVE.to_owned(),
                 Row::Volume(v) => display_text(&v.name).into_owned(),
@@ -1463,6 +1469,12 @@ impl Sidebar {
     #[cfg(test)]
     pub fn index_of_path(&self, path: &Path, cx: &gpui::App) -> Option<usize> {
         self.selectable(cx).iter().position(|row| row.path() == Some(path))
+    }
+
+    /// Index of the row that opens `location` in the selectable rows.
+    #[cfg(test)]
+    pub fn index_of_location(&self, location: &Location, cx: &gpui::App) -> Option<usize> {
+        self.selectable(cx).iter().position(|row| row.location().as_ref() == Some(location))
     }
 
     #[cfg(test)]
@@ -1709,6 +1721,11 @@ impl Sidebar {
         else {
             if let Some(path) = row.path() {
                 emit_nav(nav, Location::Folder(path.to_path_buf()), cx);
+            } else if let Some(location) = row.location() {
+                // A place (the Trash) is virtual: an arrow only moves the cursor over it.
+                if nav != SidebarNav::Show {
+                    emit_nav(nav, location, cx);
+                }
             }
             return;
         };
@@ -1864,7 +1881,7 @@ impl Sidebar {
             Row::SectionHeader { .. } | Row::PluginItem { .. } => return,
         };
         let target = match &row {
-            Row::Favorite(_, favorite) => MenuTarget::Favorite(favorite.path.clone()),
+            Row::Favorite(_, favorite) => MenuTarget::Favorite(favorite.target.clone()),
             Row::Recent(path) => MenuTarget::Recent(path.clone()),
             Row::ICloud(path) => MenuTarget::ICloud(path.clone()),
             Row::Volume(volume) => MenuTarget::Volume(volume.path.clone()),
@@ -1897,7 +1914,7 @@ impl Sidebar {
     /// Resolve the row a menu was opened on after any refresh.
     fn resolve_menu_target(&self, target: &MenuTarget, cx: &gpui::App) -> Option<(usize, Row)> {
         self.selectable(cx).into_iter().enumerate().find(|(_, row)| match (target, row) {
-            (MenuTarget::Favorite(path), Row::Favorite(_, actual)) => path == &actual.path,
+            (MenuTarget::Favorite(target), Row::Favorite(_, actual)) => target == &actual.target,
             (MenuTarget::Recent(path), Row::Recent(actual)) => path == actual,
             (MenuTarget::ICloud(path), Row::ICloud(actual)) => path == actual,
             (MenuTarget::Volume(path), Row::Volume(actual)) => path == &actual.path,
@@ -2100,7 +2117,7 @@ impl Render for Sidebar {
         let pin_summaries: HashMap<_, _> = if crate::git::provider_enabled(cx) {
             rows.iter()
                 .filter_map(|row| match row {
-                    Row::Favorite(_, favorite) => Some(favorite.path.as_path()),
+                    Row::Favorite(_, favorite) => favorite.path(),
                     _ => None,
                 })
                 .filter_map(|path| {
@@ -2521,6 +2538,15 @@ impl Render for Sidebar {
             let outline = ui.settings.icon_style == crow_core::IconStyle::Outline;
             let outline_folder = || crate::icons::outline_folder_glyph(&path, &ui.home);
             let (glyph, line_icon, tint) = match &row {
+                // A place draws its own line glyph in either style; a custom icon or colour still applies.
+                Row::Favorite(_, f) if f.place().is_some() => {
+                    let tint = f.color.as_deref().and_then(|c| favorite_color(c, &theme));
+                    let glyph = match ui.trash_full {
+                        Some(true) => crate::icons::Glyph::TrashFull,
+                        Some(false) | None => crate::icons::Glyph::Trash,
+                    };
+                    (f.icon.clone(), f.icon.is_none().then_some(glyph), tint)
+                }
                 Row::Favorite(_, f) => {
                     let tint = f.color.as_deref().and_then(|c| favorite_color(c, &theme));
                     // A custom icon wins, and a palette color keeps the tintable folder in
@@ -2866,7 +2892,7 @@ impl Render for Sidebar {
             // A favorite that changed places glides in from its old place.
             let item = match (&row, &self.reorder) {
                 (Row::Favorite(_, favorite), Some(reorder)) => {
-                    match reorder.offsets.get(&favorite.path).zip(motion::progress(
+                    match reorder.offsets.get(&favorite.target).zip(motion::progress(
                         mode,
                         reorder.started,
                         now,

@@ -28,9 +28,16 @@ impl ColumnPicker {
     }
 }
 
-fn available(cx: &gpui::App) -> Vec<(String, String)> {
-    let mut choices: Vec<_> =
-        cx.global::<Ext>().0.columns().iter().map(|c| (c.id().into(), c.title().into())).collect();
+/// The columns the picker offers: Original Location (titled for the Trash) only in the Trash.
+fn available(in_trash: bool, cx: &gpui::App) -> Vec<(String, String)> {
+    let mut choices: Vec<_> = cx
+        .global::<Ext>()
+        .0
+        .columns()
+        .iter()
+        .filter(|c| in_trash || c.id() != crow_core::ORIGIN_COLUMN)
+        .map(|c| (c.id().into(), crate::trash::column_title(c.as_ref(), in_trash).into()))
+        .collect();
     if let Some(plugins) = cx.try_global::<crate::plugins::Plugins>() {
         choices.extend(
             plugins
@@ -96,7 +103,7 @@ impl CrowWindow {
         cx: &mut Context<Self>,
     ) -> Option<impl IntoElement + use<>> {
         let picker = self.column_picker.as_ref()?;
-        let choices = available(cx);
+        let choices = available(self.pane().read(cx).in_trash(), cx);
         let ui = cx.global::<Ui>();
         let theme = ui.theme.clone();
         let mode = ui.feedback.mode;

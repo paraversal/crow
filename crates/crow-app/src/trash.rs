@@ -1,8 +1,10 @@
 //! The folders Finder's Empty Trash covers and the status line's wording.
 //! The deleting itself is `crow_fs::trash`, run off the main thread.
 
+use std::collections::HashMap;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crow_fs::trash::Report;
 
@@ -22,6 +24,145 @@ pub fn folders(home: &Path, volumes: &[PathBuf]) -> Vec<PathBuf> {
     folders
 }
 
+/// The folders the Trash view lists: the home Trash, then each mounted volume's
+/// `.Trashes/<uid>` (missing ones list as empty). No disk I/O: the uid is the
+/// process's, which owns the home Trash.
+pub fn view_folders(cx: &gpui::App) -> (PathBuf, Vec<PathBuf>) {
+    let ui = cx.global::<crate::ui::Ui>();
+    let home = ui.home.join(".Trash");
+    // SAFETY: getuid has no preconditions and cannot fail.
+    let uid = unsafe { libc::getuid() };
+    let jail = cx.try_global::<crate::operations::Operations>().and_then(|ops| ops.jail().map(Path::to_path_buf));
+    let extra = ui
+        .volumes
+        .iter()
+        .filter(|volume| volume.path != Path::new("/"))
+        .map(|volume| volume.path.join(".Trashes").join(uid.to_string()))
+        .collect();
+    (home, in_jail(extra, jail.as_deref()))
+}
+
+/// Count the Trash folders off the main thread and update the sidebar's full or
+/// empty Trash icon when that changed.
+pub fn refresh_fill(cx: &mut gpui::App) {
+    use gpui::AppContext as _;
+    let (home, extra) = view_folders(cx);
+    let task = cx.background_spawn(async move {
+        let mut folders = vec![home];
+        folders.extend(extra);
+        crow_fs::trash::has_items(&folders)
+    });
+    cx.spawn(async move |cx| {
+        let full = task.await;
+        cx.update(|cx| {
+            let ui = cx.global_mut::<crate::ui::Ui>();
+            if ui.trash_full != full {
+                ui.trash_full = full;
+                cx.refresh_windows();
+            }
+        });
+    })
+    .detach();
+}
+
+/// Where each item in the Trash came from, by its path in the Trash: Finder's
+/// Put Back records first, then Crow's own History for items it trashed. Read
+/// off the main thread when the Trash view lists or changes; rendering and Put
+/// Back only look here.
+#[derive(Default)]
+pub struct TrashOrigins {
+    by_trashed: Arc<HashMap<PathBuf, PathBuf>>,
+    generation: u64,
+}
+
+impl gpui::Global for TrashOrigins {}
+
+impl TrashOrigins {
+    /// The original path (folder and name) of the item at `trashed`, if known.
+    pub fn original(cx: &gpui::App, trashed: &Path) -> Option<PathBuf> {
+        cx.try_global::<TrashOrigins>()?.by_trashed.get(trashed).cloned()
+    }
+}
+
+/// The volume a Trash folder belongs to, which Finder's records are relative to:
+/// `/` for the home Trash, `/Volumes/X` for `/Volumes/X/.Trashes/<uid>`.
+pub fn volume_root(trash: &Path) -> PathBuf {
+    match trash.parent() {
+        Some(trashes) if trashes.file_name().is_some_and(|name| name == ".Trashes") => {
+            trashes.parent().map_or_else(|| PathBuf::from("/"), Path::to_path_buf)
+        }
+        _ => PathBuf::from("/"),
+    }
+}
+
+/// A column's header in a list: in the Trash, Date Added reads "Date Trashed".
+pub fn column_title(column: &dyn crow_core::Column, in_trash: bool) -> &str {
+    if in_trash && column.id() == "added" { "Date Trashed" } else { column.title() }
+}
+
+/// The Original Location column's text for a row in the Trash: the folder it came
+/// from, home-relative. Only items directly in a Trash folder have one.
+pub fn origin_labels(cx: &gpui::App) -> impl Fn(&crow_fs::Entry) -> Option<String> + use<> {
+    let home = cx.global::<crate::ui::Ui>().home.clone();
+    let origins = cx.try_global::<TrashOrigins>().map(|origins| origins.by_trashed.clone()).unwrap_or_default();
+    move |entry| Some(crate::style::display_path(origins.get(&entry.path)?.parent()?, &home))
+}
+
+/// Read the Trash folders' Put Back records again, off the main thread, and fill
+/// the gaps from History.
+pub fn refresh_origins(cx: &mut gpui::App) {
+    use gpui::AppContext as _;
+    let (home, extra) = view_folders(cx);
+    let mut folders = vec![home];
+    folders.extend(extra);
+    // Crow's own trashes, newest last so a later trash of the same name wins.
+    let history: Vec<(PathBuf, PathBuf)> = cx
+        .try_global::<crate::operations::Operations>()
+        .map(|ops| {
+            ops.log
+                .iter()
+                .filter(|entry| !entry.undone)
+                .flat_map(|entry| entry.record.steps.iter())
+                .filter_map(|step| match step {
+                    crow_fs::ops::Step::Trashed { original, trashed, .. } => Some((trashed.clone(), original.clone())),
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let generation = {
+        let origins = cx.default_global::<TrashOrigins>();
+        origins.generation += 1;
+        origins.generation
+    };
+    let task = cx.background_spawn(async move {
+        let mut by_trashed: HashMap<PathBuf, PathBuf> = history.into_iter().collect();
+        for folder in &folders {
+            let Ok(origins) = crow_fs::put_back::Origins::read(folder, &volume_root(folder)) else { continue };
+            // io-ok: refresh_origins lists the Trash on the background executor.
+            let Ok(entries) = std::fs::read_dir(folder) else { continue };
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                if let Some(original) = name.to_str().and_then(|name| origins.get(name)) {
+                    by_trashed.insert(entry.path(), original.to_path_buf());
+                }
+            }
+        }
+        by_trashed
+    });
+    cx.spawn(async move |cx| {
+        let by_trashed = task.await;
+        cx.update(|cx| {
+            let origins = cx.default_global::<TrashOrigins>();
+            if origins.generation == generation {
+                origins.by_trashed = Arc::new(by_trashed);
+                cx.refresh_windows();
+            }
+        });
+    })
+    .detach();
+}
+
 /// The folders a jailed run (the fuzzer) may touch: only ones inside its tree.
 /// Production has no jail. Mounted-volume trashes would otherwise be the user's
 /// real Trash during a fuzz run.
@@ -38,8 +179,12 @@ pub const PRIVACY_SETTINGS_URL: &str = "x-apple.systempreferences:com.apple.pref
 /// Said instead of "already empty" when a Trash folder cannot be listed and
 /// there is no Finder fallback (a jailed run).
 pub fn denied_message(denied: &[PathBuf]) -> String {
-    let name = denied.first().map_or_else(String::new, |path| quoted_name(path));
-    format!("Crow can't read the Trash {name}. Allow Full Disk Access in System Settings.")
+    match denied.first() {
+        Some(path) => {
+            format!("Crow can't read the Trash {}. Allow Full Disk Access in System Settings.", quoted_name(path))
+        }
+        None => "Crow can't read the Trash. Allow Full Disk Access in System Settings.".to_owned(),
+    }
 }
 
 /// Finder's own refusal (often a declined Automation prompt), kept readable.

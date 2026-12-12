@@ -42,8 +42,8 @@ pub use exclude::{
 pub use extensions::{
     Align, Column, ColumnCell, ColumnContext, CommandIntent, CommandTarget, ContributionValues, Descriptor,
     DescriptorSource, EntryData, EntryHandle, EntryValue, Excerpt, ExtensionId, ExtensionKind, Extensions, HookEvent,
-    InfoRow, KnownSize, LocalId, PluginId, PluginPreview, PreviewContent, Previewer, SidebarRow, Snapshot, StatusItem,
-    TextPreviewer, Tint, text_excerpt,
+    InfoRow, KnownSize, LocalId, ORIGIN_COLUMN, PluginId, PluginPreview, PreviewContent, Previewer, SidebarRow,
+    Snapshot, StatusItem, TextPreviewer, Tint, text_excerpt,
 };
 pub use grid::{GridGeometry, GridMetrics, GridRect, IconSize};
 pub use history::History;
@@ -52,7 +52,7 @@ pub use icon_pack::{
     NATIVE_ICON_SOURCE, is_native, is_png_ref, split_sources, toggle_source, validate_asset_ref, validate_glyph,
     validate_png, validate_source, validate_svg,
 };
-pub use location::Location;
+pub use location::{Location, Place};
 pub use onboarding::{ONBOARDING_FILE, OnboardingState};
 pub use paths::{clean_pasted_path, complete_typed, resolve_typed};
 pub use recent::{Recent, parse_zoxide, query_zoxide};
@@ -69,8 +69,8 @@ pub use settings::{
 };
 pub use shelf::{Shelf, ShelfItem};
 pub use sidebar::{
-    DEFAULT_SIDEBAR, Favorite, FavoriteItem, Group, Section, SectionDestination, SectionRow, SidebarConfig,
-    SidebarEdit, Slot, TwinInput, edit_sidebar, load_sidebar, sidebar_path, twin_hints,
+    DEFAULT_SIDEBAR, Favorite, FavoriteItem, FavoriteTarget, Group, Section, SectionDestination, SectionRow,
+    SidebarConfig, SidebarEdit, Slot, TwinInput, edit_sidebar, load_sidebar, sidebar_path, twin_hints,
 };
 pub use table::{ColumnWidth, ResizeDrag, TableLayout};
 pub use tabs::{TabChanges, TabId, Tabs, tab_changes};

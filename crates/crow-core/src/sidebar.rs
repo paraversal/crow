@@ -8,6 +8,7 @@ use serde::Deserialize;
 use toml_edit::{Array, DocumentMut, InlineTable, Item, Value};
 
 use crate::config::{abbreviate_home, edit_toml, expand_home};
+use crate::location::{Location, Place};
 
 pub const DEFAULT_SIDEBAR: &str = r##"# Crow sidebar. Crow updates this file when you drag favorites around or add
 # and remove them; your comments stay.
@@ -17,6 +18,7 @@ pub const DEFAULT_SIDEBAR: &str = r##"# Crow sidebar. Crow updates this file whe
 # an optional `icon` (a short text or emoji shown before the title; none by default).
 # Items take:
 #   path   the folder ("~" is your home folder)
+#   place  instead of a path, a built-in place: "trash" (every volume's Trash)
 #   name   label, if not the folder's own name
 #   icon   a short text or emoji shown instead of the folder icon
 #   color  a theme role ("accent", "error", …), a color name (red, orange,
@@ -32,6 +34,7 @@ items = [
   { path = "~/Documents" },
   { path = "~/Downloads" },
   { path = "/Applications" },
+  { place = "trash" },
 ]
 
 [recent]
@@ -80,7 +83,10 @@ show = false
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FavoriteItem {
-    pub path: String,
+    /// A folder; exactly one of `path` and `place` is set.
+    pub path: Option<String>,
+    /// A built-in place that isn't one folder (`"trash"`).
+    pub place: Option<String>,
     pub name: Option<String>,
     pub icon: Option<String>,
     pub color: Option<String>,
@@ -252,20 +258,99 @@ impl SectionRow {
     }
 }
 
+/// What a favorite opens: a folder, or a built-in place such as the Trash.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum FavoriteTarget {
+    Folder(PathBuf),
+    Place(Place),
+}
+
+impl FavoriteTarget {
+    pub fn location(&self) -> Location {
+        match self {
+            FavoriteTarget::Folder(path) => Location::Folder(path.clone()),
+            FavoriteTarget::Place(place) => place.location(),
+        }
+    }
+
+    /// The favorite that opens `location`, if one can (a saved query or tag can't).
+    pub fn of_location(location: &Location) -> Option<Self> {
+        match location {
+            Location::Folder(path) => Some(FavoriteTarget::Folder(path.clone())),
+            other => other.place().map(FavoriteTarget::Place),
+        }
+    }
+
+    pub fn path(&self) -> Option<&Path> {
+        match self {
+            FavoriteTarget::Folder(path) => Some(path),
+            FavoriteTarget::Place(_) => None,
+        }
+    }
+
+    pub fn place(&self) -> Option<Place> {
+        match self {
+            FavoriteTarget::Place(place) => Some(*place),
+            FavoriteTarget::Folder(_) => None,
+        }
+    }
+}
+
 /// A favorite ready to show: its path resolved.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Favorite {
-    pub path: PathBuf,
-    /// The configured label; `None` shows Finder's name for the folder.
+    pub target: FavoriteTarget,
+    /// The configured label; `None` shows Finder's name for the folder, or the place's title.
     pub name: Option<String>,
     pub icon: Option<String>,
     pub color: Option<String>,
     pub key: Option<char>,
 }
 
+impl Favorite {
+    /// The folder, unless this favorite is a place.
+    pub fn path(&self) -> Option<&Path> {
+        self.target.path()
+    }
+
+    pub fn place(&self) -> Option<Place> {
+        self.target.place()
+    }
+
+    pub fn location(&self) -> Location {
+        self.target.location()
+    }
+}
+
+impl FavoriteItem {
+    fn target(&self, home: &Path) -> Option<FavoriteTarget> {
+        match (&self.path, &self.place) {
+            (Some(path), None) => Some(FavoriteTarget::Folder(expand_home(path, home))),
+            (None, Some(place)) => Place::from_key(place).map(FavoriteTarget::Place),
+            _ => None,
+        }
+    }
+
+    fn check(&self) -> Result<(), String> {
+        match (&self.path, &self.place) {
+            (Some(_), None) => Ok(()),
+            (None, Some(place)) if Place::from_key(place).is_some() => Ok(()),
+            (None, Some(place)) => Err(format!(
+                "sidebar.toml: \"{place}\" is not a place (one of {})",
+                Place::ALL.map(Place::key).join(", ")
+            )),
+            (Some(_), Some(_)) => Err("sidebar.toml: an item takes `path` or `place`, not both".to_owned()),
+            (None, None) => Err("sidebar.toml: an item needs `path` or `place`".to_owned()),
+        }
+    }
+}
+
 impl SidebarConfig {
     pub fn parse(text: &str) -> Result<SidebarConfig, String> {
         let mut config: SidebarConfig = toml::from_str(text).map_err(|e| crate::config::parse_error(&e, text))?;
+        for item in config.group.iter().flat_map(|group| &group.items) {
+            item.check()?;
+        }
         config.pinned_tags =
             crate::tags::normalize_tags(&config.pinned_tags).map_err(|error| format!("sidebar.toml: {error}"))?;
         for id in config.sections.order.iter().chain(config.section.keys()) {
@@ -358,12 +443,14 @@ impl SidebarConfig {
                 let items = g
                     .items
                     .iter()
-                    .map(|i| Favorite {
-                        path: expand_home(&i.path, home),
-                        name: i.name.clone(),
-                        icon: i.icon.clone(),
-                        color: i.color.clone(),
-                        key: i.key,
+                    .filter_map(|i| {
+                        Some(Favorite {
+                            target: i.target(home)?,
+                            name: i.name.clone(),
+                            icon: i.icon.clone(),
+                            color: i.color.clone(),
+                            key: i.key,
+                        })
                     })
                     .collect();
                 (g.name.clone(), items)
@@ -372,8 +459,8 @@ impl SidebarConfig {
     }
 
     /// The favorite marked with `key` (Vim's `'x`).
-    pub fn find_key(&self, key: char, home: &Path) -> Option<PathBuf> {
-        self.group.iter().flat_map(|g| &g.items).find(|i| i.key == Some(key)).map(|i| expand_home(&i.path, home))
+    pub fn find_key(&self, key: char, home: &Path) -> Option<FavoriteTarget> {
+        self.group.iter().flat_map(|g| &g.items).find(|i| i.key == Some(key)).and_then(|i| i.target(home))
     }
 }
 
@@ -482,9 +569,9 @@ pub enum SidebarEdit {
         from: Slot,
         to: Slot,
     },
-    /// Add `path` at `at` (an index one past the end appends). Already a favorite in that group: nothing.
+    /// Add `target` at `at` (an index one past the end appends). Already a favorite in that group: nothing.
     Add {
-        path: PathBuf,
+        target: FavoriteTarget,
         at: Slot,
     },
     /// Add `paths` at `at` in order, in one write. Paths already in that group are skipped.
@@ -493,10 +580,10 @@ pub enum SidebarEdit {
         at: Slot,
     },
     Remove(Slot),
-    /// Give `path` the mark `key`, adding it to the first group if it isn't a favorite yet.
+    /// Give `target` the mark `key`, adding it to the first group if it isn't a favorite yet.
     /// The key is taken from whichever favorite had it before.
     SetKey {
-        path: PathBuf,
+        target: FavoriteTarget,
         key: char,
     },
     /// Write only one section's collapse flag, keeping every other line intact.
@@ -560,6 +647,26 @@ fn item_path(v: &Value) -> Option<&str> {
     v.as_inline_table()?.get("path")?.as_str()
 }
 
+/// Whether the item `v` opens `target`.
+fn item_is(v: &Value, target: &FavoriteTarget, home: &Path) -> bool {
+    match target {
+        FavoriteTarget::Folder(path) => item_path(v).is_some_and(|p| expand_home(p, home) == *path),
+        FavoriteTarget::Place(place) => {
+            v.as_inline_table().and_then(|t| t.get("place")).and_then(Value::as_str) == Some(place.key())
+        }
+    }
+}
+
+/// A new item for `target`: `{ path = "~/x" }` or `{ place = "trash" }`.
+fn new_item(target: &FavoriteTarget, home: &Path) -> InlineTable {
+    let mut table = InlineTable::new();
+    match target {
+        FavoriteTarget::Folder(path) => table.insert("path", abbreviate_home(path, home).into()),
+        FavoriteTarget::Place(place) => table.insert("place", place.key().into()),
+    };
+    table
+}
+
 fn apply(doc: &mut DocumentMut, edit: &SidebarEdit, home: &Path) -> Result<(), String> {
     match edit {
         SidebarEdit::AddProjectRoot(path) => {
@@ -606,14 +713,12 @@ fn apply(doc: &mut DocumentMut, edit: &SidebarEdit, home: &Path) -> Result<(), S
             target.insert(index.min(target.len()), on_own_line(value));
             finish(target);
         }
-        SidebarEdit::Add { path, at } => {
-            let spelled = abbreviate_home(path, home);
+        SidebarEdit::Add { target: favorite, at } => {
             let target = items(doc, at.0)?;
-            if target.iter().any(|v| item_path(v).is_some_and(|p| expand_home(p, home) == *path)) {
+            if target.iter().any(|v| item_is(v, favorite, home)) {
                 return Ok(());
             }
-            let mut table = InlineTable::new();
-            table.insert("path", spelled.into());
+            let table = new_item(favorite, home);
             target.insert(at.1.min(target.len()), on_own_line(Value::InlineTable(table)));
             finish(target);
         }
@@ -638,14 +743,13 @@ fn apply(doc: &mut DocumentMut, edit: &SidebarEdit, home: &Path) -> Result<(), S
                 finish(target);
             }
         }
-        SidebarEdit::SetKey { path, key } => {
+        SidebarEdit::SetKey { target: favorite, key } => {
             let count = groups(doc)?.len();
             let mut found = false;
             for g in 0..count {
                 for v in items(doc, g)?.iter_mut() {
+                    let is_target = item_is(v, favorite, home);
                     let Some(table) = v.as_inline_table_mut() else { continue };
-                    let is_target =
-                        table.get("path").and_then(Value::as_str).is_some_and(|p| expand_home(p, home) == *path);
                     let has_key = table.get("key").and_then(Value::as_str) == Some(key.to_string().as_str());
                     if is_target && !found {
                         table.insert("key", key.to_string().into());
@@ -657,8 +761,7 @@ fn apply(doc: &mut DocumentMut, edit: &SidebarEdit, home: &Path) -> Result<(), S
             }
             if !found {
                 let target = items(doc, 0)?;
-                let mut table = InlineTable::new();
-                table.insert("path", abbreviate_home(path, home).into());
+                let mut table = new_item(favorite, home);
                 table.insert("key", key.to_string().into());
                 target.push_formatted(on_own_line(Value::InlineTable(table)));
                 finish(target);
@@ -702,7 +805,11 @@ mod tests {
     const HOME: &str = "/Users/me";
 
     fn paths(dir: &Path, group: usize) -> Vec<String> {
-        load_sidebar(dir).unwrap().group[group].items.iter().map(|i| i.path.clone()).collect()
+        load_sidebar(dir).unwrap().group[group]
+            .items
+            .iter()
+            .map(|i| i.path.clone().or_else(|| i.place.as_ref().map(|p| format!("place:{p}"))).unwrap())
+            .collect()
     }
 
     fn edit(dir: &Path, e: SidebarEdit) {
@@ -715,7 +822,9 @@ mod tests {
         assert_eq!(c.group.len(), 1);
         assert_eq!(c.recent, RecentConfig::default());
         let favorites = c.favorites(Path::new(HOME));
-        assert_eq!(favorites[0].1[1].path, PathBuf::from("/Users/me/Desktop"));
+        assert_eq!(favorites[0].1[1].path(), Some(Path::new("/Users/me/Desktop")));
+        let last = favorites[0].1.last().unwrap();
+        assert_eq!((last.place(), last.location()), (Some(Place::Trash), Location::Trash), "Trash ends Favorites");
     }
 
     #[test]
@@ -808,11 +917,11 @@ show = true
         let d = dir.path();
         load_sidebar(d).unwrap();
         // Desktop (1) to the end of the list.
-        edit(d, SidebarEdit::Move { from: (0, 1), to: (0, 5) });
-        assert_eq!(paths(d, 0), ["~", "~/Documents", "~/Downloads", "/Applications", "~/Desktop"]);
+        edit(d, SidebarEdit::Move { from: (0, 1), to: (0, 6) });
+        assert_eq!(paths(d, 0), ["~", "~/Documents", "~/Downloads", "/Applications", "place:trash", "~/Desktop"]);
         // And back to the top.
-        edit(d, SidebarEdit::Move { from: (0, 4), to: (0, 0) });
-        assert_eq!(paths(d, 0), ["~/Desktop", "~", "~/Documents", "~/Downloads", "/Applications"]);
+        edit(d, SidebarEdit::Move { from: (0, 5), to: (0, 0) });
+        assert_eq!(paths(d, 0), ["~/Desktop", "~", "~/Documents", "~/Downloads", "/Applications", "place:trash"]);
 
         std::fs::write(
             d.join("sidebar.toml"),
@@ -835,7 +944,7 @@ show = true
         load_sidebar(d).unwrap();
         // Documents past Downloads: the bottom half of a row inserts after that row.
         edit(d, SidebarEdit::Move { from: (0, 2), to: (0, 4) });
-        assert_eq!(paths(d, 0), ["~", "~/Desktop", "~/Downloads", "~/Documents", "/Applications"]);
+        assert_eq!(paths(d, 0), ["~", "~/Desktop", "~/Downloads", "~/Documents", "/Applications", "place:trash"]);
         let before = paths(d, 0);
         // Dropping on either half of the dragged favorite itself changes nothing.
         edit(d, SidebarEdit::Move { from: (0, 2), to: (0, 2) });
@@ -847,22 +956,24 @@ show = true
     fn add_remove_and_keys() {
         let dir = tempfile::tempdir().unwrap();
         let d = dir.path();
-        edit(d, SidebarEdit::Add { path: "/Users/me/Projects".into(), at: (0, 1) });
+        let projects = FavoriteTarget::Folder("/Users/me/Projects".into());
+        edit(d, SidebarEdit::Add { target: projects.clone(), at: (0, 1) });
         assert_eq!(paths(d, 0)[1], "~/Projects", "written home-relative");
-        edit(d, SidebarEdit::Add { path: "/Users/me/Projects".into(), at: (0, 3) });
-        assert_eq!(paths(d, 0).len(), 6, "already there: not added twice");
+        edit(d, SidebarEdit::Add { target: projects, at: (0, 3) });
+        assert_eq!(paths(d, 0).len(), 7, "already there: not added twice");
         edit(d, SidebarEdit::Remove((0, 1)));
         assert!(!paths(d, 0).contains(&"~/Projects".to_owned()));
 
-        edit(d, SidebarEdit::SetKey { path: "/Users/me/Downloads".into(), key: 'd' });
+        let folder = |p: &str| FavoriteTarget::Folder(p.into());
+        edit(d, SidebarEdit::SetKey { target: folder("/Users/me/Downloads"), key: 'd' });
         let c = load_sidebar(d).unwrap();
-        assert_eq!(c.find_key('d', Path::new(HOME)), Some(PathBuf::from("/Users/me/Downloads")));
+        assert_eq!(c.find_key('d', Path::new(HOME)), Some(folder("/Users/me/Downloads")));
         // Moving the mark to another folder takes it from Downloads; a new folder is added.
-        edit(d, SidebarEdit::SetKey { path: "/tmp/x".into(), key: 'd' });
+        edit(d, SidebarEdit::SetKey { target: folder("/tmp/x"), key: 'd' });
         let c = load_sidebar(d).unwrap();
-        assert_eq!(c.find_key('d', Path::new(HOME)), Some(PathBuf::from("/tmp/x")));
+        assert_eq!(c.find_key('d', Path::new(HOME)), Some(folder("/tmp/x")));
         assert_eq!(c.group[0].items.iter().filter(|i| i.key.is_some()).count(), 1);
-        assert_eq!(c.group[0].items.last().unwrap().path, "/tmp/x");
+        assert_eq!(c.group[0].items.last().unwrap().path.as_deref(), Some("/tmp/x"));
     }
 
     #[test]
@@ -878,12 +989,46 @@ show = true
         );
         assert_eq!(
             paths(d, 0),
-            ["~", "~/Projects", "~/Work", "~/Desktop", "~/Documents", "~/Downloads", "/Applications"]
+            ["~", "~/Projects", "~/Work", "~/Desktop", "~/Documents", "~/Downloads", "/Applications", "place:trash"]
         );
         // A duplicate is skipped and does not push the new path past the slot.
         edit(d, SidebarEdit::AddMany { paths: vec!["/Users/me/Work".into(), "/Users/me/Play".into()], at: (0, 0) });
         assert_eq!(paths(d, 0)[0..2], ["~/Play", "~"], "the duplicate does not shift the new path");
-        assert_eq!(paths(d, 0).len(), 8);
+        assert_eq!(paths(d, 0).len(), 9);
+    }
+
+    #[test]
+    fn place_items_parse_move_take_keys_and_come_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let trash = FavoriteTarget::Place(Place::Trash);
+        // Removed like any favorite, and added back by its place, never twice.
+        edit(d, SidebarEdit::Remove((0, 5)));
+        assert!(!paths(d, 0).contains(&"place:trash".to_owned()));
+        edit(d, SidebarEdit::Add { target: trash.clone(), at: (0, 0) });
+        edit(d, SidebarEdit::Add { target: trash.clone(), at: (0, 3) });
+        assert_eq!(paths(d, 0)[0], "place:trash");
+        assert_eq!(paths(d, 0).iter().filter(|p| *p == "place:trash").count(), 1);
+        // A Vim mark on a place.
+        edit(d, SidebarEdit::SetKey { target: trash.clone(), key: 't' });
+        let c = load_sidebar(d).unwrap();
+        assert_eq!(c.find_key('t', Path::new(HOME)), Some(trash.clone()));
+        // Its own name, icon and colour, like a folder's.
+        let c = SidebarConfig::parse(
+            "[[group]]\nname = \"F\"\nitems = [{ place = \"trash\", name = \"Bin\", icon = \"🗑\" }]\n",
+        )
+        .unwrap();
+        let favorite = &c.favorites(Path::new(HOME))[0].1[0];
+        assert_eq!((favorite.location(), favorite.name.as_deref()), (Location::Trash, Some("Bin")));
+    }
+
+    #[test]
+    fn an_item_needs_exactly_one_known_target() {
+        let parse = |item: &str| SidebarConfig::parse(&format!("[[group]]\nname = \"F\"\nitems = [{item}]\n"));
+        assert!(parse("{ place = \"bin\" }").unwrap_err().contains("\"bin\" is not a place (one of trash)"));
+        assert!(parse("{ place = \"trash\", path = \"~\" }").unwrap_err().contains("not both"));
+        assert!(parse("{ name = \"x\" }").unwrap_err().contains("needs `path` or `place`"));
+        assert!(parse("{ place = \"trash\" }").is_ok());
     }
 
     #[test]

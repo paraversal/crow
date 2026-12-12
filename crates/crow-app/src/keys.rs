@@ -511,11 +511,14 @@ mod tests {
                 CommandId::ShowPackageContents,
                 CommandId::Share,
                 CommandId::OpenWith,
+                CommandId::GoToTrash,
+                // ⌘⌫ only inside the Trash (`FileList && Trash`), which no scope here stands for.
+                CommandId::PutBack,
             ] {
                 let command = COMMANDS.iter().find(|c| c.id == id).unwrap();
                 assert_eq!(text(command.action, command.scope, cx), None, "{id:?} has no binding");
             }
-            assert_eq!(COMMANDS.len(), expected.len() + 37, "every command is in the table");
+            assert_eq!(COMMANDS.len(), expected.len() + 39, "every command is in the table");
         });
     }
 }

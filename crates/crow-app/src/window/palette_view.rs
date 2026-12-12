@@ -226,8 +226,12 @@ impl CrowWindow {
         };
         let (home, favorites, recents) = {
             let ui = cx.global::<Ui>();
-            let favorites: Vec<PathBuf> =
-                ui.favorites().into_iter().flat_map(|(_, group)| group).map(|f| f.path).collect();
+            let favorites: Vec<PathBuf> = ui
+                .favorites()
+                .into_iter()
+                .flat_map(|(_, group)| group)
+                .filter_map(|f| f.path().map(Path::to_path_buf))
+                .collect();
             // The folder you are in is the most recent visit but never a place to go,
             // so the first row is the one before it.
             let recents: Vec<PathBuf> = ui.palette_recents.iter().filter(|path| **path != cwd).cloned().collect();

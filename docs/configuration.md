@@ -203,6 +203,7 @@ Groups of favorites (a group takes an optional `icon`, a short text or emoji; fa
 # an optional `icon` (a short text or emoji shown before the title; none by default).
 # Items take:
 #   path   the folder ("~" is your home folder)
+#   place  instead of a path, a built-in place: "trash" (every volume's Trash)
 #   name   label, if not the folder's own name
 #   icon   a short text or emoji shown instead of the folder icon
 #   color  a theme role ("accent", "error", …), a color name (red, orange,
@@ -218,6 +219,7 @@ items = [
   { path = "~/Documents" },
   { path = "~/Downloads" },
   { path = "/Applications" },
+  { place = "trash" },
 ]
 
 [recent]

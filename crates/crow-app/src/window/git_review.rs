@@ -47,7 +47,10 @@ struct Change {
 fn rows(folder: &Path, pinned: bool, cx: &mut Context<CrowWindow>) -> (Vec<Change>, &'static str) {
     let ui = cx.global::<Ui>();
     let folders = if pinned {
-        ui.favorites().into_iter().flat_map(|(_, pins)| pins.into_iter().map(|pin| pin.path)).collect()
+        ui.favorites()
+            .into_iter()
+            .flat_map(|(_, pins)| pins.into_iter().filter_map(|pin| pin.path().map(Path::to_path_buf)))
+            .collect()
     } else {
         vec![folder.to_path_buf()]
     };
