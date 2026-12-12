@@ -239,13 +239,14 @@ enum ControlId {
     OpenExcludeToml,
     OpenPluginsToml,
     OpenSavedQueriesToml,
+    OpenServersToml,
     OpenKeysToml,
 }
 
 impl ControlId {
     /// Every control, used to build focus handles. Reading order comes from
     /// `catalog::units`, so a category can be reordered without touching this.
-    const ALL: [ControlId; 63] = [
+    const ALL: [ControlId; 64] = [
         ControlId::Theme,
         ControlId::TranslucentSidebar,
         ControlId::IconStyle,
@@ -308,6 +309,7 @@ impl ControlId {
         ControlId::OpenExcludeToml,
         ControlId::OpenPluginsToml,
         ControlId::OpenSavedQueriesToml,
+        ControlId::OpenServersToml,
         ControlId::OpenKeysToml,
     ];
 
@@ -375,6 +377,7 @@ impl ControlId {
             ControlId::OpenExcludeToml => "settings-open-exclude",
             ControlId::OpenPluginsToml => "settings-open-plugins",
             ControlId::OpenSavedQueriesToml => "settings-open-saved-queries",
+            ControlId::OpenServersToml => "settings-open-servers",
             ControlId::OpenKeysToml => "settings-open-keys",
         }
     }
@@ -492,6 +495,7 @@ impl ControlId {
             ControlId::OpenExcludeToml => "exclude.toml",
             ControlId::OpenPluginsToml => "plugins.toml",
             ControlId::OpenSavedQueriesToml => "saved-queries.toml",
+            ControlId::OpenServersToml => "servers.toml",
             ControlId::OpenKeysToml => "keys.toml",
         }
     }
@@ -549,6 +553,7 @@ impl ControlId {
             | ControlId::OpenExcludeToml
             | ControlId::OpenPluginsToml
             | ControlId::OpenSavedQueriesToml
+            | ControlId::OpenServersToml
             | ControlId::OpenKeysToml
             | ControlId::PreviewCurrentFolder
             | ControlId::PreviewChooseFolder
@@ -596,6 +601,7 @@ impl ControlId {
             | ControlId::OpenExcludeToml
             | ControlId::OpenPluginsToml
             | ControlId::OpenSavedQueriesToml
+            | ControlId::OpenServersToml
             | ControlId::OpenKeysToml => true,
             ControlId::SavedQueryList => !ui.saved_queries.is_empty() && ui.file_error("saved-queries.toml").is_none(),
             ControlId::KeyboardSearch | ControlId::KeyboardList => true,
@@ -1733,6 +1739,7 @@ impl SettingsWindow {
             ControlId::OpenExcludeToml => ui::open_config_file("exclude.toml", cx),
             ControlId::OpenPluginsToml => ui::open_config_file("plugins.toml", cx),
             ControlId::OpenSavedQueriesToml => ui::open_config_file("saved-queries.toml", cx),
+            ControlId::OpenServersToml => ui::open_config_file("servers.toml", cx),
             ControlId::OpenKeysToml => ui::open_config_file("keys.toml", cx),
             ControlId::FontSize | ControlId::WindowWidth | ControlId::WindowHeight => {
                 self.commit_stepper(id, window, cx);
@@ -3104,6 +3111,7 @@ impl Render for SettingsWindow {
             .child(link(self, ControlId::OpenExcludeToml, "exclude.toml", window, &theme, cx))
             .child(link(self, ControlId::OpenPluginsToml, "plugins.toml", window, &theme, cx))
             .child(link(self, ControlId::OpenSavedQueriesToml, "saved-queries.toml", window, &theme, cx))
+            .child(link(self, ControlId::OpenServersToml, "servers.toml", window, &theme, cx))
             .child(link(self, ControlId::OpenKeysToml, "keys.toml", window, &theme, cx))
             .child(show_config);
         // The card's group heading names the row; each button names its file.
@@ -3607,6 +3615,7 @@ fn link(
         ControlId::OpenExcludeToml => "exclude.toml",
         ControlId::OpenPluginsToml => "plugins.toml",
         ControlId::OpenSavedQueriesToml => "saved-queries.toml",
+        ControlId::OpenServersToml => "servers.toml",
         ControlId::OpenKeysToml => "keys.toml",
         _ => unreachable!("{id:?} is not a config-file link"),
     };

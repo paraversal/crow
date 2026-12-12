@@ -25625,3 +25625,24 @@ fn a_mount_takes_no_keys_from_the_palette_or_a_rename(cx: &mut TestAppContext) {
     assert_eq!(dir(&view, &cx), root.path);
     assert!(pane(&view, &cx).read_with(&cx, |p, _| p.is_renaming()), "the rename goes on");
 }
+
+#[gpui::test]
+fn a_mount_that_arrives_after_stepping_into_a_column_leaves_it_there(cx: &mut TestAppContext) {
+    let root = fixture("connect-column");
+    let share = root.join("alpha");
+    let (view, mut cx) = open(cx, &root);
+    settle(&view, &mut cx);
+    cx.simulate_keystrokes("cmd-3 down");
+    settle(&view, &mut cx);
+
+    // Right steps into the next column: another folder, though the tab's location is the same.
+    connect_to(&view, &mut cx, "nas");
+    cx.simulate_keystrokes("right");
+    settle(&view, &mut cx);
+    let moved = dir(&view, &cx);
+    assert_eq!(moved, root.join("beta"));
+    finish_mount(&mut cx, Ok(share));
+    settle(&view, &mut cx);
+    assert_eq!(dir(&view, &cx), moved);
+    assert_eq!(message_line(&cx), Some(("Connected to “nas”".to_owned(), false)));
+}

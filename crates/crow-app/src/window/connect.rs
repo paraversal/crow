@@ -40,6 +40,8 @@ pub(super) struct Connecting {
 struct View {
     pane: gpui::EntityId,
     location: crow_core::Location,
+    /// The focused folder: column view moves it without changing the location.
+    folder: PathBuf,
     /// The search over the pane, and what it was asked.
     search: Option<(gpui::EntityId, String)>,
 }
@@ -182,6 +184,7 @@ impl CrowWindow {
         View {
             pane: pane.entity_id(),
             location: pane.read(cx).location().clone(),
+            folder: pane.read(cx).current_dir(cx),
             search: self.search.as_ref().map(|search| (search.entity_id(), search.read(cx).query_text(cx))),
         }
     }
