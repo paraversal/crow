@@ -24474,6 +24474,42 @@ fn date_last_opened_fills_from_one_spotlight_query_and_sorts_newest_first(cx: &m
         !effect_calls(&mut cx).iter().any(|call| matches!(call, crate::effects::Call::LastOpenedIn(_))),
         "a folder without the column asks Spotlight nothing"
     );
+
+    // Turning the column off and back on in the same folder re-fetches updated dates.
+    pane(&view, &cx).update(&mut cx, |pane, cx| pane.navigate(root.to_path_buf(), cx));
+    settle(&view, &mut cx);
+    cx.update(|_, cx| {
+        crate::effects::recording(cx).expect("recording effects").set_last_opened(std::collections::HashMap::from([
+            (root.join("a.txt"), at(900)),
+            (root.join("notes.txt"), at(300)),
+            (root.join("b.txt"), at(200)),
+        ]))
+    });
+    write_config(
+        &view,
+        &mut cx,
+        "views.toml",
+        &format!("[folder.\"{}\"]\nsort = \"opened\"\ncolumns = [\"opened\"]\n", root.display()),
+    );
+    wait_until(&mut cx, "a.txt moves to the top", |cx| rows(&view, cx).get(2).is_some_and(|(name, _)| name == "a.txt"));
+    write_config(&view, &mut cx, "views.toml", "");
+    settle(&view, &mut cx);
+    cx.update(|_, cx| {
+        crate::effects::recording(cx).expect("recording effects").set_last_opened(std::collections::HashMap::from([
+            (root.join("b.txt"), at(1000)),
+            (root.join("a.txt"), at(900)),
+            (root.join("notes.txt"), at(300)),
+        ]))
+    });
+    write_config(
+        &view,
+        &mut cx,
+        "views.toml",
+        &format!("[folder.\"{}\"]\nsort = \"opened\"\ncolumns = [\"opened\"]\n", root.display()),
+    );
+    wait_until(&mut cx, "b.txt moves to the top after toggling off and on", |cx| {
+        rows(&view, cx).get(2).is_some_and(|(name, _)| name == "b.txt")
+    });
 }
 
 #[gpui::test]

@@ -28,9 +28,9 @@ use crate::style::{kind, kind_for_sort};
 /// Candidates whose tags are read in one background batch.
 const TAG_SCAN_CHUNK: usize = 256;
 
-/// Show what has been read so far at most this often while a big folder loads.
 /// Watcher batches re-read last-opened dates at most this often.
 const OPENED_REFETCH: Duration = Duration::from_secs(5);
+/// Show what has been read so far at most this often while a big folder loads.
 const PARTIAL_EVERY: Duration = Duration::from_millis(50);
 /// More changes than this at once: relisting is cheaper than diffing.
 const MAX_DIFF: usize = 500;
@@ -258,6 +258,8 @@ pub struct Folder {
     opened_unapplied: bool,
     /// When the last query started: watcher batches re-query at most this often.
     opened_fetched_at: Option<Instant>,
+    /// Cancels an in-flight `last_opened_in` child when the folder closes or stops wanting dates.
+    opened_cancel: Arc<AtomicBool>,
     /// This folder's `views.toml` icon source, if a layer set one.
     icon_source: Option<String>,
     plugin_surface: crate::plugins::SurfaceId,
@@ -434,6 +436,7 @@ impl Folder {
             opened_fetching: false,
             opened_unapplied: false,
             opened_fetched_at: None,
+            opened_cancel: Arc::new(AtomicBool::new(false)),
             icon_source: None,
             plugin_surface: crate::plugins::new_surface(),
             plugin_epoch: 0,
@@ -1625,6 +1628,13 @@ impl Folder {
     pub fn set_wants_opened(&mut self, wants: bool, cx: &mut Context<Self>) {
         if self.wants_opened != wants {
             self.wants_opened = wants;
+            if !wants {
+                self.opened_cancel.store(true, Ordering::Relaxed);
+                self.opened_fetching = false;
+                self.opened = None;
+                self.opened_unapplied = false;
+                self.opened_fetched_at = None;
+            }
             let children: Vec<Entity<Folder>> = self.children.values().map(|c| c.folder.clone()).collect();
             for child in children {
                 child.update(cx, |child, cx| child.set_wants_opened(wants, cx));
@@ -1643,18 +1653,43 @@ impl Folder {
         }
         self.opened_fetching = true;
         self.opened_fetched_at = Some(Instant::now());
+        let cancel = Arc::new(AtomicBool::new(false));
+        std::mem::replace(&mut self.opened_cancel, cancel.clone()).store(true, Ordering::Relaxed);
         let dir = self.dir.clone();
+        let extra_dirs = self.extra_dirs.clone();
         let effects = crate::effects::effects(cx);
         cx.spawn(async move |this, cx| {
-            let dates = cx.background_spawn(async move { effects.last_opened_in(&dir) }).await;
+            let cancel_bg = cancel.clone();
+            let dates = cx
+                .background_spawn(async move {
+                    let mut dates = effects
+                        .last_opened_in(&dir, &cancel_bg)
+                        .inspect_err(|e| tracing::debug!("last opened {}: {e}", dir.display()))
+                        .unwrap_or_default();
+                    for extra in extra_dirs.iter() {
+                        if cancel_bg.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        if let Ok(more) = effects.last_opened_in(extra, &cancel_bg) {
+                            dates.extend(more);
+                        }
+                    }
+                    dates
+                })
+                .await;
             this.update(cx, |this, cx| {
-                this.opened_fetching = false;
-                let dates = dates.inspect_err(|e| tracing::debug!("last opened {}: {e}", this.dir.display()));
-                let dates = Arc::new(dates.unwrap_or_default());
-                let changed = this.opened.as_ref().is_none_or(|known| *known != dates);
-                if changed {
-                    this.opened = Some(dates);
+                if cancel.load(Ordering::Relaxed) {
+                    return;
                 }
+                this.opened_fetching = false;
+                let dates = Arc::new(dates);
+                // First fetch with no dates changes nothing: skip the clone/re-sort
+                // (matters on 100k unindexed folders where every entry is already None).
+                let changed = match this.opened.as_ref() {
+                    None => !dates.is_empty(),
+                    Some(known) => *known != dates,
+                };
+                this.opened = Some(dates);
                 if this.loading {
                     // The listing in flight was patched with the old dates; its
                     // Loaded asks again and applies these.
@@ -1995,6 +2030,7 @@ impl Folder {
     pub fn release_listing(&mut self, cx: &mut Context<Self>) {
         self.load_cancel.store(true, Ordering::Relaxed);
         self.tag_scan_cancel.store(true, Ordering::Relaxed);
+        self.opened_cancel.store(true, Ordering::Relaxed);
         let children: Vec<Entity<Folder>> = self.children.values().map(|child| child.folder.clone()).collect();
         for child in children {
             child.update(cx, |child, cx| child.release_listing(cx));
@@ -3174,9 +3210,15 @@ fn list_in_stages(
             if cancel.load(Ordering::Relaxed) {
                 return;
             }
-            crow_fs::list_dir(extra, hidden, |batch| all.extend(batch))
-                .inspect_err(|e| tracing::debug!("list {}: {e}", extra.display()))
-                .ok();
+            crow_fs::list_dir(extra, hidden, |batch| {
+                let start = all.len();
+                all.extend(batch);
+                if let Some(opened) = opened {
+                    apply_opened(&mut all[start..], opened);
+                }
+            })
+            .inspect_err(|e| tracing::debug!("list {}: {e}", extra.display()))
+            .ok();
         }
     }
     if cancel.load(Ordering::Relaxed) {

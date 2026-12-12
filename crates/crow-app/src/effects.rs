@@ -117,7 +117,7 @@ pub trait Effects: Send + Sync {
         cancel: &AtomicBool,
     ) -> Result<(), String>;
     /// Spotlight's last-opened dates for the items directly inside `dir`.
-    fn last_opened_in(&self, dir: &Path) -> Result<HashMap<PathBuf, SystemTime>, String>;
+    fn last_opened_in(&self, dir: &Path, cancel: &AtomicBool) -> Result<HashMap<PathBuf, SystemTime>, String>;
 
     #[cfg(any(test, feature = "fuzz"))]
     fn as_any(&self) -> &dyn std::any::Any;
@@ -319,8 +319,8 @@ impl Effects for SystemEffects {
         crow_macos::spotlight_recents(home, name, sink, cancel)
     }
 
-    fn last_opened_in(&self, dir: &Path) -> Result<HashMap<PathBuf, SystemTime>, String> {
-        crow_macos::last_opened_in(dir)
+    fn last_opened_in(&self, dir: &Path, cancel: &AtomicBool) -> Result<HashMap<PathBuf, SystemTime>, String> {
+        crow_macos::last_opened_in(dir, cancel)
     }
 
     #[cfg(any(test, feature = "fuzz"))]
@@ -805,7 +805,7 @@ impl Effects for RecordingEffects {
         Ok(())
     }
 
-    fn last_opened_in(&self, dir: &Path) -> Result<HashMap<PathBuf, SystemTime>, String> {
+    fn last_opened_in(&self, dir: &Path, _cancel: &AtomicBool) -> Result<HashMap<PathBuf, SystemTime>, String> {
         self.record(Call::LastOpenedIn(dir.to_path_buf()));
         let script = self.script.lock().expect("the effect script is not poisoned");
         Ok(script

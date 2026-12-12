@@ -137,27 +137,55 @@ pub fn spotlight_recents(
 
 /// The last-opened dates Spotlight knows for the items directly inside `dir`: one
 /// query for every used item under it, nothing statted. An unindexed volume
-/// answers with nothing, as Finder shows no dates there.
-pub fn last_opened_in(dir: &Path) -> Result<HashMap<PathBuf, SystemTime>, String> {
-    let output = Command::new("/usr/bin/mdfind")
+/// answers with nothing, as Finder shows no dates there. Kills the child when
+/// `cancel` is set.
+pub fn last_opened_in(dir: &Path, cancel: &AtomicBool) -> Result<HashMap<PathBuf, SystemTime>, String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(HashMap::new());
+    }
+    let canonical = std::fs::canonicalize(dir).ok();
+    let mut child = Command::new("/usr/bin/mdfind")
         .arg("-onlyin")
         .arg(dir)
         .arg("-attr")
         .arg(LAST_USED)
         .arg(format!("{LAST_USED} = \"*\""))
+        .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .output()
+        .spawn()
         .map_err(|e| format!("Spotlight failed: {e}"))?;
+    let stdout = child.stdout.take().ok_or_else(|| "Spotlight failed: no output".to_owned())?;
+    let mut reader = BufReader::new(stdout);
+    let mut line = Vec::new();
     let mut dates = HashMap::new();
-    for line in output.stdout.split(|byte| *byte == b'\n') {
-        let (path, date) = split_attr(line);
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(HashMap::new());
+        }
+        let Some(raw) = next_path(&mut reader, &mut line) else { break };
+        let (path, date) = split_attr(raw.as_os_str().as_bytes());
         if let Some(date) = date
-            && path.parent() == Some(dir)
+            && let Some(child_path) = direct_child_under(&path, dir, canonical.as_deref())
         {
-            dates.insert(path, date);
+            dates.insert(child_path, date);
         }
     }
+    let _ = child.wait();
     Ok(dates)
+}
+
+/// If `path` is a direct child of `dir` (or its canonical path, since `mdfind`
+/// prints canonical paths even when `-onlyin` was a symlink), return it keyed
+/// under `dir` so it matches the folder listing's paths.
+fn direct_child_under(path: &Path, dir: &Path, canonical: Option<&Path>) -> Option<PathBuf> {
+    let parent = path.parent()?;
+    if parent == dir || canonical.is_some_and(|canon| parent == canon) {
+        Some(dir.join(path.file_name()?))
+    } else {
+        None
+    }
 }
 
 /// A `mdfind -attr kMDItemLastUsedDate` line: the path, then three spaces and
@@ -184,7 +212,14 @@ fn parse_date(text: &str) -> Option<SystemTime> {
     let (year, month, day) = (ymd.next()??, ymd.next()??, ymd.next()??);
     let mut hms = time.split(':').map(|part| part.parse::<i64>().ok());
     let (hour, minute, second) = (hms.next()??, hms.next()??, hms.next()??);
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || zone.len() != 5 {
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || !(0..24).contains(&hour)
+        || !(0..60).contains(&minute)
+        || !(0..=60).contains(&second)
+        || zone.len() != 5
+        || !zone.is_ascii()
+    {
         return None;
     }
     let sign = match zone.as_bytes()[0] {
@@ -311,6 +346,23 @@ mod tests {
         assert_eq!(parse_date("1970-01-01 01:00:00 +0100"), Some(UNIX_EPOCH));
         assert_eq!(parse_date("2000-03-01 00:00:00 +0000"), Some(UNIX_EPOCH + Duration::from_secs(951_868_800)));
         assert_eq!(parse_date("garbage"), None);
+        assert_eq!(parse_date("2026-11-15 19:16:39 +\u{e000}0"), None, "non-ASCII 5-byte zone must not panic");
+        assert_eq!(parse_date("2026-11-15 25:00:00 +0000"), None);
+    }
+
+    #[test]
+    fn direct_child_matches_symlinked_and_canonical_parents_only() {
+        let dir = Path::new("/tmp/link");
+        let canon = Path::new("/private/tmp/real");
+        assert_eq!(
+            direct_child_under(Path::new("/private/tmp/real/a.txt"), dir, Some(canon)),
+            Some(PathBuf::from("/tmp/link/a.txt"))
+        );
+        assert_eq!(
+            direct_child_under(Path::new("/tmp/link/b.txt"), dir, Some(canon)),
+            Some(PathBuf::from("/tmp/link/b.txt"))
+        );
+        assert_eq!(direct_child_under(Path::new("/private/tmp/real/sub/c.txt"), dir, Some(canon)), None);
     }
 
     #[test]
