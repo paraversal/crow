@@ -325,7 +325,9 @@ pub fn dropdown_valued(
     toggle: Activate,
     select: Select,
 ) -> gpui::Stateful<Div> {
-    let control = dropdown_control(&meta, options, value, DROPDOWN_WIDTH, menu, style, toggle, select);
+    // The caption is drawn beside it: VoiceOver reads it there.
+    let bare = ControlMeta { description: None, ..meta.clone() };
+    let control = dropdown_control(&bare, options, value, DROPDOWN_WIDTH, menu, style, toggle, select);
     row(meta, style.theme, control)
 }
 
@@ -351,6 +353,7 @@ pub fn dropdown_control(
         .aria_value(value.clone())
         .aria_expanded(menu.is_some())
         .aria_disabled(!meta.enabled)
+        .when_some(meta.description.clone(), |button, description| button.aria_description(description))
         .track_focus(focus)
         .w(px(width))
         .h(px(26.))

@@ -157,15 +157,37 @@ impl CrowWindow {
     /// A permanent delete asks first; everything else enters the app-wide queue.
     pub(super) fn run_request(&mut self, request: Request, window: &mut Window, cx: &mut Context<Self>) {
         if let Request::DeletePermanently { paths } = request {
-            let focus = cx.focus_handle();
-            window.focus(&focus, cx);
-            let buttons = (0..2).map(|_| cx.focus_handle()).collect();
-            self.sheet = Some(Sheet::ConfirmDelete { paths, focus, buttons });
-            cx.notify();
+            self.ask_delete(paths, window, cx);
             return;
         }
         operations::enqueue(request, self.origin(window, cx), cx);
         cx.notify();
+    }
+
+    /// Ask at once, so the next key goes to the question, and look for locked
+    /// items off the main thread: Delete waits for that, to have named them.
+    fn ask_delete(&mut self, paths: Arc<[PathBuf]>, window: &mut Window, cx: &mut Context<Self>) {
+        let focus = cx.focus_handle();
+        window.focus(&focus, cx);
+        let buttons = (0..2).map(|_| cx.focus_handle()).collect();
+        let searched = paths.clone();
+        self.sheet = Some(Sheet::ConfirmDelete { paths, locked: None, focus: focus.clone(), buttons });
+        cx.notify();
+        let search = cx.background_spawn(async move { crow_fs::attributes::locked_within(&searched) });
+        cx.spawn(async move |this, cx| {
+            let found = search.await;
+            this.update(cx, |this, cx| {
+                // Still the same question.
+                if let Some(Sheet::ConfirmDelete { locked, focus: asked, .. }) = &mut this.sheet
+                    && *asked == focus
+                {
+                    *locked = Some(found);
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// The head began: row effects belong to the moment the engine starts, not
@@ -178,7 +200,7 @@ impl CrowWindow {
         }
         let pane = self.pane().downgrade();
         match request {
-            Request::Trash { paths } => {
+            Request::Trash { paths } | Request::TrashLocked { paths } => {
                 pane.update(cx, |pane, cx| pane.start_effect(paths, Fx::Trash, cx)).ok();
             }
             Request::Move { paths, into } => {
@@ -228,13 +250,16 @@ impl CrowWindow {
         if failed
             && let Some(paths) = match request {
                 Request::Trash { paths }
+                | Request::TrashLocked { paths }
                 | Request::Move { paths, .. }
                 | Request::Copy { paths, .. }
                 | Request::Duplicate { paths }
                 | Request::Compress { paths }
                 | Request::MakeAlias { paths }
                 | Request::MakeSymlink { paths }
-                | Request::SetTags { paths, .. } => Some(paths.clone()),
+                | Request::SetTags { paths, .. }
+                | Request::SetMetadata { paths, .. }
+                | Request::SetOpenWith { paths, .. } => Some(paths.clone()),
                 _ => None,
             }
         {
@@ -396,8 +421,35 @@ impl CrowWindow {
                 let focus = cx.focus_handle();
                 window.focus(&focus, cx);
                 let buttons = (0..if denied { 3 } else { 2 }).map(|_| cx.focus_handle()).collect();
-                this.sheet = Some(Sheet::ConfirmEmptyTrash { folders, finder: denied, focus, buttons });
+                // Finder empties a Trash Crow can't read, and Crow can't look inside it.
+                let locked = denied.then(Vec::new);
+                let searched = folders.clone();
+                this.sheet =
+                    Some(Sheet::ConfirmEmptyTrash { folders, finder: denied, locked, focus: focus.clone(), buttons });
                 cx.notify();
+                if !denied {
+                    this.name_locked_in_trash(searched, focus, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// The whole Trash is walked for locked items behind the open question, which
+    /// waits for it to name them: a big Trash takes a while, the count does not.
+    fn name_locked_in_trash(&mut self, folders: Vec<PathBuf>, asked: FocusHandle, cx: &mut Context<Self>) {
+        let search = cx.background_spawn(async move { crow_fs::attributes::locked_within(&folders) });
+        cx.spawn(async move |this, cx| {
+            let found = search.await;
+            this.update(cx, |this, cx| {
+                // Still the same question.
+                if let Some(Sheet::ConfirmEmptyTrash { locked, focus, .. }) = &mut this.sheet
+                    && *focus == asked
+                {
+                    *locked = Some(found);
+                    cx.notify();
+                }
             })
             .ok();
         })
@@ -461,6 +513,84 @@ impl CrowWindow {
         cx.notify();
     }
 
+    pub(crate) fn ask_trash_locked(
+        &mut self,
+        locked: Vec<PathBuf>,
+        paths: std::sync::Arc<[PathBuf]>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.overlay_open() {
+            operations::message(crow_fs::ops::OpError::TrashLocked(locked).to_string(), true, cx);
+            return;
+        }
+        let focus = cx.focus_handle();
+        window.focus(&focus, cx);
+        let buttons = (0..2).map(|_| cx.focus_handle()).collect();
+        self.sheet = Some(Sheet::TrashLocked { locked, paths, focus, buttons });
+        cx.notify();
+    }
+
+    /// Open with: the app's stored form is asked for off the main thread, then
+    /// written like any other change, with Undo.
+    pub(super) fn set_open_with(
+        &mut self,
+        paths: Vec<PathBuf>,
+        app: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let effects = crate::effects::effects(cx);
+        let value = cx.background_spawn(async move { effects.open_with_value(&app) });
+        cx.spawn_in(window, async move |this, cx| {
+            let value = value.await;
+            this.update_in(cx, |this, window, cx| match value {
+                Ok(value) => {
+                    let request = Request::SetOpenWith { paths: paths.into(), value: value.into() };
+                    this.run_request(request, window, cx);
+                }
+                Err(error) => operations::message(error, true, cx),
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub(super) fn ask_change_all(
+        &mut self,
+        app: crow_macos::OpenWithApp,
+        extension: &str,
+        like: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.overlay_open() {
+            return;
+        }
+        let focus = cx.focus_handle();
+        window.focus(&focus, cx);
+        let buttons = (0..2).map(|_| cx.focus_handle()).collect();
+        self.sheet = Some(Sheet::ChangeAll { app, extension: extension.to_owned(), like, focus, buttons });
+        cx.notify();
+    }
+
+    /// Change All, confirmed: the system may ask too, so it waits off the main thread.
+    fn run_change_all(&mut self, app: PathBuf, like: PathBuf, cx: &mut Context<Self>) {
+        let effects = crate::effects::effects(cx);
+        let change = cx.background_spawn(async move { effects.set_default_app(&app, &like) });
+        cx.spawn(async move |_, cx| {
+            let result = change.await;
+            cx.update(|cx| {
+                if let Err(error) = result {
+                    operations::message(error, true, cx);
+                }
+                crate::info_pane::invalidate(cx);
+                cx.refresh_windows();
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn confirm_sheet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if matches!(self.sheet, Some(Sheet::BatchRename(_))) {
             self.submit_batch_rename(window, cx);
@@ -473,6 +603,8 @@ impl CrowWindow {
         // The answer is read from the sheet, then the sheet retires (its picture fades
         // while the operation starts at once).
         match &self.sheet {
+            // Not yet: what it would delete hasn't been named.
+            Some(Sheet::ConfirmDelete { locked: None, .. } | Sheet::ConfirmEmptyTrash { locked: None, .. }) => return,
             Some(Sheet::Conflict { job, key, choice, all, .. }) => {
                 let (job, key, choice, all) = (*job, *key, *choice, *all);
                 retire!(self, cx, sheet);
@@ -487,6 +619,17 @@ impl CrowWindow {
                 let (folders, finder) = (folders.clone(), *finder);
                 retire!(self, cx, sheet);
                 self.run_empty_trash(folders, finder, cx);
+            }
+            Some(Sheet::ChangeAll { app, like, .. }) => {
+                let (app, like) = (app.path.clone(), like.clone());
+                retire!(self, cx, sheet);
+                self.run_change_all(app, like, cx);
+                self.focus_center(window, cx);
+            }
+            Some(Sheet::TrashLocked { paths, .. }) => {
+                let paths = paths.clone();
+                retire!(self, cx, sheet);
+                operations::enqueue(Request::TrashLocked { paths }, self.origin(window, cx), cx);
             }
             Some(Sheet::RecreateFolder { items, .. }) => {
                 let items = items.clone();
@@ -603,7 +746,46 @@ impl CrowWindow {
                         .into_any_element(),
                 )
             }
-            Sheet::ConfirmDelete { paths, buttons, .. } => {
+            Sheet::TrashLocked { locked, buttons, .. } => (
+                match &locked[..] {
+                    [one] => {
+                        let name = one.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+                        let name = crate::style::display_text(&name);
+                        format!("“{name}” is locked. Move it to the Trash anyway?")
+                    }
+                    many => format!("{} items are locked. Move them to the Trash anyway?", many.len()),
+                },
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        button("sheet-cancel", "Cancel".into(), false, Some(&buttons[0]))
+                            .on_click(cx.listener(|this, _, window, cx| this.close_sheet(window, cx))),
+                    )
+                    .child(
+                        button("sheet-confirm", "Move to Trash".into(), true, Some(&buttons[1]))
+                            .on_click(cx.listener(|this, _, window, cx| this.confirm_sheet(window, cx))),
+                    )
+                    .into_any_element(),
+            ),
+            Sheet::ChangeAll { app, extension, buttons, .. } => (
+                crate::info_pane::change_all_question(&app.name, extension),
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        button("sheet-cancel", "Cancel".into(), false, Some(&buttons[0]))
+                            .on_click(cx.listener(|this, _, window, cx| this.close_sheet(window, cx))),
+                    )
+                    .child(
+                        button("sheet-confirm", "Change All".into(), true, Some(&buttons[1]))
+                            .on_click(cx.listener(|this, _, window, cx| this.confirm_sheet(window, cx))),
+                    )
+                    .into_any_element(),
+            ),
+            Sheet::ConfirmDelete { paths, locked, buttons, .. } => {
                 let what = match &paths[..] {
                     [one] => {
                         let name = one.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
@@ -618,6 +800,7 @@ impl CrowWindow {
                         .flex_col()
                         .gap_3()
                         .child(div().text_color(color(muted)).child(trash_hint))
+                        .children(locked_note(locked.as_deref().unwrap_or_default(), paths.iter().filter_map(|path| path.parent())).map(|note| div().child(note)))
                         .child(
                             div()
                                 .flex()
@@ -629,13 +812,15 @@ impl CrowWindow {
                                 )
                                 .child(
                                     button("sheet-confirm", "Delete".into(), true, Some(&buttons[1]))
+                                        .aria_disabled(locked.is_none())
+                                        .when(locked.is_none(), |button| button.opacity(0.45))
                                         .on_click(cx.listener(|this, _, window, cx| this.confirm_sheet(window, cx))),
                                 ),
                         )
                         .into_any_element(),
                 )
             }
-            Sheet::ConfirmEmptyTrash { finder, buttons, .. } => {
+            Sheet::ConfirmEmptyTrash { folders, finder, locked, buttons, .. } => {
                 let finder = *finder;
                 let confirm = buttons.last().expect("a confirming button");
                 (
@@ -649,6 +834,10 @@ impl CrowWindow {
                         } else {
                             "Every item in the Trash, on this Mac and your other disks, will be deleted. This can't be undone."
                         }))
+                        .children(
+                            locked_note(locked.as_deref().unwrap_or_default(), folders.iter().map(PathBuf::as_path))
+                                .map(|note| div().child(note)),
+                        )
                         .child(
                             div()
                                 .flex()
@@ -679,6 +868,8 @@ impl CrowWindow {
                                         true,
                                         Some(confirm),
                                     )
+                                    .aria_disabled(locked.is_none())
+                                    .when(locked.is_none(), |button| button.opacity(0.45))
                                     .on_click(cx.listener(|this, _, window, cx| this.confirm_sheet(window, cx))),
                                 ),
                         )
@@ -1480,4 +1671,44 @@ pub(super) fn history_rows(log: &[operations::LogEntry]) -> Vec<HistoryLine> {
 fn measure_height(height: &std::rc::Rc<std::cell::Cell<gpui::Pixels>>) -> impl IntoElement {
     let height = height.clone();
     gpui::canvas(move |bounds, _, _| height.set(bounds.size.height), |_, _, _, _| {}).absolute().inset_0()
+}
+
+/// The line naming the locked items a permanent delete takes with it: each by its
+/// place under the folder in `bases` it is in, a few of them and a count.
+fn locked_note<'a>(locked: &[PathBuf], bases: impl Iterator<Item = &'a Path> + Clone) -> Option<String> {
+    const NAMED: usize = 5;
+    let mut names: Vec<String> = locked
+        .iter()
+        .take(NAMED)
+        .map(|path| {
+            let under = bases.clone().find_map(|base| path.strip_prefix(base).ok());
+            format!("“{}”", crate::style::display_text(&under.unwrap_or(path).to_string_lossy()))
+        })
+        .collect();
+    if locked.len() > NAMED {
+        names.push(format!("{} more", locked.len() - NAMED));
+    }
+    match &names[..] {
+        [] => None,
+        [one] => Some(format!("{one} is locked and will be deleted too.")),
+        [first @ .., last] => Some(format!("{} and {last} are locked and will be deleted too.", first.join(", "))),
+    }
+}
+
+#[cfg(test)]
+mod locked_note_tests {
+    use super::*;
+
+    #[test]
+    fn locked_items_are_named_under_the_folder_asked_about() {
+        let note = |paths: &[&str]| {
+            let locked: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
+            locked_note(&locked, std::iter::once(Path::new("/home")))
+        };
+        assert_eq!(note(&[]), None);
+        assert_eq!(note(&["/home/beta/a"]).as_deref(), Some("“beta/a” is locked and will be deleted too."));
+        assert_eq!(note(&["/home/a", "/home/b"]).as_deref(), Some("“a” and “b” are locked and will be deleted too."));
+        let many = note(&["/home/a", "/home/b", "/home/c", "/home/d", "/home/e", "/home/f", "/home/g"]).unwrap();
+        assert!(many.contains("“e” and 2 more are locked"), "{many}");
+    }
 }

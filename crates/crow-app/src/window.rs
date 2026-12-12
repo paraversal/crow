@@ -232,6 +232,8 @@ pub struct CrowWindow {
     sidebar: Entity<Sidebar>,
     /// The right column's tab choice and Info target, shared by every tab.
     info: Entity<InfoPane>,
+    /// The Info tab describes the sidebar's cursor folder.
+    info_from_sidebar: bool,
     side_panes: side_panes::SidePanes,
     git_review: Option<git_review::GitReview>,
     column_picker: Option<column_picker::ColumnPicker>,
@@ -441,6 +443,7 @@ impl CrowWindow {
             tabs: Tabs::new(pane),
             sidebar,
             info,
+            info_from_sidebar: false,
             side_panes: side_panes::SidePanes::new(cx),
             git_review: None,
             column_picker: None,
@@ -596,6 +599,8 @@ impl CrowWindow {
             }
             allowed.push(("sidebar divider", self.side_panes.left_focus.clone()));
             allowed.push(("preview divider", self.info.read(cx).splitter_focus().clone()));
+            let controls = self.info.read(cx).control_focus_handles();
+            allowed.extend(controls.iter().cloned().map(|focus| ("info control", focus)));
             // ⌘L can edit the path while search is open; the bar's field owns focus then.
             if let Some(edit) = &self.path_edit {
                 allowed.push(("path field", edit.input.read(cx).focus_handle(cx)));
@@ -872,9 +877,15 @@ impl CrowWindow {
         }
     }
 
-    fn show_info(&mut self, _: &ShowInfo, _: &mut Window, cx: &mut Context<Self>) {
+    /// ⌘I shows the Info tab; pressed again, the keys go to its first control.
+    fn show_info(&mut self, _: &ShowInfo, window: &mut Window, cx: &mut Context<Self>) {
         let info = self.info.clone();
         let visible = info.read(cx).visible();
+        if visible && info.read(cx).tab() == InfoTab::Info {
+            info.update(cx, |info, cx| info.focus_first_control(window, cx));
+            cx.notify();
+            return;
+        }
         info.update(cx, |info, cx| {
             info.set_visible(true, cx);
             info.set_tab(InfoTab::Info, cx);
@@ -987,6 +998,24 @@ impl CrowWindow {
                 };
                 self.open_tag_editor(paths, window, cx);
             }
+            InfoPaneEvent::Change { paths, change } => {
+                // Too many items for the tab to have read: the whole selection.
+                let paths = paths.clone().unwrap_or_else(|| match &self.search {
+                    Some(search) => search.read(cx).selected_paths(),
+                    None => self.pane().read(cx).selected_paths(cx),
+                });
+                if !paths.is_empty() {
+                    self.run_request(Request::SetMetadata { paths: paths.into(), change: *change }, window, cx);
+                }
+            }
+            InfoPaneEvent::OpenWith { paths, app } => self.set_open_with(paths.clone(), app.clone(), window, cx),
+            InfoPaneEvent::ChangeAll { app, extension, like } => {
+                self.ask_change_all(app.clone(), extension, like.clone(), window, cx)
+            }
+            InfoPaneEvent::LeaveControls => {
+                self.focus_center(window, cx);
+                cx.notify();
+            }
         }
     }
 
@@ -1022,14 +1051,23 @@ impl CrowWindow {
             info.sync_git_diff(diff, cx);
         });
         if !visible || tab != InfoTab::Info {
+            // The column or tab went away with a control focused: the keys must
+            // not stay with something that is no longer drawn.
+            if info.read(cx).controls_focused(window) && self.sheet.is_none() {
+                cx.defer_in(window, |this, window, cx| this.focus_center(window, cx));
+            }
             return;
         }
         if self.sheet.is_some() || self.palette.is_some() || self.picker.is_some() {
             return;
         }
+        // Using a control moves focus off the sidebar; keep describing its folder.
+        let from_sidebar = self.sidebar.read(cx).focus_handle(cx).is_focused(window)
+            || (self.info_from_sidebar && info.read(cx).controls_focused(window));
+        self.info_from_sidebar = from_sidebar && active_search.is_none();
         let (target, key) = if let Some(search) = &active_search {
             search.read(cx).info_target()
-        } else if self.sidebar.read(cx).focus_handle(cx).is_focused(window) {
+        } else if from_sidebar {
             self.sidebar_info_target(cx)
         } else {
             self.pane().read(cx).info_target(cx)
@@ -2980,6 +3018,9 @@ enum Sheet {
     },
     ConfirmDelete {
         paths: Arc<[PathBuf]>,
+        /// What is locked in them: named, and deleted too. `None` while it is
+        /// being looked for, when Delete does nothing.
+        locked: Option<Vec<PathBuf>>,
         focus: FocusHandle,
         /// Cancel, then the confirming button, in Tab order.
         buttons: Vec<FocusHandle>,
@@ -2990,6 +3031,9 @@ enum Sheet {
         /// macOS keeps Crow from listing a Trash folder (no Full Disk Access),
         /// so Finder does the emptying and the sheet says why.
         finder: bool,
+        /// What is locked in the Trash: named, and deleted too. `None` while it
+        /// is being looked for, when Empty Trash does nothing.
+        locked: Option<Vec<PathBuf>>,
         focus: FocusHandle,
         /// Cancel, [Open Full Disk Access], then the confirming button, in Tab order.
         buttons: Vec<FocusHandle>,
@@ -3007,6 +3051,25 @@ enum Sheet {
     SavedQuery(Box<saved_query_form::SavedQueryForm>),
     /// Rename two or more selected entries with one rule and one preview.
     BatchRename(Box<batch_rename::BatchRenameSheet>),
+    /// Get Info's Change All: every `.extension` document would open in `app`.
+    ChangeAll {
+        app: crow_macos::OpenWithApp,
+        extension: String,
+        /// A file of the type, which names it to the system.
+        like: PathBuf,
+        focus: FocusHandle,
+        /// Cancel, then Change All, in Tab order.
+        buttons: Vec<FocusHandle>,
+    },
+    /// Move to Trash met locked items: trash them all anyway, or nothing.
+    TrashLocked {
+        /// The locked ones, which the question names.
+        locked: Vec<PathBuf>,
+        paths: Arc<[PathBuf]>,
+        focus: FocusHandle,
+        /// Cancel, then Move to Trash, in Tab order.
+        buttons: Vec<FocusHandle>,
+    },
     /// Put Back found an original folder gone: recreate it, or leave the items.
     RecreateFolder {
         /// The outermost missing folder.
@@ -3025,7 +3088,9 @@ impl Sheet {
             Sheet::ConfirmDelete { buttons, .. }
             | Sheet::ConfirmEmptyTrash { buttons, .. }
             | Sheet::StopOperation { buttons, .. }
-            | Sheet::RecreateFolder { buttons, .. } => Some(buttons),
+            | Sheet::RecreateFolder { buttons, .. }
+            | Sheet::ChangeAll { buttons, .. }
+            | Sheet::TrashLocked { buttons, .. } => Some(buttons),
             _ => None,
         }
     }
@@ -3037,6 +3102,8 @@ impl Sheet {
             | Sheet::ConfirmEmptyTrash { focus, .. }
             | Sheet::StopOperation { focus, .. }
             | Sheet::RecreateFolder { focus, .. }
+            | Sheet::ChangeAll { focus, .. }
+            | Sheet::TrashLocked { focus, .. }
             | Sheet::Onboarding { focus, .. } => focus,
             Sheet::SavedQuery(form) => &form.focus,
             Sheet::BatchRename(sheet) => &sheet.focus,
@@ -4869,6 +4936,8 @@ impl CrowWindow {
                     for text in pane.text_focus_handles(cx) {
                         allowed.push(("pane text field", text));
                     }
+                    let controls = self.info.read(cx).control_focus_handles();
+                    allowed.extend(controls.iter().cloned().map(|focus| ("info control", focus)));
                     // The bottom bar's path field (⌘L) is a focus surface of its own.
                     if let Some(edit) = &self.path_edit {
                         allowed.push(("path field", edit.input.read(cx).focus_handle(cx)));

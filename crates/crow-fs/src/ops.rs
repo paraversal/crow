@@ -16,6 +16,8 @@
 //! - A move across volumes retires a fully copied source through the Trash.
 //! - Undo refuses to overwrite anything that appeared in the meantime.
 
+use crate::attributes;
+use crate::attributes::{Access, Change, Value, Who};
 use crate::listing::read_package_path;
 use crate::packages::cached_extension;
 use crate::tags::Tag;
@@ -87,6 +89,11 @@ pub enum Request {
     Trash {
         paths: Arc<[PathBuf]>,
     },
+    /// [`Request::Trash`] once the user has agreed to move locked items too.
+    /// They stay locked in the Trash.
+    TrashLocked {
+        paths: Arc<[PathBuf]>,
+    },
     /// Not undoable; the UI asks first.
     DeletePermanently {
         paths: Arc<[PathBuf]>,
@@ -109,6 +116,18 @@ pub enum Request {
         paths: Arc<[PathBuf]>,
         add: Arc<[Tag]>,
         remove: Arc<[String]>,
+    },
+    /// One Get Info change on each item (the item itself, never a link's target).
+    /// [`Change::Enclosed`] takes folders and changes what is inside them.
+    SetMetadata {
+        paths: Arc<[PathBuf]>,
+        change: Change,
+    },
+    /// Set the app these files open in, one file at a time (Get Info's Open with).
+    /// `value` is what Finder stores for that app.
+    SetOpenWith {
+        paths: Arc<[PathBuf]>,
+        value: Arc<[u8]>,
     },
     /// Move items out of a Trash folder to where they came from, like Finder's
     /// Put Back. A taken name gets Finder's "Keep both" name. A missing original
@@ -284,6 +303,11 @@ pub enum Step {
     /// An item's tags changed from `before` to `after`. Undo writes `before` back
     /// only while the path holds the same object and its tags are still `after`.
     Tagged { path: PathBuf, before: Vec<Tag>, after: Vec<Tag>, identity: Option<FileIdentity> },
+    /// One attribute of an item changed. Undo writes `before` back only while the
+    /// path holds the same object and the attribute is still `after`.
+    MetadataChanged { path: PathBuf, before: Value, after: Value, identity: Option<FileIdentity> },
+    /// A file's "Open with" choice; `None` is no choice of its own.
+    OpenWithChanged { path: PathBuf, before: Option<Vec<u8>>, after: Option<Vec<u8>>, identity: Option<FileIdentity> },
 }
 
 /// One item a record is about, for the History row's open body.
@@ -330,6 +354,9 @@ pub fn check_item(path: &Path, expected: &Option<FileIdentity>, in_trash: bool) 
 pub struct Record {
     pub label: String,
     pub steps: Vec<Step>,
+    /// Items the operation moved or copied while locked. Undo and Redo lift and
+    /// restore the lock for these only; any other locked item is left alone.
+    pub locked: Vec<FileIdentity>,
 }
 
 impl Record {
@@ -338,7 +365,7 @@ impl Record {
     /// verb and target, the items named again. A partly undone History entry splits
     /// into two of these.
     pub fn part(&self, steps: Vec<Step>) -> Record {
-        Record { label: part_label(&self.label, &steps, false), steps }
+        Record { label: part_label(&self.label, &steps, false), steps, locked: self.locked.clone() }
     }
 
     pub fn is_undoable(&self) -> bool {
@@ -366,7 +393,11 @@ impl Record {
                 Step::Created(_, identity) => Some((false, identity.clone())),
                 Step::Moved { identity, .. } | Step::Restored { identity, .. } => Some((false, identity.clone())),
                 Step::Trashed { identity, .. } => Some((true, identity.clone())),
-                Step::Deleted(_) | Step::BatchRenamed { .. } | Step::Tagged { .. } => None,
+                Step::Deleted(_)
+                | Step::BatchRenamed { .. }
+                | Step::Tagged { .. }
+                | Step::MetadataChanged { .. }
+                | Step::OpenWithChanged { .. } => None,
             })
             .partition(|(trashed, _)| *trashed);
         // A replaced item in the Trash is not what the row is about.
@@ -431,7 +462,9 @@ impl Record {
                     replaced: false,
                     identity: Some(entry.identity.clone()),
                 })),
-                Step::Tagged { path, identity, .. } => items.push(RecordItem {
+                Step::Tagged { path, identity, .. }
+                | Step::MetadataChanged { path, identity, .. }
+                | Step::OpenWithChanged { path, identity, .. } => items.push(RecordItem {
                     was: Some(path.clone()),
                     now: Some(path.clone()),
                     was_in_trash: false,
@@ -506,7 +539,10 @@ impl Record {
                         return Some(None);
                     }
                 }
-                Step::Created(..) | Step::Tagged { .. } => {}
+                Step::Created(..)
+                | Step::Tagged { .. }
+                | Step::MetadataChanged { .. }
+                | Step::OpenWithChanged { .. } => {}
             }
         }
         None
@@ -586,6 +622,24 @@ impl Record {
                             identity: newest(identity, moved),
                         }
                     }
+                    Step::OpenWithChanged { path, before, after, identity } => {
+                        let (path, moved) = walk(path, false)?;
+                        Step::OpenWithChanged {
+                            path,
+                            before: before.clone(),
+                            after: after.clone(),
+                            identity: newest(identity, moved),
+                        }
+                    }
+                    Step::MetadataChanged { path, before, after, identity } => {
+                        let (path, moved) = walk(path, false)?;
+                        Step::MetadataChanged {
+                            path,
+                            before: *before,
+                            after: *after,
+                            identity: newest(identity, moved),
+                        }
+                    }
                     Step::BatchRenamed { moves } => Step::BatchRenamed {
                         moves: moves
                             .iter()
@@ -602,7 +656,7 @@ impl Record {
                 })
             })
             .collect::<Result<_, (OpError, Option<usize>)>>()?;
-        Ok(Record { label: self.label.clone(), steps })
+        Ok(Record { label: self.label.clone(), steps, locked: self.locked.clone() })
     }
 
     /// Old path → new path for every item a batch rename step in this record moved.
@@ -730,6 +784,12 @@ pub enum OpError {
         failed: usize,
         first: Box<OpError>,
     },
+    /// The item is locked, so its other attributes can't be changed.
+    Locked(PathBuf),
+    /// Move to Trash met locked items. Nothing moved; the UI asks.
+    TrashLocked(Vec<PathBuf>),
+    /// Someone else owns the item: Crow doesn't ask for an administrator.
+    NotPermitted(PathBuf),
     /// Put Back: the folder an item came from no longer exists. Nothing moved;
     /// the UI offers to recreate it.
     FolderGone(PathBuf),
@@ -787,6 +847,12 @@ impl fmt::Display for OpError {
             OpError::PartlyUndone { error, .. } => error.fmt(f),
             OpError::Io(p, e) => write!(f, "“{}”: {e}", name(p)),
             OpError::ReadOnly(p) => write!(f, "“{}” is on a read-only volume", name(p)),
+            OpError::Locked(p) => write!(f, "“{}” is locked", name(p)),
+            OpError::TrashLocked(paths) => match &paths[..] {
+                [one] => write!(f, "“{}” is locked", name(one)),
+                many => write!(f, "{} items are locked", many.len()),
+            },
+            OpError::NotPermitted(p) => write!(f, "You don't have permission to change “{}”", name(p)),
             OpError::SomeFailed { failed: 1, first } => first.fmt(f),
             OpError::SomeFailed { failed, first } => write!(f, "{first} ({} more items weren't changed)", failed - 1),
             OpError::FolderGone(p) => write!(f, "The folder “{}” no longer exists", name(p)),
@@ -797,7 +863,56 @@ impl fmt::Display for OpError {
 impl std::error::Error for OpError {}
 
 fn io_err(path: &Path) -> impl FnOnce(io::Error) -> OpError + '_ {
-    move |e| OpError::Io(path.to_path_buf(), Arc::new(e))
+    move |e| io_error(path, e)
+}
+
+/// The system refuses a change to a locked item, or inside a locked folder, with
+/// a bare "Operation not permitted": say which is locked.
+fn io_error(path: &Path, error: io::Error) -> OpError {
+    if error.raw_os_error() == Some(libc::EPERM)
+        && let Some(locked) = attributes::locked_by(path)
+    {
+        return OpError::Locked(locked);
+    }
+    OpError::Io(path.to_path_buf(), Arc::new(error))
+}
+
+/// Run `act` on a locked item with the lock lifted, then lock it again wherever
+/// it is: at `end` of what `act` returned, or still at `path` if it failed.
+fn with_lock_lifted<T>(
+    path: &Path,
+    act: impl FnOnce() -> Result<T, OpError>,
+    end: impl FnOnce(&T) -> PathBuf,
+) -> Result<T, OpError> {
+    attributes::write(path, attributes::Value::Locked(false)).map_err(|e| metadata_error(path, e))?;
+    let result = act();
+    let now = result.as_ref().map_or_else(|_| path.to_path_buf(), end);
+    relock(&now);
+    result
+}
+
+fn relock(path: &Path) {
+    if let Err(e) = attributes::write(path, attributes::Value::Locked(true)) {
+        warn(&format!("could not lock {} again: {e}", path.display()));
+    }
+}
+
+/// Undo and Redo of an item that may be locked: `act` with the lock lifted when
+/// the operation moved it that way, refused when someone locked it since.
+fn keeping_lock<T>(
+    locked: &[FileIdentity],
+    path: &Path,
+    act: impl FnOnce() -> Result<T, OpError>,
+    end: impl FnOnce(&T) -> PathBuf,
+) -> Result<T, OpError> {
+    if !attributes::is_locked(path) {
+        return act();
+    }
+    let kept = identity(path).map_err(io_err(path))?;
+    if !locked.iter().any(|id| id.same_object(&kept)) {
+        return Err(OpError::Locked(path.to_path_buf()));
+    }
+    with_lock_lifted(path, act, end)
 }
 
 // ----- names -----
@@ -1150,7 +1265,9 @@ fn part_label(label: &str, steps: &[Step], inverse: bool) -> String {
             Step::Restored { original, .. }
             | Step::Created(original, _)
             | Step::Deleted(original)
-            | Step::Tagged { path: original, .. } => items.push(original.clone()),
+            | Step::Tagged { path: original, .. }
+            | Step::MetadataChanged { path: original, .. }
+            | Step::OpenWithChanged { path: original, .. } => items.push(original.clone()),
             Step::Moved { from, to, .. } => {
                 let (item, target) = if inverse { (to, from) } else { (from, to) };
                 items.push(item.clone());
@@ -1212,12 +1329,14 @@ pub fn request_label(request: &Request) -> String {
         Request::Duplicate { paths } => format!("Duplicate {}", named(paths)),
         Request::Copy { paths, into } => format!("Copy {} to {}", named(paths), short_name(into)),
         Request::Move { paths, into } => format!("Move {} to {}", named(paths), short_name(into)),
-        Request::Trash { paths } => format!("Trash {}", named(paths)),
+        Request::Trash { paths } | Request::TrashLocked { paths } => format!("Trash {}", named(paths)),
         Request::DeletePermanently { paths } => format!("Delete {} permanently", named(paths)),
         Request::Compress { paths } => format!("Compress {}", named(paths)),
         Request::MakeAlias { paths } => format!("Make Alias of {}", named(paths)),
         Request::MakeSymlink { paths } => format!("Make Symbolic Link to {}", named(paths)),
         Request::SetTags { paths, add, remove } => tags_label(paths, add, remove),
+        Request::SetMetadata { paths, change } => metadata_label(paths, *change),
+        Request::SetOpenWith { paths, .. } => open_with_label(paths),
         Request::PutBack { items, .. } => {
             let originals: Vec<PathBuf> = items.iter().map(|item| item.original.clone()).collect();
             format!("Put Back {}", named_each(&originals))
@@ -1244,6 +1363,23 @@ fn tags_label(paths: &[PathBuf], add: &[Tag], remove: &[String]) -> String {
     }
 }
 
+/// "Lock “a.txt”", "Change Permissions of 3 items".
+fn open_with_label(paths: &[PathBuf]) -> String {
+    format!("Change Open With of {}", named(paths))
+}
+
+fn metadata_label(paths: &[PathBuf], change: Change) -> String {
+    let verb = match change {
+        Change::Mode { .. } => "Change Permissions of",
+        Change::Locked(true) => "Lock",
+        Change::Locked(false) => "Unlock",
+        Change::HideExtension(true) => "Hide Extension of",
+        Change::HideExtension(false) => "Show Extension of",
+        Change::Enclosed => "Apply Permissions to Enclosed Items of",
+    };
+    format!("{verb} {}", named_each(paths))
+}
+
 /// The request with every path list reduced to its outermost paths.
 fn without_nested_paths(request: Request) -> Request {
     let reduce = |paths: Arc<[PathBuf]>| -> Arc<[PathBuf]> {
@@ -1255,8 +1391,13 @@ fn without_nested_paths(request: Request) -> Request {
         Request::Copy { paths, into } => Request::Copy { paths: reduce(paths), into },
         Request::Move { paths, into } => Request::Move { paths: reduce(paths), into },
         Request::Trash { paths } => Request::Trash { paths: reduce(paths) },
+        Request::TrashLocked { paths } => Request::TrashLocked { paths: reduce(paths) },
         Request::DeletePermanently { paths } => Request::DeletePermanently { paths: reduce(paths) },
         Request::Compress { paths } => Request::Compress { paths: reduce(paths) },
+        // A folder's own walk covers the folders selected inside it.
+        Request::SetMetadata { paths, change: Change::Enclosed } => {
+            Request::SetMetadata { paths: reduce(paths), change: Change::Enclosed }
+        }
         other => other,
     }
 }
@@ -1350,6 +1491,9 @@ pub fn plan_cancellable(request: Request, cancel: &AtomicBool) -> Result<Plan, O
             if !exists(path) {
                 return Err(OpError::NotFound(path.clone()));
             }
+            if attributes::is_locked(path) {
+                return Err(OpError::Locked(path.clone()));
+            }
             let target = path.with_file_name(new_name);
             // A case-only rename on a case-insensitive volume finds "itself" at the target.
             if exists(&target) && !same_file(path, &target) {
@@ -1365,7 +1509,13 @@ pub fn plan_cancellable(request: Request, cancel: &AtomicBool) -> Result<Plan, O
                 target_identity: None,
             }]
         }
-        Request::BatchRename { moves } => plan_approved_moves(moves)?,
+        Request::BatchRename { moves } => {
+            let renamed = moves.iter().filter(|entry| entry.source != entry.target);
+            if let Some(entry) = renamed.into_iter().find(|entry| attributes::is_locked(&entry.source)) {
+                return Err(OpError::Locked(entry.source.clone()));
+            }
+            plan_approved_moves(moves)?
+        }
         Request::Duplicate { paths } => {
             let mut items = Vec::new();
             for path in paths.iter() {
@@ -1411,6 +1561,10 @@ pub fn plan_cancellable(request: Request, cancel: &AtomicBool) -> Result<Plan, O
                 if moving && same_parent {
                     continue;
                 }
+                // Refused before anything is copied to another volume.
+                if moving && attributes::is_locked(source) {
+                    return Err(OpError::Locked(source.clone()));
+                }
                 // Copying into its own folder makes a copy, as Duplicate does.
                 let target = if target == *source || same_parent {
                     let is_dir = source_meta.kind == EntryKind::Dir && !read_package_path(source);
@@ -1432,17 +1586,28 @@ pub fn plan_cancellable(request: Request, cancel: &AtomicBool) -> Result<Plan, O
             }
             items
         }
-        Request::Trash { paths } => paths
-            .iter()
-            .map(|p| PlannedItem {
-                source: Some(p.clone()),
-                target: p.clone(),
-                conflict: false,
-                bytes: 0,
-                source_identity: None,
-                target_identity: None,
-            })
-            .collect(),
+        Request::Trash { paths } | Request::TrashLocked { paths } => {
+            if let Some(folder) = paths.iter().filter_map(|p| p.parent()).find(|p| attributes::is_locked(p)) {
+                return Err(OpError::Locked(folder.to_path_buf()));
+            }
+            if matches!(request, Request::Trash { .. }) {
+                let locked: Vec<PathBuf> = paths.iter().filter(|p| attributes::is_locked(p)).cloned().collect();
+                if !locked.is_empty() {
+                    return Err(OpError::TrashLocked(locked));
+                }
+            }
+            paths
+                .iter()
+                .map(|p| PlannedItem {
+                    source: Some(p.clone()),
+                    target: p.clone(),
+                    conflict: false,
+                    bytes: 0,
+                    source_identity: None,
+                    target_identity: None,
+                })
+                .collect()
+        }
         Request::DeletePermanently { paths } => paths
             .iter()
             .map(|p| PlannedItem {
@@ -1491,7 +1656,7 @@ pub fn plan_cancellable(request: Request, cancel: &AtomicBool) -> Result<Plan, O
                 target_identity: None,
             }]
         }
-        Request::SetTags { paths, .. } => {
+        Request::SetTags { paths, .. } | Request::SetMetadata { paths, .. } | Request::SetOpenWith { paths, .. } => {
             let mut items = Vec::with_capacity(paths.len());
             let mut seen = HashSet::new();
             for path in paths.iter() {
@@ -1509,6 +1674,12 @@ pub fn plan_cancellable(request: Request, cancel: &AtomicBool) -> Result<Plan, O
                         target_identity: None,
                     });
                 }
+            }
+            // Taking read or search away from a folder: what is inside it goes first.
+            if let Request::SetMetadata { change: Change::Mode { who: Who::Owner, access }, .. } = &request
+                && matches!(access, Access::WriteOnly | Access::NoAccess)
+            {
+                items.sort_by_key(|item| std::cmp::Reverse(item.target.components().count()));
             }
             items
         }
@@ -1597,6 +1768,32 @@ pub(crate) fn remove_tree(path: &Path) -> io::Result<()> {
     }
 }
 
+/// Delete `path` for good, locked items in it included: the confirmation named
+/// them. Every lock is lifted before anything is removed, so one that can't be
+/// leaves the whole item as it was.
+pub(crate) fn remove_locked_tree(path: &Path) -> Result<(), OpError> {
+    // The folder around it is not part of what was asked.
+    if let Some(folder) = path.parent().filter(|folder| attributes::is_locked(folder)) {
+        return Err(OpError::Locked(folder.to_path_buf()));
+    }
+    let mut lifted = Vec::new();
+    let result = attributes::locked_within(std::slice::from_ref(&path.to_path_buf()))
+        .into_iter()
+        .try_for_each(|item| {
+            let unlocked = attributes::write(&item, attributes::Value::Locked(false));
+            unlocked.map_err(|e| metadata_error(&item, e))?;
+            lifted.push(item);
+            Ok(())
+        })
+        .and_then(|()| remove_tree(path).map_err(|e| io_error(path, e)));
+    if result.is_err() {
+        for item in lifted.iter().rev().filter(|item| item.symlink_metadata().is_ok()) {
+            relock(item);
+        }
+    }
+    result
+}
+
 /// crow-fs has no logging dependency; failures to clean up are rare enough for stderr.
 pub(crate) fn warn(message: &str) {
     eprintln!("crow-fs: {message}");
@@ -1640,7 +1837,8 @@ pub fn undo(record: &Record, trash: &dyn Trash) -> Result<Record, OpError> {
     if !record.is_undoable() {
         return Err(OpError::NotUndoable);
     }
-    let mut reversed = Record { label: format!("Undo {}", record.label), steps: Vec::new() };
+    let mut reversed =
+        Record { label: format!("Undo {}", record.label), steps: Vec::new(), locked: record.locked.clone() };
     let mut missing = None;
     if let Err((error, kept)) = undo_steps(record, trash, &mut reversed, &mut missing) {
         // Steps run newest first, so what was not reversed is a prefix of the record.
@@ -1689,7 +1887,8 @@ fn undo_step(
             }
             // The user's own edits are fine; a different object under the name is not.
             verify(path, expected, Match::Object)?;
-            let trashed = trash.trash(path).map_err(io_err(path))?;
+            let trashed =
+                keeping_lock(&reversed.locked, path, || trash.trash(path).map_err(io_err(path)), PathBuf::clone)?;
             let identity = identity(&trashed).ok();
             reversed.steps.push(Step::Trashed { original: path.clone(), trashed, identity });
         }
@@ -1724,7 +1923,7 @@ fn undo_step(
             }
             // Nothing edits a file in the Trash, so its content indicators must still match.
             verify(trashed, expected, Match::AfterRename)?;
-            job::move_item(trashed, original, None)?;
+            keeping_lock(&reversed.locked, trashed, || job::move_item(trashed, original, None), |_| original.clone())?;
             let identity = identity(original).ok();
             reversed.steps.push(Step::Restored { original: original.clone(), trashed: trashed.clone(), identity });
         }
@@ -1735,7 +1934,8 @@ fn undo_step(
                 return Err(OpError::NotFound(original.clone()));
             }
             verify(original, expected, Match::Object)?;
-            let trashed = trash.trash(original).map_err(io_err(original))?;
+            let trash_it = || trash.trash(original).map_err(io_err(original));
+            let trashed = keeping_lock(&reversed.locked, original, trash_it, PathBuf::clone)?;
             let identity = identity(&trashed).ok();
             reversed.steps.push(Step::Trashed { original: original.clone(), trashed, identity });
         }
@@ -1757,9 +1957,54 @@ fn undo_step(
                 identity,
             });
         }
+        Step::OpenWithChanged { path, before, after, identity: expected } => {
+            if !exists(path) {
+                return Err(OpError::NotFound(path.clone()));
+            }
+            verify(path, expected, Match::Object)?;
+            if attributes::read_open_with(path).map_err(io_err(path))? != *after {
+                return Err(OpError::Changed(path.clone()));
+            }
+            attributes::write_open_with(path, before.as_deref()).map_err(|e| metadata_error(path, e))?;
+            let identity = identity(path).ok();
+            reversed.steps.push(Step::OpenWithChanged {
+                path: path.clone(),
+                before: after.clone(),
+                after: before.clone(),
+                identity,
+            });
+        }
+        Step::MetadataChanged { path, before, after, identity: expected } => {
+            if !exists(path) {
+                return Err(OpError::NotFound(path.clone()));
+            }
+            verify(path, expected, Match::Object)?;
+            if crate::attributes::read(path, *after).map_err(io_err(path))? != *after {
+                return Err(OpError::Changed(path.clone()));
+            }
+            crate::attributes::write(path, *before).map_err(|e| metadata_error(path, e))?;
+            let identity = identity(path).ok();
+            reversed.steps.push(Step::MetadataChanged { path: path.clone(), before: *after, after: *before, identity });
+        }
         Step::Deleted(path) => return Err(OpError::NotFound(path.clone())),
     }
     Ok(())
+}
+
+/// A failed attribute write, saying why: a read-only volume, a locked item or
+/// someone else's.
+pub(crate) fn metadata_error(path: &Path, error: io::Error) -> OpError {
+    if matches!(error.raw_os_error(), Some(libc::EPERM | libc::EACCES))
+        && let Ok(attributes) = crate::attributes::attributes(path)
+    {
+        if attributes.locked {
+            return OpError::Locked(path.to_path_buf());
+        }
+        if !attributes.owned {
+            return OpError::NotPermitted(path.to_path_buf());
+        }
+    }
+    tag_error(path, error)
 }
 
 /// A failed tag write, with a read-only volume said plainly.

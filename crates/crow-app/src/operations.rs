@@ -330,11 +330,14 @@ impl Places {
             R::BatchRename { moves } => (parents(&mut moves.iter().map(|m| &m.source)), None),
             R::Duplicate { paths }
             | R::Trash { paths }
+            | R::TrashLocked { paths }
             | R::DeletePermanently { paths }
             | R::Compress { paths }
             | R::MakeAlias { paths }
             | R::MakeSymlink { paths }
-            | R::SetTags { paths, .. } => (parents(&mut paths.iter()), None),
+            | R::SetTags { paths, .. }
+            | R::SetMetadata { paths, .. }
+            | R::SetOpenWith { paths, .. } => (parents(&mut paths.iter()), None),
             R::Copy { paths, into } | R::Move { paths, into } => (parents(&mut paths.iter()), Some(into.clone())),
             // The Trash folders and the folders the items go back to.
             R::PutBack { items, .. } => {
@@ -654,11 +657,14 @@ fn plan_paths(plan: &Plan) -> Vec<&Path> {
         }
         Request::Duplicate { paths }
         | Request::Trash { paths }
+        | Request::TrashLocked { paths }
         | Request::DeletePermanently { paths }
         | Request::Compress { paths }
         | Request::MakeAlias { paths }
         | Request::MakeSymlink { paths }
-        | Request::SetTags { paths, .. } => paths.iter().map(PathBuf::as_path).collect(),
+        | Request::SetTags { paths, .. }
+        | Request::SetMetadata { paths, .. }
+        | Request::SetOpenWith { paths, .. } => paths.iter().map(PathBuf::as_path).collect(),
         Request::Copy { paths, into } | Request::Move { paths, into } => {
             paths.iter().map(PathBuf::as_path).chain(std::iter::once(into.as_path())).collect()
         }
@@ -816,6 +822,21 @@ fn finish_plan(id: RequestId, planned: Result<Plan, ops::OpError>, cx: &mut App)
             start_next(cx);
             cx.refresh_windows();
         }
+        // Move to Trash met locked items: ask once, as Finder does. Nothing moved.
+        Err(ops::OpError::TrashLocked(locked)) => {
+            let Some(mut active) = cx.global_mut::<Operations>().active.take_if(|active| active.id == id) else {
+                return;
+            };
+            let ops::Request::Trash { paths } = active.request.clone() else { return };
+            let asked = active.origin.take().is_some_and(|origin| {
+                origin.with_window(cx, |this, window, cx| this.ask_trash_locked(locked.clone(), paths, window, cx))
+            });
+            if !asked {
+                message(ops::OpError::TrashLocked(locked).to_string(), true, cx);
+            }
+            start_next(cx);
+            cx.refresh_windows();
+        }
         Err(error) => {
             let label = cx.global::<Operations>().active.as_ref().map_or_else(String::new, |a| a.label.clone());
             let cancelled =
@@ -935,7 +956,7 @@ fn worker_disconnected(id: RequestId, cx: &mut App) {
     let Some(active) = cx.global::<Operations>().active.as_ref().filter(|active| active.id == id) else { return };
     let label = active.label.clone();
     let outcome = Arc::new(Outcome {
-        record: Record { label, steps: Vec::new() },
+        record: Record { label, steps: Vec::new(), locked: Vec::new() },
         error: Some(ops::OpError::Io(
             PathBuf::from("copy job"),
             Arc::new(std::io::Error::other("the copy worker stopped without reporting")),
@@ -1088,6 +1109,11 @@ fn finish_job(id: RequestId, outcome: Arc<Outcome>, cx: &mut App) {
     }
     crate::plugins::notify_operation_done(cx);
     crate::row_tags::forget_tagged(&record, cx);
+    // Even with no step: a change that was already so means Info is out of date.
+    if matches!(active.request, ops::Request::SetMetadata { .. } | ops::Request::SetOpenWith { .. }) {
+        crate::info_pane::invalidate(cx);
+    }
+    crate::info_pane::note_changed(&record, cx);
     crate::ui::refresh_volumes(cx);
     start_next(cx);
     cx.refresh_windows();
@@ -1103,7 +1129,7 @@ fn finish_without_job(id: RequestId, label: String, error: Option<String>, cance
         dismiss_prompt_sheets(None, cx);
     }
     if error.is_some() || cancelled {
-        let record = Arc::new(Record { label: label.clone(), steps: Vec::new() });
+        let record = Arc::new(Record { label: label.clone(), steps: Vec::new(), locked: Vec::new() });
         let ops = cx.global_mut::<Operations>();
         let places = Places::of(&active.request);
         ops.log.push(LogEntry {
@@ -1210,7 +1236,7 @@ pub fn cancel_queued(id: RequestId, cx: &mut App) {
     {
         let ops = cx.global_mut::<Operations>();
         ops.log.push(LogEntry {
-            record: Arc::new(Record { label: queued.label.clone(), steps: Vec::new() }),
+            record: Arc::new(Record { label: queued.label.clone(), steps: Vec::new(), locked: Vec::new() }),
             at: SystemTime::now(),
             error: None,
             cancelled: true,
@@ -1356,7 +1382,7 @@ pub fn cancel_all(cx: &mut App) {
         tracing::info!(request = %id.0, "queued request cancelled for stop");
         let ops = cx.global_mut::<Operations>();
         ops.log.push(LogEntry {
-            record: Arc::new(Record { label: label.clone(), steps: Vec::new() }),
+            record: Arc::new(Record { label: label.clone(), steps: Vec::new(), locked: Vec::new() }),
             at: SystemTime::now(),
             error: None,
             cancelled: true,
@@ -1476,6 +1502,7 @@ pub fn undo(index: Option<usize>, cx: &mut App, on_done: impl FnOnce(Vec<PathBuf
                     ops.redo_stack.push((reversed.clone(), index));
                     message(label, false, cx);
                     crate::row_tags::forget_tagged(&reversed, cx);
+                    crate::info_pane::note_changed(&reversed, cx);
                     crate::feedback::play(crow_core::motion::Event::Undo, cx);
                     crate::plugins::notify_operation_done(cx);
                     crate::ui::refresh_volumes(cx);
@@ -1487,6 +1514,7 @@ pub fn undo(index: Option<usize>, cx: &mut App, on_done: impl FnOnce(Vec<PathBuf
                     let renamed = reversed.rename_map();
                     message(text, true, cx);
                     crate::row_tags::forget_tagged(&reversed, cx);
+                    crate::info_pane::note_changed(&reversed, cx);
                     crate::plugins::notify_operation_done(cx);
                     crate::ui::refresh_volumes(cx);
                     on_done(restored, renamed, cx);
@@ -1529,9 +1557,10 @@ pub fn redo(cx: &mut App, on_done: impl FnOnce(Vec<PathBuf>, RenameMap, &mut App
                     ops.redo_stack.pop();
                     let touched = redone.clone();
                     // The original row comes back as not undone, now holding what the redo did.
-                    redo_into_row(ops, original, Record { label: label.clone(), steps: redone.steps }, false);
+                    redo_into_row(ops, original, Record { label: label.clone(), ..redone }, false);
                     message(format!("Redo {label}"), false, cx);
                     crate::row_tags::forget_tagged(&touched, cx);
+                    crate::info_pane::note_changed(&touched, cx);
                     crate::feedback::play(crow_core::motion::Event::Undo, cx);
                     crate::plugins::notify_operation_done(cx);
                     crate::ui::refresh_volumes(cx);
@@ -1553,10 +1582,11 @@ pub fn redo(cx: &mut App, on_done: impl FnOnce(Vec<PathBuf>, RenameMap, &mut App
                     let renamed = redone.rename_map();
                     let redone_label = part_of_redo(&reversal, &redone);
                     let touched = redone.clone();
-                    redo_into_row(ops, original, Record { label: redone_label, steps: redone.steps }, true);
+                    redo_into_row(ops, original, Record { label: redone_label, ..redone }, true);
                     ops.redo_stack.push((Arc::new(rest), original));
                     message(text, true, cx);
                     crate::row_tags::forget_tagged(&touched, cx);
+                    crate::info_pane::note_changed(&touched, cx);
                     crate::plugins::notify_operation_done(cx);
                     crate::ui::refresh_volumes(cx);
                     on_done(results, renamed, cx);
@@ -1602,7 +1632,7 @@ fn split_partly_undone(
     );
     let stays = record.part(record.steps[..kept].to_vec());
     let undone = record.part(record.steps[kept..].to_vec());
-    let reversed = Record { label: format!("Undo {}", undone.label), steps: reversed.steps };
+    let reversed = Record { label: format!("Undo {}", undone.label), ..reversed };
     // Later entries that name paths this undo moved back follow them.
     for later in ops.log.iter_mut().skip(index + 1).filter(|entry| !entry.undone) {
         if let Ok(updated) = later.record.forwarded([&reversed]) {
@@ -1629,7 +1659,11 @@ fn split_partly_undone(
 fn stop_reason(error: &ops::OpError, step: Option<&ops::Step>, reversal: bool) -> String {
     let path = step.and_then(|step| match step {
         ops::Step::Trashed { original, .. } | ops::Step::Restored { original, .. } => Some(original),
-        ops::Step::Created(path, _) | ops::Step::Deleted(path) | ops::Step::Tagged { path, .. } => Some(path),
+        ops::Step::Created(path, _)
+        | ops::Step::Deleted(path)
+        | ops::Step::Tagged { path, .. }
+        | ops::Step::MetadataChanged { path, .. }
+        | ops::Step::OpenWithChanged { path, .. } => Some(path),
         ops::Step::Moved { from, to, .. } => Some(if reversal { to } else { from }),
         ops::Step::BatchRenamed { .. } => None,
     });
@@ -1646,7 +1680,7 @@ fn stop_reason(error: &ops::OpError, step: Option<&ops::Step>, reversal: bool) -
 fn part_of_redo(reversal: &Record, redone: &Record) -> String {
     // `redone` reverses part of `reversal`: label it as that part of the operation.
     let label = reversal.label.strip_prefix("Undo ").unwrap_or(&reversal.label);
-    Record { label: label.to_owned(), steps: Vec::new() }.part(redone.steps.clone()).label
+    Record { label: label.to_owned(), steps: Vec::new(), locked: Vec::new() }.part(redone.steps.clone()).label
 }
 
 /// A redo lands in its original row: the row comes back as not undone holding what
@@ -1660,7 +1694,9 @@ fn redo_into_row(ops: &mut Operations, original: usize, redone: Record, partial:
     } else {
         let mut steps = entry.record.steps.clone();
         steps.extend(redone.steps);
-        entry.record = Arc::new(entry.record.part(steps));
+        let mut merged = entry.record.part(steps);
+        merged.locked.extend(redone.locked);
+        entry.record = Arc::new(merged);
     }
     if partial || merging {
         entry.places = entry.places.for_part(&entry.record);
@@ -1674,7 +1710,7 @@ fn redo_into_row(ops: &mut Operations, original: usize, redone: Record, partial:
 /// Record a finished non-undoable maintenance action (Empty Trash) in Activity.
 pub fn log_maintenance(label: &str, error: Option<&str>, cx: &mut App) {
     cx.global_mut::<Operations>().log.push(LogEntry {
-        record: Arc::new(Record { label: label.to_owned(), steps: Vec::new() }),
+        record: Arc::new(Record { label: label.to_owned(), steps: Vec::new(), locked: Vec::new() }),
         at: SystemTime::now(),
         error: error.map(str::to_owned),
         cancelled: false,

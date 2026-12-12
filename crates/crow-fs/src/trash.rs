@@ -4,7 +4,7 @@
 
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Failure {
@@ -95,14 +95,10 @@ pub fn empty(folders: &[PathBuf]) -> Report {
                 }
             };
             let is_ds_store = path.file_name().is_some_and(|name| name == ".DS_Store");
-            match remove_item(&path) {
+            // Locked items go too: the confirmation named them. One gone since
+            // the listing counts as removed, having left the Trash.
+            match crate::ops::remove_locked_tree(&path) {
                 Ok(()) => {
-                    if !is_ds_store {
-                        report.removed += 1;
-                    }
-                }
-                // Gone between the listing and the removal: it left the Trash.
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {
                     if !is_ds_store {
                         report.removed += 1;
                     }
@@ -112,11 +108,6 @@ pub fn empty(folders: &[PathBuf]) -> Report {
         }
     }
     report
-}
-
-fn remove_item(path: &Path) -> io::Result<()> {
-    let metadata = fs::symlink_metadata(path)?;
-    if metadata.is_dir() { fs::remove_dir_all(path) } else { fs::remove_file(path) }
 }
 
 #[cfg(test)]
@@ -146,6 +137,21 @@ mod tests {
         assert_eq!(count(std::slice::from_ref(&dir.to_path_buf())).items, 1, ".DS_Store isn't counted beside a.txt");
         let report = empty(std::slice::from_ref(&dir.to_path_buf()));
         assert_eq!(report, Report { removed: 1, failed: Vec::new() }, "removes .DS_Store without counting it");
+        assert!(read_dir_empty(&dir));
+    }
+
+    #[test]
+    fn empties_locked_items_and_folders_with_locked_items_inside() {
+        use crate::attributes::{Value, write};
+        let dir = trash("locked");
+        fs::write(dir.join("a.txt"), "a").expect("write file");
+        fs::create_dir(dir.join("tree")).expect("create folder");
+        fs::write(dir.join("tree/kept.txt"), "k").expect("write nested");
+        for item in ["a.txt", "tree/kept.txt", "tree"] {
+            write(&dir.join(item), Value::Locked(true)).expect("lock");
+        }
+        let report = empty(std::slice::from_ref(&dir.to_path_buf()));
+        assert_eq!(report, Report { removed: 2, failed: Vec::new() });
         assert!(read_dir_empty(&dir));
     }
 
@@ -205,7 +211,7 @@ mod tests {
         assert_eq!(report.denied, vec![dir.to_path_buf()], "an unreadable Trash must not look empty");
     }
 
-    fn read_dir_empty(dir: &Path) -> bool {
+    fn read_dir_empty(dir: &std::path::Path) -> bool {
         fs::read_dir(dir).expect("read trash").next().is_none()
     }
 }

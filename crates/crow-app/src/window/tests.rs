@@ -13176,6 +13176,34 @@ fn info_sidebar_target_and_where_link(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn info_controls_on_a_sidebar_folder_change_that_folder(cx: &mut TestAppContext) {
+    let root = fixture("info-sidebar-control");
+    let (view, mut cx) = open(cx, &root);
+    cx.simulate_keystrokes("cmd-i cmd-down");
+    settle(&view, &mut cx);
+    cx.simulate_keystrokes("tab");
+    let alpha = root.join("alpha");
+    for _ in 0..20 {
+        settle(&view, &mut cx);
+        if view.read_with(&cx, |w, cx| w.sidebar.read(cx).cursor_path(cx)).as_deref() == Some(alpha.as_path()) {
+            break;
+        }
+        cx.simulate_keystrokes("down");
+    }
+    // Clicking a control takes focus off the sidebar; it still means alpha.
+    let locked = cx.debug_bounds("info-locked").expect("the Locked checkbox");
+    cx.simulate_click(locked.center(), Default::default());
+    settle(&view, &mut cx);
+    let is_locked = || crow_fs::attributes::attributes(&alpha).expect("attributes").locked;
+    assert!(is_locked(), "the sidebar's folder, not the list's selection");
+    assert_eq!(control(&view, &mut cx, "Locked"), "on");
+    let locked = cx.debug_bounds("info-locked").expect("the Locked checkbox");
+    cx.simulate_click(locked.center(), Default::default());
+    settle(&view, &mut cx);
+    assert!(!is_locked());
+}
+
+#[gpui::test]
 fn show_preview_false_in_settings_hides_it(cx: &mut TestAppContext) {
     let root = fixture("preview-setting");
     let (view, mut cx) = open(cx, &root);
@@ -13815,6 +13843,7 @@ fn emptying_a_fixture_trash_releases_the_queue_after_the_origin_closes(app: &mut
     let (view_b, mut cx_b) = second_window(&mut cx_a, &root);
     view_a.update_in(&mut cx_a, |this, window, cx| {
         this.sheet = Some(Sheet::ConfirmEmptyTrash {
+            locked: Some(Vec::new()),
             folders: vec![trash.clone()],
             finder: false,
             focus: cx.focus_handle(),
@@ -14193,6 +14222,7 @@ fn a_cancelled_terminal_keeps_its_committed_prefix_undoable(cx: &mut TestAppCont
         record: Record {
             label: "Copy 2 items to beta".to_owned(),
             steps: vec![Step::Created(copied.clone(), FileIdentity::of(&copied).ok())],
+            locked: Vec::new(),
         },
         error: None,
         cancelled: true,
@@ -14229,7 +14259,10 @@ fn permanent_delete_needs_confirmation(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("escape");
     settle(&view, &mut cx);
     assert!(root.join("notes.txt").exists(), "Escape cancels");
-    cx.simulate_keystrokes("cmd-alt-backspace enter");
+    // The question looks for locked items first; Return answers once it has.
+    cx.simulate_keystrokes("cmd-alt-backspace");
+    settle(&view, &mut cx);
+    cx.simulate_keystrokes("enter");
     settle(&view, &mut cx);
     assert!(!root.join("notes.txt").exists(), "Return confirms");
 }
@@ -20530,6 +20563,7 @@ fn empty_trash_shows_in_activity_while_running_and_after(cx: &mut TestAppContext
     cx.update(|_, cx| cx.global_mut::<Operations>().maintenance = None);
     view.update_in(&mut cx, |this, window, cx| {
         this.sheet = Some(Sheet::ConfirmEmptyTrash {
+            locked: Some(Vec::new()),
             folders: vec![trash.clone()],
             finder: false,
             focus: cx.focus_handle(),
@@ -20750,6 +20784,7 @@ fn confirmation_sheets_are_reachable_and_answered_from_the_keyboard(cx: &mut Tes
     view.update_in(&mut cx, |w, window, cx| {
         let buttons = vec![cx.focus_handle(), cx.focus_handle()];
         w.sheet = Some(Sheet::ConfirmEmptyTrash {
+            locked: Some(Vec::new()),
             folders: vec![root.join("nowhere")],
             finder: false,
             focus: cx.focus_handle(),
@@ -24185,6 +24220,521 @@ fn tags_sheet_moves_with_vim_keys_and_tab_reaches_cancel(cx: &mut TestAppContext
     settle(&view, &mut cx);
     assert!(view.read_with(&cx, |w, _| w.tag_editor_lines()).is_none(), "closed");
     assert_eq!(disk_tags(&root.join("notes.txt")), []);
+}
+
+// ----- M12 C: editable Info -----
+
+/// Select `name` with the arrows, show Info and let it read.
+fn show_info_on(view: &Entity<CrowWindow>, cx: &mut VisualTestContext, keys: &str) {
+    settle(view, cx);
+    cx.simulate_keystrokes(keys);
+    cx.simulate_keystrokes("cmd-i");
+    settle(view, cx);
+}
+
+fn control(view: &Entity<CrowWindow>, cx: &mut VisualTestContext, name: &str) -> String {
+    view.read_with(cx, |w, cx| w.info.read(cx).control_state(name))
+}
+
+fn focus_control(view: &Entity<CrowWindow>, cx: &mut VisualTestContext, name: &str) {
+    let info = view.read_with(cx, |w, _| w.info.clone());
+    cx.update(|window, cx| {
+        let handle = info.read(cx).control_handle(name);
+        window.focus(&handle, cx);
+    });
+    cx.run_until_parked();
+}
+
+fn focused_control(view: &Entity<CrowWindow>, cx: &mut VisualTestContext) -> Option<String> {
+    let info = view.read_with(cx, |w, _| w.info.clone());
+    cx.update(|window, cx| info.read(cx).focused_control(window))
+}
+
+fn mode_of(path: &Path) -> u32 {
+    crow_fs::attributes::attributes(path).expect("attributes").mode
+}
+
+fn set_mode(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).expect("chmod");
+}
+
+#[gpui::test]
+fn info_permission_popups_work_from_the_keyboard_and_undo(cx: &mut TestAppContext) {
+    let root = fixture("info-permissions");
+    let notes = root.join("notes.txt");
+    set_mode(&notes, 0o644);
+    let (view, mut cx) = open(cx, &root);
+    let text_edit = crow_macos::OpenWithApp { name: "TextEdit".into(), path: "/Apps/TextEdit.app".into() };
+    let apps = crow_macos::OpenWithApps { apps: vec![text_edit], has_default: true };
+    cx.read(|cx| crate::effects::recording(cx).expect("recorder").set_open_with_apps(apps, Vec::new()));
+    show_info_on(&view, &mut cx, "down down");
+    assert_eq!(selected_names(&view, &cx), ["notes.txt"]);
+    assert_eq!(control(&view, &mut cx, "Owner"), "Read & Write");
+    assert_eq!(control(&view, &mut cx, "Group"), "Read only");
+    assert_eq!(control(&view, &mut cx, "Everyone"), "Read only");
+
+    // Tab and ⇧Tab go round the controls; the list and the sidebar stay out of it.
+    focus_control(&view, &mut cx, "Owner");
+    let mut seen = vec![focused_control(&view, &mut cx).expect("Owner")];
+    for _ in 0..5 {
+        cx.simulate_keystrokes("tab");
+        seen.push(focused_control(&view, &mut cx).expect("still on a control"));
+    }
+    assert_eq!(seen, ["Owner", "Group", "Everyone", "Locked", "HideExtension", "OpenWith"].map(str::to_owned));
+    cx.simulate_keystrokes("shift-tab shift-tab shift-tab shift-tab");
+    assert_eq!(focused_control(&view, &mut cx).as_deref(), Some("Group"));
+
+    // Space opens on the current line; arrows move; Return keeps.
+    cx.simulate_keystrokes("space");
+    cx.run_until_parked();
+    assert_eq!(view.read_with(&cx, |w, cx| w.info.read(cx).popup_cursor()), Some(1));
+    cx.simulate_keystrokes("up enter");
+    settle(&view, &mut cx);
+    assert_eq!(mode_of(&notes), 0o664);
+    assert_eq!(control(&view, &mut cx, "Group"), "Read & Write", "read again after the change");
+    assert_eq!(history(&cx).first().map(|(label, _)| label.as_str()), Some("Change Permissions of “notes.txt”"));
+    assert_eq!(selected_names(&view, &cx), ["notes.txt"], "the arrows stayed in the popup");
+
+    cx.simulate_keystrokes("cmd-z");
+    settle(&view, &mut cx);
+    assert_eq!(mode_of(&notes), 0o644);
+    assert_eq!(control(&view, &mut cx, "Group"), "Read only", "and after Undo");
+
+    // Esc closes an open popup, then gives the keys back to the list.
+    cx.simulate_keystrokes("enter down escape");
+    settle(&view, &mut cx);
+    assert_eq!(mode_of(&notes), 0o644, "Esc changes nothing");
+    assert_eq!(focused_control(&view, &mut cx).as_deref(), Some("Group"));
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert_eq!(focused_control(&view, &mut cx), None);
+    cx.simulate_keystrokes("up");
+    assert_eq!(selected_names(&view, &cx), ["beta"], "the list has the keys again");
+}
+
+#[gpui::test]
+fn tab_scrolls_an_info_control_into_view(cx: &mut TestAppContext) {
+    let root = fixture("info-reveal");
+    let (view, mut cx) = open(cx, &root);
+    cx.simulate_resize(size(px(1100.), px(420.)));
+    show_info_on(&view, &mut cx, "down down");
+    let visible = |cx: &mut VisualTestContext, id: &'static str| {
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let (row, body) = (cx.debug_bounds(id).expect("drawn"), cx.debug_bounds("info-body").expect("the tab"));
+        row.top() >= body.top() && row.bottom() <= body.bottom()
+    };
+    assert!(!visible(&mut cx, "info-hide-extension"), "below the fold to start with");
+    focus_control(&view, &mut cx, "Owner");
+    cx.simulate_keystrokes("tab tab tab tab");
+    settle(&view, &mut cx);
+    assert_eq!(focused_control(&view, &mut cx).as_deref(), Some("HideExtension"));
+    assert!(visible(&mut cx, "info-hide-extension"));
+    cx.simulate_keystrokes("shift-tab shift-tab shift-tab shift-tab");
+    settle(&view, &mut cx);
+    assert!(visible(&mut cx, "info-owner-control"));
+}
+
+#[gpui::test]
+fn info_popups_move_with_vim_keys(cx: &mut TestAppContext) {
+    let root = fixture("info-vim");
+    let notes = root.join("notes.txt");
+    set_mode(&notes, 0o644);
+    let (view, mut cx) = open(cx, &root);
+    write_config(&view, &mut cx, "settings.toml", "keymap = \"vim\"\n");
+    show_info_on(&view, &mut cx, "j j");
+    focus_control(&view, &mut cx, "Everyone");
+    cx.simulate_keystrokes("space j j enter");
+    settle(&view, &mut cx);
+    assert_eq!(mode_of(&notes), 0o640, "Read only, two down is No Access");
+    cx.simulate_keystrokes("enter k k k k j h l enter");
+    settle(&view, &mut cx);
+    assert_eq!(mode_of(&notes), 0o644, "from the top, one down is Read only");
+    assert_eq!(selected_names(&view, &cx), ["notes.txt"]);
+}
+
+#[gpui::test]
+fn info_checkboxes_lock_and_hide_the_extension(cx: &mut TestAppContext) {
+    let root = fixture("info-checkboxes");
+    let notes = root.join("notes.txt");
+    let (view, mut cx) = open(cx, &root);
+    show_info_on(&view, &mut cx, "down down");
+    let read = || crow_fs::attributes::attributes(&notes).expect("attributes");
+
+    focus_control(&view, &mut cx, "HideExtension");
+    cx.simulate_keystrokes("space");
+    settle(&view, &mut cx);
+    assert!(read().hidden_extension);
+    assert_eq!(control(&view, &mut cx, "HideExtension"), "on");
+    cx.simulate_keystrokes("enter");
+    settle(&view, &mut cx);
+    assert!(!read().hidden_extension, "Return toggles back");
+
+    // A real key press also comes up, which GPUI turns into a click on the
+    // focused element: once is once.
+    for key in ["space", "enter"] {
+        let keystroke = gpui::Keystroke::parse(key).expect("a key");
+        let before = read().hidden_extension;
+        cx.simulate_event(gpui::KeyDownEvent {
+            keystroke: keystroke.clone(),
+            is_held: false,
+            prefer_character_input: false,
+        });
+        cx.simulate_event(gpui::KeyUpEvent { keystroke });
+        settle(&view, &mut cx);
+        assert_eq!(read().hidden_extension, !before, "{key} down and up toggles once");
+    }
+
+    focus_control(&view, &mut cx, "Locked");
+    cx.simulate_keystrokes("space");
+    settle(&view, &mut cx);
+    assert!(read().locked);
+    assert_eq!(control(&view, &mut cx, "Locked"), "on");
+
+    // A locked item's permissions are refused and said so.
+    focus_control(&view, &mut cx, "Owner");
+    cx.simulate_keystrokes("space down enter");
+    settle(&view, &mut cx);
+    assert_eq!(status_message(&cx).map(|(text, _)| text).as_deref(), Some("“notes.txt” is locked"));
+    assert_eq!(control(&view, &mut cx, "Owner"), "Read & Write");
+
+    // The mouse unlocks it.
+    let locked = cx.debug_bounds("info-locked").expect("the Locked checkbox");
+    cx.simulate_click(locked.center(), Default::default());
+    settle(&view, &mut cx);
+    assert!(!read().locked);
+    assert_eq!(history(&cx).first().map(|(label, _)| label.as_str()), Some("Unlock “notes.txt”"));
+}
+
+#[gpui::test]
+fn info_shows_a_mixed_selection_and_a_change_reaches_every_item(cx: &mut TestAppContext) {
+    let root = fixture("info-mixed");
+    let (beta, notes) = (root.join("beta"), root.join("notes.txt"));
+    set_mode(&beta, 0o700);
+    set_mode(&notes, 0o644);
+    crow_fs::attributes::write(&notes, crow_fs::attributes::Value::Locked(true)).expect("lock");
+    let (view, mut cx) = open(cx, &root);
+    show_info_on(&view, &mut cx, "down shift-down");
+    assert_eq!(selected_names(&view, &cx), ["beta", "notes.txt"]);
+    assert_eq!(control(&view, &mut cx, "Owner"), "Read & Write");
+    assert_eq!(control(&view, &mut cx, "Group"), "—");
+    assert_eq!(control(&view, &mut cx, "Locked"), "mixed");
+    assert_eq!(control(&view, &mut cx, "OpenWith"), "-", "a folder is selected");
+
+    focus_control(&view, &mut cx, "Locked");
+    cx.simulate_keystrokes("space");
+    settle(&view, &mut cx);
+    assert_eq!(control(&view, &mut cx, "Locked"), "on", "mixed locks both");
+    cx.simulate_keystrokes("space");
+    settle(&view, &mut cx);
+    assert_eq!(control(&view, &mut cx, "Locked"), "off");
+
+    focus_control(&view, &mut cx, "Everyone");
+    cx.simulate_keystrokes("space up up up enter");
+    settle(&view, &mut cx);
+    assert_eq!((mode_of(&beta), mode_of(&notes)), (0o707, 0o646), "Read & Write, each in its own bits");
+    assert_eq!(
+        history(&cx).first().map(|(label, _)| label.as_str()),
+        Some("Change Permissions of “beta” and “notes.txt”")
+    );
+}
+
+#[gpui::test]
+fn info_applies_a_folders_permissions_to_what_is_inside(cx: &mut TestAppContext) {
+    let root = fixture("info-enclosed");
+    let beta = root.join("beta");
+    let inner = beta.join("inner.txt");
+    std::fs::write(&inner, "i").expect("write");
+    set_mode(&beta, 0o700);
+    set_mode(&inner, 0o644);
+    let (view, mut cx) = open(cx, &root);
+    show_info_on(&view, &mut cx, "down");
+    assert_eq!(selected_names(&view, &cx), ["beta"]);
+    focus_control(&view, &mut cx, "Enclosed");
+    cx.simulate_keystrokes("space");
+    settle(&view, &mut cx);
+    assert_eq!(mode_of(&inner), 0o600);
+    cx.simulate_keystrokes("cmd-z");
+    settle(&view, &mut cx);
+    assert_eq!(mode_of(&inner), 0o644);
+}
+
+#[gpui::test]
+fn info_open_with_picks_an_app_and_change_all_asks_first(cx: &mut TestAppContext) {
+    use crate::effects::Call;
+    let root = fixture("info-open-with");
+    let notes = root.join("notes.txt");
+    let (view, mut cx) = open(cx, &root);
+    let app = |name: &str| crow_macos::OpenWithApp { name: name.into(), path: format!("/Apps/{name}.app").into() };
+    let apps = crow_macos::OpenWithApps { apps: vec![app("TextEdit"), app("Zed")], has_default: true };
+    cx.read(|cx| crate::effects::recording(cx).expect("recorder").set_open_with_apps(apps, Vec::new()));
+    show_info_on(&view, &mut cx, "down down");
+    assert_eq!(control(&view, &mut cx, "OpenWith"), "TextEdit");
+
+    // Picking an app is for this file, written on it, with Undo.
+    let chosen = || crow_fs::attributes::read_open_with(&notes).expect("read");
+    focus_control(&view, &mut cx, "OpenWith");
+    cx.simulate_keystrokes("enter down enter");
+    settle(&view, &mut cx);
+    assert_eq!(chosen().as_deref(), Some(&b"/Apps/Zed.app"[..]));
+    assert_eq!(history(&cx).first().map(|(label, _)| label.as_str()), Some("Change Open With of “notes.txt”"));
+    cx.simulate_keystrokes("cmd-z");
+    settle(&view, &mut cx);
+    assert_eq!(chosen(), None);
+    cx.simulate_keystrokes("tab");
+    assert_eq!(focused_control(&view, &mut cx).as_deref(), Some("ChangeAll"));
+
+    let changes = |cx: &mut VisualTestContext| {
+        let calls = cx.read(|cx| crate::effects::recording(cx).expect("recorder").calls());
+        calls.into_iter().filter(|call| matches!(call, Call::SetDefaultApp(..))).collect::<Vec<_>>()
+    };
+    cx.simulate_keystrokes("space");
+    cx.run_until_parked();
+    assert!(view.read_with(&cx, |w, _| matches!(
+        &w.sheet,
+        Some(Sheet::ChangeAll { app, extension, .. })
+            if crate::info_pane::change_all_question(&app.name, extension) == "Use “TextEdit” for all .txt documents?"
+    )));
+    assert_eq!(changes(&mut cx), [], "nothing before the answer");
+    cx.simulate_keystrokes("escape");
+    settle(&view, &mut cx);
+    assert!(view.read_with(&cx, |w, _| w.sheet.is_none()));
+    assert_eq!(changes(&mut cx), []);
+
+    focus_control(&view, &mut cx, "ChangeAll");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("tab tab space");
+    settle(&view, &mut cx);
+    assert_eq!(changes(&mut cx), [Call::SetDefaultApp("/Apps/TextEdit.app".into(), notes.clone())]);
+}
+
+#[gpui::test]
+fn info_keeps_a_links_permissions_read_only(cx: &mut TestAppContext) {
+    let root = fixture("info-link");
+    std::os::unix::fs::symlink(root.join("notes.txt"), root.join("zz-link")).expect("symlink");
+    let (view, mut cx) = open(cx, &root);
+    show_info_on(&view, &mut cx, "down down down down");
+    assert_eq!(selected_names(&view, &cx), ["zz-link"]);
+    for name in ["Owner", "Locked", "HideExtension", "OpenWith"] {
+        assert_eq!(control(&view, &mut cx, name), "-", "{name}");
+    }
+    assert!(cx.debug_bounds("info-locked").is_none());
+}
+
+#[gpui::test]
+fn a_control_keeps_describing_the_sidebar_folder_and_hiding_the_column_returns_the_keys(cx: &mut TestAppContext) {
+    let root = fixture("info-hide");
+    let notes = root.join("notes.txt");
+    let (view, mut cx) = open(cx, &root);
+    show_info_on(&view, &mut cx, "down down");
+    focus_control(&view, &mut cx, "Locked");
+    cx.simulate_keystrokes("cmd-shift-p");
+    settle(&view, &mut cx);
+    assert!(view.read_with(&cx, |w, cx| !w.info.read(cx).visible()));
+    cx.simulate_keystrokes("up");
+    assert_eq!(selected_names(&view, &cx), ["beta"], "the list has the keys");
+    assert!(!crow_fs::attributes::attributes(&notes).expect("attributes").locked);
+    let found = violations(&view, &mut cx);
+    assert!(found.is_empty(), "{found:?}");
+}
+
+#[gpui::test]
+fn command_i_again_gives_the_keys_to_the_first_info_control(cx: &mut TestAppContext) {
+    let root = fixture("info-again");
+    let (view, mut cx) = open(cx, &root);
+    show_info_on(&view, &mut cx, "down down");
+    assert_eq!(focused_control(&view, &mut cx), None, "showing Info leaves the keys on the list");
+    cx.simulate_keystrokes("cmd-i");
+    settle(&view, &mut cx);
+    assert_eq!(focused_control(&view, &mut cx).as_deref(), Some("Owner"));
+    cx.simulate_keystrokes("tab cmd-i");
+    settle(&view, &mut cx);
+    assert_eq!(focused_control(&view, &mut cx).as_deref(), Some("Owner"), "back to the first");
+    let found = violations(&view, &mut cx);
+    assert!(found.is_empty(), "{found:?}");
+    cx.simulate_keystrokes("escape up");
+    cx.run_until_parked();
+    assert_eq!(focused_control(&view, &mut cx), None);
+    assert_eq!(selected_names(&view, &cx), ["beta"], "the list has the keys again");
+}
+
+#[gpui::test]
+fn a_folders_write_only_is_finders_drop_box(cx: &mut TestAppContext) {
+    let root = fixture("info-drop-box");
+    set_mode(&root.join("beta"), 0o730);
+    let (view, mut cx) = open(cx, &root);
+    show_info_on(&view, &mut cx, "down");
+    assert_eq!(selected_names(&view, &cx), ["beta"]);
+    assert_eq!(control(&view, &mut cx, "Group"), "Write only (Drop Box)");
+    assert_eq!(control(&view, &mut cx, "Everyone"), "No Access");
+}
+
+#[gpui::test]
+fn someone_elses_item_turns_the_owner_only_controls_off(cx: &mut TestAppContext) {
+    let root = fixture("info-not-owned");
+    let (view, mut cx) = open(cx, &root);
+    let text_edit = crow_macos::OpenWithApp { name: "TextEdit".into(), path: "/Apps/TextEdit.app".into() };
+    let apps = crow_macos::OpenWithApps { apps: vec![text_edit], has_default: true };
+    cx.read(|cx| crate::effects::recording(cx).expect("recorder").set_open_with_apps(apps, Vec::new()));
+    show_info_on(&view, &mut cx, "down down");
+    assert_eq!(selected_names(&view, &cx), ["notes.txt"]);
+    let info = view.read_with(&cx, |w, _| w.info.clone());
+    info.update(&mut cx, |info, cx| info.pretend_not_owned(cx));
+    cx.run_until_parked();
+    for name in ["Owner", "Group", "Everyone", "Locked"] {
+        assert_eq!(control(&view, &mut cx, name), "-", "{name} is off");
+        let reason = view.read_with(&cx, |w, cx| w.info.read(cx).control_reason(name));
+        assert_eq!(reason, Some("You don't own this item"), "VoiceOver says why");
+    }
+    let reason = view.read_with(&cx, |w, cx| w.info.read(cx).control_reason("HideExtension"));
+    assert_eq!(reason, None, "an attribute write needs write access, not ownership");
+
+    // ⌘I again lands on the first control still on; Tab goes round those only.
+    cx.simulate_keystrokes("cmd-i");
+    settle(&view, &mut cx);
+    assert_eq!(focused_control(&view, &mut cx).as_deref(), Some("HideExtension"));
+    cx.simulate_keystrokes("tab");
+    assert_eq!(focused_control(&view, &mut cx).as_deref(), Some("OpenWith"));
+    cx.simulate_keystrokes("tab");
+    assert_eq!(focused_control(&view, &mut cx).as_deref(), Some("ChangeAll"));
+    cx.simulate_keystrokes("tab");
+    assert_eq!(focused_control(&view, &mut cx).as_deref(), Some("HideExtension"), "the owner's controls are skipped");
+    cx.simulate_keystrokes("shift-tab");
+    assert_eq!(focused_control(&view, &mut cx).as_deref(), Some("ChangeAll"));
+    let found = violations(&view, &mut cx);
+    assert!(found.is_empty(), "{found:?}");
+}
+
+#[gpui::test]
+fn moving_a_locked_item_to_the_trash_asks_once(cx: &mut TestAppContext) {
+    let root = fixture("trash-locked");
+    let notes = root.join("notes.txt");
+    let locked = |path: &Path| crow_fs::attributes::is_locked(path);
+    crow_fs::attributes::write(&notes, crow_fs::attributes::Value::Locked(true)).expect("lock");
+    let (view, mut cx) = open_with_trash(cx, &root);
+    settle(&view, &mut cx);
+    let row = row_center(&mut cx, "row-notes.txt");
+    cx.simulate_click(row, Default::default());
+    assert_eq!(selected_names(&view, &cx), ["notes.txt"]);
+    let question = |cx: &VisualTestContext| {
+        view.read_with(cx, |w, _| match &w.sheet {
+            Some(Sheet::TrashLocked { locked, .. }) => Some(locked.len()),
+            _ => None,
+        })
+    };
+
+    cx.simulate_keystrokes("cmd-backspace");
+    settle(&view, &mut cx);
+    assert_eq!(question(&cx), Some(1));
+    cx.simulate_keystrokes("escape");
+    settle(&view, &mut cx);
+    assert_eq!(question(&cx), None);
+    assert!(notes.exists() && history(&cx).is_empty(), "Cancel moves nothing and logs nothing");
+
+    cx.simulate_keystrokes("cmd-backspace");
+    settle(&view, &mut cx);
+    cx.simulate_keystrokes("enter");
+    settle(&view, &mut cx);
+    assert!(!notes.exists());
+    let trashed: Vec<PathBuf> =
+        std::fs::read_dir(root.join(".Trash")).expect("the Trash").map(|e| e.expect("an entry").path()).collect();
+    assert!(matches!(&trashed[..], [one] if locked(one)), "still locked in the Trash: {trashed:?}");
+    cx.simulate_keystrokes("cmd-z");
+    settle(&view, &mut cx);
+    assert!(notes.exists() && locked(&notes));
+    crow_fs::attributes::write(&notes, crow_fs::attributes::Value::Locked(false)).expect("unlock");
+}
+
+#[gpui::test]
+fn deleting_for_good_names_the_locked_items_and_takes_them_too(cx: &mut TestAppContext) {
+    let root = fixture("delete-locked");
+    let inner = root.join("beta/inner.txt");
+    std::fs::write(&inner, "i").expect("write");
+    crow_fs::attributes::write(&inner, crow_fs::attributes::Value::Locked(true)).expect("lock");
+    let (view, mut cx) = open(cx, &root);
+    settle(&view, &mut cx);
+    let row = row_center(&mut cx, "row-beta");
+    cx.simulate_click(row, Default::default());
+    let named = |cx: &VisualTestContext| {
+        view.read_with(cx, |w, _| match &w.sheet {
+            Some(Sheet::ConfirmDelete { locked, .. }) => locked.clone(),
+            _ => None,
+        })
+    };
+    cx.simulate_keystrokes("cmd-alt-backspace");
+    settle(&view, &mut cx);
+    assert_eq!(named(&cx), Some(vec![inner.clone()]), "found inside the folder");
+    cx.simulate_keystrokes("escape");
+    settle(&view, &mut cx);
+    assert!(inner.exists() && crow_fs::attributes::is_locked(&inner), "Cancel touches nothing");
+
+    // A Return typed before the locked items are named deletes nothing.
+    cx.simulate_keystrokes("cmd-alt-backspace enter");
+    settle(&view, &mut cx);
+    assert!(inner.exists() && named(&cx).is_some(), "still asking");
+    cx.simulate_keystrokes("escape");
+    settle(&view, &mut cx);
+
+    cx.simulate_keystrokes("cmd-alt-backspace");
+    settle(&view, &mut cx);
+    cx.simulate_keystrokes("enter");
+    settle(&view, &mut cx);
+    assert!(!root.join("beta").exists());
+}
+
+#[gpui::test]
+fn empty_trash_names_the_locked_items_and_empties_them(cx: &mut TestAppContext) {
+    let root = fixture("empty-locked");
+    let (view, mut cx) = open_with_trash(cx, &root);
+    let kept = root.join(".Trash/kept.txt");
+    std::fs::write(&kept, "k").expect("write");
+    crow_fs::attributes::write(&kept, crow_fs::attributes::Value::Locked(true)).expect("lock");
+    settle(&view, &mut cx);
+    cx.simulate_keystrokes("cmd-shift-backspace");
+    settle(&view, &mut cx);
+    let named = view.read_with(&cx, |w, _| match &w.sheet {
+        Some(Sheet::ConfirmEmptyTrash { locked, .. }) => locked.clone(),
+        _ => None,
+    });
+    assert_eq!(named, Some(vec![kept.clone()]));
+
+    // Until the walk has named them, Return empties nothing.
+    view.update_in(&mut cx, |this, window, cx| {
+        if let Some(Sheet::ConfirmEmptyTrash { locked, .. }) = &mut this.sheet {
+            *locked = None;
+        }
+        this.confirm_sheet(window, cx);
+        assert!(matches!(this.sheet, Some(Sheet::ConfirmEmptyTrash { .. })), "still asking");
+    });
+    settle(&view, &mut cx);
+    assert!(kept.exists());
+    view.update_in(&mut cx, |this, _, cx| {
+        if let Some(Sheet::ConfirmEmptyTrash { locked, .. }) = &mut this.sheet {
+            *locked = Some(vec![kept.clone()]);
+        }
+        cx.notify();
+    });
+    cx.simulate_keystrokes("enter");
+    settle(&view, &mut cx);
+    assert!(!kept.exists());
+}
+
+#[gpui::test]
+fn renaming_a_locked_item_says_it_is_locked(cx: &mut TestAppContext) {
+    let root = fixture("rename-locked");
+    let notes = root.join("notes.txt");
+    crow_fs::attributes::write(&notes, crow_fs::attributes::Value::Locked(true)).expect("lock");
+    let (view, mut cx) = open(cx, &root);
+    settle(&view, &mut cx);
+    cx.simulate_keystrokes("down down enter");
+    cx.run_until_parked();
+    cx.simulate_input("other");
+    cx.simulate_keystrokes("enter");
+    settle(&view, &mut cx);
+    assert!(notes.exists());
+    assert_eq!(status_message(&cx).map(|(text, _)| text).as_deref(), Some("“notes.txt” is locked"));
+    crow_fs::attributes::write(&notes, crow_fs::attributes::Value::Locked(false)).expect("unlock");
 }
 
 // ----- M12 B1: the Trash as a place, Put Back -----

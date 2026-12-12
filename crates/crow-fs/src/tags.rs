@@ -164,6 +164,21 @@ fn label_of(info: &[u8]) -> u8 {
     ((u16::from_be_bytes([info[8], info[9]]) & COLOR_MASK) >> 1) as u8
 }
 
+/// The item's 32 bytes of FinderInfo, if it has any.
+pub(crate) fn finder_info(path: &Path) -> io::Result<Option<[u8; 32]>> {
+    Ok(get_xattr(path, FINDER_INFO_XATTR)?.map(|bytes| {
+        let mut info = [0; 32];
+        let len = bytes.len().min(32);
+        info[..len].copy_from_slice(&bytes[..len]);
+        info
+    }))
+}
+
+/// Write the item's FinderInfo; macOS drops one that is all zeros.
+pub(crate) fn set_finder_info(path: &Path, info: [u8; 32]) -> io::Result<()> {
+    if info == [0; 32] { remove_xattr(path, FINDER_INFO_XATTR) } else { set_xattr(path, FINDER_INFO_XATTR, &info) }
+}
+
 /// `before` with `remove` taken out and `add` appended, compared by [`normalize`].
 /// Existing tags keep their spelling, colour and order; an added tag already
 /// there is left as it is.
@@ -349,7 +364,7 @@ fn c_strings(path: &Path, name: &str) -> io::Result<(std::ffi::CString, std::ffi
 }
 
 #[cfg(target_os = "macos")]
-fn get_xattr(path: &Path, name: &str) -> io::Result<Option<Vec<u8>>> {
+pub(crate) fn get_xattr(path: &Path, name: &str) -> io::Result<Option<Vec<u8>>> {
     let (c_path, c_name) = c_strings(path, name)?;
     loop {
         // SAFETY: valid C strings; a null buffer asks for the size.
@@ -387,7 +402,7 @@ fn get_xattr(path: &Path, name: &str) -> io::Result<Option<Vec<u8>>> {
 }
 
 #[cfg(target_os = "macos")]
-fn set_xattr(path: &Path, name: &str, value: &[u8]) -> io::Result<()> {
+pub(crate) fn set_xattr(path: &Path, name: &str, value: &[u8]) -> io::Result<()> {
     let (c_path, c_name) = c_strings(path, name)?;
     // SAFETY: valid C strings and a buffer of `value.len()` bytes.
     let result = unsafe {
@@ -397,7 +412,7 @@ fn set_xattr(path: &Path, name: &str, value: &[u8]) -> io::Result<()> {
 }
 
 #[cfg(target_os = "macos")]
-fn remove_xattr(path: &Path, name: &str) -> io::Result<()> {
+pub(crate) fn remove_xattr(path: &Path, name: &str) -> io::Result<()> {
     let (c_path, c_name) = c_strings(path, name)?;
     // SAFETY: valid C strings.
     let result = unsafe { libc::removexattr(c_path.as_ptr(), c_name.as_ptr(), libc::XATTR_NOFOLLOW) };
@@ -410,17 +425,17 @@ fn remove_xattr(path: &Path, name: &str) -> io::Result<()> {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn get_xattr(_: &Path, _: &str) -> io::Result<Option<Vec<u8>>> {
+pub(crate) fn get_xattr(_: &Path, _: &str) -> io::Result<Option<Vec<u8>>> {
     Ok(None)
 }
 
 #[cfg(not(target_os = "macos"))]
-fn set_xattr(_: &Path, _: &str, _: &[u8]) -> io::Result<()> {
+pub(crate) fn set_xattr(_: &Path, _: &str, _: &[u8]) -> io::Result<()> {
     Err(io::Error::new(io::ErrorKind::Unsupported, "Finder tags need macOS"))
 }
 
 #[cfg(not(target_os = "macos"))]
-fn remove_xattr(_: &Path, _: &str) -> io::Result<()> {
+pub(crate) fn remove_xattr(_: &Path, _: &str) -> io::Result<()> {
     Ok(())
 }
 

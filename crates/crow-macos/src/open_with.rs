@@ -6,10 +6,16 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc;
 
+use block2::RcBlock;
 use objc2::rc::{Retained, autoreleasepool};
+use objc2::runtime::AnyObject;
 use objc2_app_kit::{NSWorkspace, NSWorkspaceOpenConfiguration};
-use objc2_foundation::{NSArray, NSURL};
+use objc2_foundation::{
+    NSArray, NSBundle, NSDictionary, NSError, NSNumber, NSPropertyListFormat, NSPropertyListSerialization, NSString,
+    NSURL, ns_string,
+};
 
 use crate::{localized_display_name_at, ns_url};
 
@@ -125,6 +131,55 @@ pub fn open_with_app(paths: &[PathBuf], app: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// What Finder stores on a file to open it in `app` (the
+/// `com.apple.LaunchServices.OpenWith` attribute). Reads the app's bundle: call
+/// it off the main thread.
+pub fn open_with_value(app: &Path) -> Result<Vec<u8>, String> {
+    let missing = || format!("“{}” can't be used to open files", app_name(app));
+    autoreleasepool(|_| {
+        let identifier = NSBundle::bundleWithURL(&ns_url(app)).and_then(|bundle| bundle.bundleIdentifier());
+        let identifier = identifier.ok_or_else(missing)?;
+        let path = NSString::from_str(app.to_str().ok_or_else(missing)?);
+        let version = NSNumber::new_i32(0);
+        let keys = [ns_string!("version"), ns_string!("path"), ns_string!("bundleidentifier")];
+        let values: [&AnyObject; 3] = [&version, &path, &identifier];
+        let plist = NSDictionary::from_slices(&keys, &values);
+        // SAFETY: a dictionary of strings and a number is a property list.
+        let data = unsafe {
+            NSPropertyListSerialization::dataWithPropertyList_format_options_error(
+                &plist,
+                NSPropertyListFormat::BinaryFormat_v1_0,
+                0,
+            )
+        };
+        data.map(|data| data.to_vec()).map_err(|_| missing())
+    })
+}
+
+/// Make `app` open every file of `like`'s type, as Get Info's Change All does. The
+/// system asks the user first for some types, so this waits for its answer: call it
+/// off the main thread.
+pub fn set_default_app(app: &Path, like: &Path) -> Result<(), String> {
+    let (sender, answer) = mpsc::channel();
+    autoreleasepool(|_| {
+        let handler = RcBlock::new(move |error: *mut NSError| {
+            // SAFETY: AppKit passes a valid error or null.
+            let error = unsafe { error.as_ref() }.map(|error| error.localizedDescription().to_string());
+            sender.send(error).ok();
+        });
+        NSWorkspace::sharedWorkspace().setDefaultApplicationAtURL_toOpenContentTypeOfFileAtURL_completionHandler(
+            &ns_url(app),
+            &ns_url(like),
+            Some(&handler),
+        );
+    });
+    match answer.recv() {
+        Ok(None) => Ok(()),
+        Ok(Some(error)) => Err(error),
+        Err(_) => Err("macOS didn't answer".to_owned()),
+    }
+}
+
 fn url_path(url: &NSURL) -> Option<PathBuf> {
     url.path().map(|path| PathBuf::from(path.to_string()))
 }
@@ -132,6 +187,17 @@ fn url_path(url: &NSURL) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_apps_open_with_value_is_finders_dictionary() {
+        let value = open_with_value(Path::new("/System/Applications/TextEdit.app")).expect("TextEdit");
+        let has = |text: &str| value.windows(text.len()).any(|window| window == text.as_bytes());
+        assert!(value.starts_with(b"bplist00"));
+        for part in ["version", "bundleidentifier", "com.apple.TextEdit", "/System/Applications/TextEdit.app"] {
+            assert!(has(part), "{part}");
+        }
+        assert!(open_with_value(Path::new("/no/such.app")).is_err());
+    }
 
     fn app(name: &str, path: &str) -> (String, PathBuf) {
         (name.to_owned(), PathBuf::from(path))
