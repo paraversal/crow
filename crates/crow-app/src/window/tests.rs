@@ -24294,6 +24294,26 @@ fn cmd_backspace_trashes_elsewhere_and_puts_back_in_the_trash_and_undo_trashes_a
     assert!(!action_available(&crate::actions::NewFile, &mut cx));
     assert!(!action_available(&crate::actions::PasteFiles, &mut cx));
     assert!(!action_available(&crate::actions::MoveToTrash, &mut cx));
+    // Trash right-click menu shows ⌘⌫ on Put Back even though the static File menu cannot.
+    let state = pane(&view, &cx).read_with(&cx, |pane, cx| pane.menu_state(cx));
+    let put_back_shortcut = cx.read(|cx| {
+        crate::context_menu::entries(
+            crate::context_menu::MenuKind::TrashItems,
+            state,
+            crate::keys::KeyScope::List,
+            &[],
+            cx,
+        )
+        .into_iter()
+        .find_map(|entry| match entry {
+            crow_macos::ContextMenuEntry::Item { title, shortcut, .. } if title == "Put Back" => shortcut,
+            _ => None,
+        })
+    });
+    assert_eq!(
+        put_back_shortcut,
+        Some(crow_macos::MenuShortcut { key: "backspace".into(), cmd: true, shift: false, alt: false, ctrl: false })
+    );
 
     cx.simulate_keystrokes("cmd-backspace");
     settle(&view, &mut cx);
@@ -24403,6 +24423,7 @@ fn cmd_shift_f_opens_recents_newest_opened_first_and_the_sidebar_row_does_too(cx
     assert!(cx.debug_bounds("search-row-0").is_some(), "Recents renders its rows");
     assert!(cx.debug_bounds("search-footer").is_some(), "Recents renders its footer");
     assert!(cx.debug_bounds("search-save").is_none(), "Recents is built-in and cannot be saved");
+    assert!(cx.debug_bounds("search-scope-bar").is_none(), "Recents hides the scope bar");
     assert_eq!(
         session.read_with(&cx, |search, _| search.result_paths()),
         [root.join("new.txt"), root.join("mid.txt"), root.join("old.txt")],

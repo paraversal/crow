@@ -4370,7 +4370,7 @@ impl Render for SearchView {
             .flex_col()
             .bg(color(theme.role("bg")))
             .text_color(color(theme.role("fg")))
-            .child(self.render_scope_bar(cx))
+            .when(!self.recents, |view| view.child(self.render_scope_bar(cx)))
             .child(self.render_body(cx))
             .when(!idle, |view| view.children(self.render_skipped(cx)).child(self.render_footer(cx)))
     }

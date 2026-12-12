@@ -15,6 +15,8 @@ use crate::ui::Ui;
 pub enum KeyScope {
     Window,
     List,
+    /// List view inside the Trash (`FileList && Trash`, where ⌘⌫ is Put Back).
+    Trash,
     Columns,
     ListFiltered,
     ColumnsFiltered,
@@ -42,6 +44,7 @@ pub fn context_stack(scope: KeyScope, layer: KeymapLayer) -> Vec<KeyContext> {
     match scope {
         KeyScope::Window => vec![context("Crow")],
         KeyScope::List => vec![context("Crow"), context(if vim { "FileList vim" } else { "FileList" })],
+        KeyScope::Trash => vec![context("Crow"), context(if vim { "FileList Trash vim" } else { "FileList Trash" })],
         KeyScope::Columns => {
             vec![context("Crow"), context(if vim { "FileList ColumnView vim" } else { "FileList ColumnView" })]
         }

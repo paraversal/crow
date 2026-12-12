@@ -259,9 +259,10 @@ pub fn entries(
                     CommandId::Compress if !selection.is_empty() => compress_title(selection),
                     _ => title(command).to_owned(),
                 };
+                let key_scope = if *id == CommandId::PutBack { KeyScope::Trash } else { scope };
                 ContextMenuEntry::Item {
                     title,
-                    shortcut: shortcut(command, scope, cx),
+                    shortcut: shortcut(command, key_scope, cx),
                     enabled: enabled(*id, state),
                     checked: *id == CommandId::KeepDownloaded && state.kept,
                 }
