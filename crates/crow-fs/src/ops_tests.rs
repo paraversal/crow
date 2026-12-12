@@ -3889,3 +3889,84 @@ fn a_delete_that_cannot_finish_removes_nothing_and_keeps_the_locks() {
     assert!(locked(&f.path("folder/inner/kept.txt")) && inner.exists());
     unlock_all(&f.path(""));
 }
+
+#[test]
+fn replacing_a_locked_item_says_so_and_keeps_it() {
+    let f = Fixture::new("replace-locked");
+    f.file("src/a.txt", "new");
+    let target = f.file("dest/a.txt", "old");
+    set_lock(&target, true);
+    let request = Request::Copy { paths: paths(vec![f.path("src/a.txt")]), into: f.path("dest") };
+    let out = f.run_with(request, &HashMap::from([(target.clone(), Resolution::Replace)]));
+    assert_eq!(out.error.map(|e| e.to_string()).as_deref(), Some("“a.txt” is locked"));
+    assert!(out.record.steps.is_empty());
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "old");
+    assert!(locked(&target));
+    no_leftovers(&f.path("dest"));
+    unlock_all(&f.path(""));
+}
+
+#[test]
+fn a_locked_copy_replaces_an_item_and_undo_brings_the_old_one_back() {
+    let f = Fixture::new("locked-replaces");
+    let source = f.file("src/a.txt", "new");
+    let target = f.file("dest/a.txt", "old");
+    set_lock(&source, true);
+    let request = Request::Copy { paths: paths(vec![source]), into: f.path("dest") };
+    let out = f.run_with(request, &HashMap::from([(target.clone(), Resolution::Replace)]));
+    ok(&out);
+    assert!(std::fs::read_to_string(&target).unwrap() == "new" && locked(&target));
+    no_leftovers(&f.path("dest"));
+    let redo = undo(&out.record, &f.trash).expect("undo");
+    assert!(std::fs::read_to_string(&target).unwrap() == "old" && !locked(&target));
+    undo(&redo, &f.trash).expect("redo");
+    assert!(std::fs::read_to_string(&target).unwrap() == "new" && locked(&target));
+    unlock_all(&f.path(""));
+}
+
+#[test]
+fn apply_to_enclosed_items_goes_on_past_a_locked_item() {
+    use crate::attributes::Change;
+    let f = Fixture::new("enclosed-locked");
+    let top = f.dir("top");
+    let [a, b, c] = ["top/a.txt", "top/b.txt", "top/c.txt"].map(|name| f.file(name, "x"));
+    for path in [&a, &b, &c] {
+        chmod(path, 0o644);
+    }
+    chmod(&top, 0o700);
+    set_lock(&b, true);
+    let out = f.run(set_metadata(vec![top], Change::Enclosed));
+    assert_eq!(out.error.map(|e| e.to_string()).as_deref(), Some("“b.txt” is locked"));
+    assert_eq!((mode_of(&a), mode_of(&b), mode_of(&c)), (0o600, 0o644, 0o600));
+    assert_eq!(out.record.steps.len(), 2);
+    undo(&out.record, &f.trash).expect("undo");
+    assert_eq!((mode_of(&a), mode_of(&c)), (0o644, 0o644));
+    unlock_all(&f.path(""));
+}
+
+#[test]
+fn a_cancelled_apply_to_enclosed_items_undoes_what_it_changed() {
+    use crate::attributes::Change;
+    let f = Fixture::new("enclosed-cancel");
+    let top = f.dir("top");
+    let files: Vec<PathBuf> = (0..20).map(|i| f.file(&format!("top/f{i:02}.txt"), "x")).collect();
+    for file in &files {
+        chmod(file, 0o644);
+    }
+    chmod(&top, 0o700);
+    let planned = plan(set_metadata(vec![top], Change::Enclosed)).unwrap();
+    let cancel = AtomicBool::new(false);
+    let mut reported = 0;
+    let out = execute(&planned, &HashMap::new(), &f.trash, &cancel, &mut |_| {
+        reported += 1;
+        if reported == 5 {
+            cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+    assert!(out.cancelled);
+    let changed = files.iter().filter(|file| mode_of(file) == 0o600).count();
+    assert!(changed > 0 && changed < files.len(), "stopped partway: {changed}");
+    assert_eq!(out.record.steps.len(), changed, "every change is recorded");
+    undo(&out.record, &f.trash).expect("undo");
+    assert!(files.iter().all(|file| mode_of(file) == 0o644));
+}
