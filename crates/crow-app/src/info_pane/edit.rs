@@ -29,8 +29,8 @@ use crate::effects::Effects;
 use crate::style::{color, cursor_ring, display_text};
 use crate::ui::Ui;
 
-/// Room for the longest choice in the narrowest column.
-const POPUP_WIDTH: f32 = 118.0;
+/// Room for the longest choice, "Write only (Drop Box)".
+const POPUP_WIDTH: f32 = 170.0;
 
 /// A value across the selection.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -66,6 +66,13 @@ pub struct Editable {
     apps_only: bool,
     /// Every item is a folder that is not a package.
     folders: bool,
+    /// Every item is a folder or package: "Write only" is Finder's Drop Box.
+    directories: bool,
+    /// The user owns every item. Only an item's owner may change its permissions
+    /// or its lock (chmod(2), chflags(2)); Finder asks an administrator instead,
+    /// Crow doesn't, so those controls are off. Hide extension and Open with are
+    /// attribute writes, which need write access rather than ownership.
+    owned: bool,
     /// Every item is a document: a file, or a package other than an app.
     documents: bool,
     /// The documents' common extension, lowercased: what Change All is about.
@@ -80,7 +87,8 @@ pub struct Editable {
 /// the disk: the Info tab's background loader.
 pub(super) fn read(paths: &[PathBuf], count: usize) -> Option<Editable> {
     if count > TAG_SCAN_CAP {
-        return Some(Editable { truncated: true, ..Editable::default() });
+        // Not read, so not known to be someone else's: a refusal names the item.
+        return Some(Editable { truncated: true, owned: true, ..Editable::default() });
     }
     let mut items = Vec::new();
     for path in paths {
@@ -119,6 +127,8 @@ pub(super) fn read(paths: &[PathBuf], count: usize) -> Option<Editable> {
         locked: Shared::of(items.iter().map(|i| i.1.locked)),
         apps_only,
         folders: items.iter().all(|i| i.1.folder && !i.3),
+        directories: items.iter().all(|i| i.1.folder),
+        owned: items.iter().all(|i| i.1.owned),
         documents,
         extension,
         open_with: None,
@@ -210,13 +220,20 @@ impl Controls {
     }
 }
 
-fn access_name(access: Access) -> &'static str {
+/// Finder's names for the four choices; on a folder, Write only is a Drop Box.
+fn access_name(access: Access, directories: bool) -> &'static str {
     match access {
         Access::ReadWrite => "Read & Write",
-        Access::ReadOnly => "Read Only",
-        Access::WriteOnly => "Write Only",
+        Access::ReadOnly => "Read only",
+        Access::WriteOnly if directories => "Write only (Drop Box)",
+        Access::WriteOnly => "Write only",
         Access::NoAccess => "No Access",
     }
+}
+
+/// Why the owner-only controls are off, for VoiceOver (nothing is drawn for it).
+fn not_owned_reason(count: usize) -> &'static str {
+    if count == 1 { "You don't own this item" } else { "You don't own all of these items" }
 }
 
 impl InfoPane {
@@ -297,6 +314,23 @@ impl InfoPane {
         }
     }
 
+    /// The VoiceOver description of a control, if it has one.
+    #[cfg(test)]
+    pub(crate) fn control_reason(&self, name: &str) -> Option<&'static str> {
+        let control = Control::ALL.into_iter().find(|c| format!("{c:?}") == name).expect("a control's name");
+        self.off_reason(control)
+    }
+
+    /// The items shown read as someone else's, as a file owned by root does: the
+    /// tests can't make one.
+    #[cfg(test)]
+    pub(crate) fn pretend_not_owned(&mut self, cx: &mut Context<Self>) {
+        if let Some(editable) = self.loaded.as_mut().and_then(|loaded| loaded.editable.as_mut()) {
+            editable.owned = false;
+        }
+        cx.notify();
+    }
+
     #[cfg(test)]
     pub(crate) fn popup_cursor(&self) -> Option<usize> {
         self.controls.open.map(|(_, cursor)| cursor)
@@ -321,13 +355,20 @@ impl InfoPane {
         Control::ALL
             .into_iter()
             .filter(|control| match control {
-                Control::Owner | Control::Group | Control::Everyone | Control::Locked => true,
-                Control::Enclosed => editable.folders,
+                Control::Owner | Control::Group | Control::Everyone | Control::Locked => editable.owned,
+                Control::Enclosed => editable.folders && editable.owned,
                 Control::HideExtension => editable.truncated || !editable.hideable.is_empty(),
                 Control::OpenWith => editable.open_with.as_ref().is_some_and(|apps| !apps.apps.is_empty()),
                 Control::ChangeAll => editable.extension.is_some() && self.current_app().is_some(),
             })
             .collect()
+    }
+
+    /// Why `control` is off, when it is off because the items aren't the user's.
+    fn off_reason(&self, control: Control) -> Option<&'static str> {
+        let editable = self.editable().filter(|editable| !editable.owned)?;
+        matches!(control, Control::Owner | Control::Group | Control::Everyone | Control::Enclosed | Control::Locked)
+            .then(|| not_owned_reason(editable.paths.len()))
     }
 
     /// The app Open with shows: the one these files open in, when they agree.
@@ -345,7 +386,8 @@ impl InfoPane {
                     Shared::All(Some(access)) => Access::ALL.iter().position(|a| *a == access),
                     _ => None,
                 });
-                (Access::ALL.map(access_name).map(str::to_owned).to_vec(), current)
+                let directories = editable.is_some_and(|e| e.directories);
+                (Access::ALL.map(|access| access_name(access, directories).to_owned()).to_vec(), current)
             }
             None => {
                 let apps = editable.and_then(|e| e.open_with.as_ref()).map_or(&[][..], |apps| &apps.apps);
@@ -362,7 +404,7 @@ impl InfoPane {
         };
         match control.who() {
             Some(who) => match editable.access[who as usize] {
-                Shared::All(Some(access)) => access_name(access).to_owned(),
+                Shared::All(Some(access)) => access_name(access, editable.directories).to_owned(),
                 Shared::All(None) => "Custom".to_owned(),
                 Shared::Mixed => "—".to_owned(),
             },
@@ -640,7 +682,7 @@ impl InfoPane {
             pane.update(cx, |this, cx| this.pick(control, index, cx));
         });
         controls::dropdown_control(
-            &ControlMeta { id, label, description: None, enabled },
+            &ControlMeta { id, label, description: self.off_reason(control).map(Into::into), enabled },
             &self.options(control).0,
             self.value(control),
             POPUP_WIDTH,
@@ -671,6 +713,7 @@ impl InfoPane {
             self.style(control, theme, window, cx),
             Rc::new(move |_, cx| pane.update(cx, |this, cx| this.click(control, cx))),
         )
+        .when_some(self.off_reason(control), |button, reason| button.aria_description(reason))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -701,6 +744,7 @@ impl InfoPane {
             .aria_label(label)
             .aria_toggled(toggled)
             .aria_disabled(!enabled)
+            .when_some(self.off_reason(control), |row, reason| row.aria_description(reason))
             .track_focus(focus)
             .flex()
             .items_center()
@@ -783,6 +827,12 @@ mod tests {
         let mixed = read(&[a.clone(), app.clone()], 2).unwrap();
         assert!(!mixed.documents && mixed.extension.is_none());
         assert_eq!(mixed.hideable, std::slice::from_ref(&a), "an app's extension is the system's to hide");
+
+        assert!(files.owned && !files.directories);
+        // Root's file: the owner-only controls go off for the whole selection.
+        let theirs = read(&[a.clone(), PathBuf::from("/private/etc/hosts")], 2).unwrap();
+        assert!(!theirs.owned);
+        assert!(read(&[dir.path().to_path_buf(), app.clone()], 2).unwrap().directories);
 
         assert_eq!(read(&[link], 1), None, "a link alone has nothing to edit");
         let many = read(&[a], TAG_SCAN_CAP + 1).unwrap();

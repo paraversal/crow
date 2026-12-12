@@ -2553,7 +2553,8 @@ impl SettingsWindow {
         let pick = select_callback(cx, move |this, index, window, cx| this.pick(id, index, window, cx));
         let value = options.get(saved).cloned().unwrap_or_default();
         controls::dropdown_control(
-            &self.meta(id, cx),
+            // Its caption, if any, is drawn in the row: not read twice.
+            &ControlMeta { description: None, ..self.meta(id, cx) },
             options,
             value,
             width,

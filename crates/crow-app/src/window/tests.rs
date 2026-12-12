@@ -24271,8 +24271,8 @@ fn info_permission_popups_work_from_the_keyboard_and_undo(cx: &mut TestAppContex
     show_info_on(&view, &mut cx, "down down");
     assert_eq!(selected_names(&view, &cx), ["notes.txt"]);
     assert_eq!(control(&view, &mut cx, "Owner"), "Read & Write");
-    assert_eq!(control(&view, &mut cx, "Group"), "Read Only");
-    assert_eq!(control(&view, &mut cx, "Everyone"), "Read Only");
+    assert_eq!(control(&view, &mut cx, "Group"), "Read only");
+    assert_eq!(control(&view, &mut cx, "Everyone"), "Read only");
 
     // Tab and ⇧Tab go round the controls; the list and the sidebar stay out of it.
     focus_control(&view, &mut cx, "Owner");
@@ -24299,7 +24299,7 @@ fn info_permission_popups_work_from_the_keyboard_and_undo(cx: &mut TestAppContex
     cx.simulate_keystrokes("cmd-z");
     settle(&view, &mut cx);
     assert_eq!(mode_of(&notes), 0o644);
-    assert_eq!(control(&view, &mut cx, "Group"), "Read Only", "and after Undo");
+    assert_eq!(control(&view, &mut cx, "Group"), "Read only", "and after Undo");
 
     // Esc closes an open popup, then gives the keys back to the list.
     cx.simulate_keystrokes("enter down escape");
@@ -24346,10 +24346,10 @@ fn info_popups_move_with_vim_keys(cx: &mut TestAppContext) {
     focus_control(&view, &mut cx, "Everyone");
     cx.simulate_keystrokes("space j j enter");
     settle(&view, &mut cx);
-    assert_eq!(mode_of(&notes), 0o640, "Read Only, two down is No Access");
+    assert_eq!(mode_of(&notes), 0o640, "Read only, two down is No Access");
     cx.simulate_keystrokes("enter k k k k j h l enter");
     settle(&view, &mut cx);
-    assert_eq!(mode_of(&notes), 0o644, "from the top, one down is Read Only");
+    assert_eq!(mode_of(&notes), 0o644, "from the top, one down is Read only");
     assert_eq!(selected_names(&view, &cx), ["notes.txt"]);
 }
 
@@ -24557,6 +24557,53 @@ fn command_i_again_gives_the_keys_to_the_first_info_control(cx: &mut TestAppCont
     cx.run_until_parked();
     assert_eq!(focused_control(&view, &mut cx), None);
     assert_eq!(selected_names(&view, &cx), ["beta"], "the list has the keys again");
+}
+
+#[gpui::test]
+fn a_folders_write_only_is_finders_drop_box(cx: &mut TestAppContext) {
+    let root = fixture("info-drop-box");
+    set_mode(&root.join("beta"), 0o730);
+    let (view, mut cx) = open(cx, &root);
+    show_info_on(&view, &mut cx, "down");
+    assert_eq!(selected_names(&view, &cx), ["beta"]);
+    assert_eq!(control(&view, &mut cx, "Group"), "Write only (Drop Box)");
+    assert_eq!(control(&view, &mut cx, "Everyone"), "No Access");
+}
+
+#[gpui::test]
+fn someone_elses_item_turns_the_owner_only_controls_off(cx: &mut TestAppContext) {
+    let root = fixture("info-not-owned");
+    let (view, mut cx) = open(cx, &root);
+    let text_edit = crow_macos::OpenWithApp { name: "TextEdit".into(), path: "/Apps/TextEdit.app".into() };
+    let apps = crow_macos::OpenWithApps { apps: vec![text_edit], has_default: true };
+    cx.read(|cx| crate::effects::recording(cx).expect("recorder").set_open_with_apps(apps, Vec::new()));
+    show_info_on(&view, &mut cx, "down down");
+    assert_eq!(selected_names(&view, &cx), ["notes.txt"]);
+    let info = view.read_with(&cx, |w, _| w.info.clone());
+    info.update(&mut cx, |info, cx| info.pretend_not_owned(cx));
+    cx.run_until_parked();
+    for name in ["Owner", "Group", "Everyone", "Locked"] {
+        assert_eq!(control(&view, &mut cx, name), "-", "{name} is off");
+        let reason = view.read_with(&cx, |w, cx| w.info.read(cx).control_reason(name));
+        assert_eq!(reason, Some("You don't own this item"), "VoiceOver says why");
+    }
+    let reason = view.read_with(&cx, |w, cx| w.info.read(cx).control_reason("HideExtension"));
+    assert_eq!(reason, None, "an attribute write needs write access, not ownership");
+
+    // ⌘I again lands on the first control still on; Tab goes round those only.
+    cx.simulate_keystrokes("cmd-i");
+    settle(&view, &mut cx);
+    assert_eq!(focused_control(&view, &mut cx).as_deref(), Some("HideExtension"));
+    cx.simulate_keystrokes("tab");
+    assert_eq!(focused_control(&view, &mut cx).as_deref(), Some("OpenWith"));
+    cx.simulate_keystrokes("tab");
+    assert_eq!(focused_control(&view, &mut cx).as_deref(), Some("ChangeAll"));
+    cx.simulate_keystrokes("tab");
+    assert_eq!(focused_control(&view, &mut cx).as_deref(), Some("HideExtension"), "the owner's controls are skipped");
+    cx.simulate_keystrokes("shift-tab");
+    assert_eq!(focused_control(&view, &mut cx).as_deref(), Some("ChangeAll"));
+    let found = violations(&view, &mut cx);
+    assert!(found.is_empty(), "{found:?}");
 }
 
 #[gpui::test]
