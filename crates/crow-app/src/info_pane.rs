@@ -5,6 +5,9 @@
 //! listing and render at once. Permissions, owner/group and tags load off the
 //! main thread; a result for a previous selection is dropped by generation.
 
+mod edit;
+pub(crate) use edit::change_all_question;
+
 use std::cell::{Cell, RefCell};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
@@ -195,12 +198,28 @@ pub struct LoadedInfo {
     pub bytes_partial: bool,
     /// The path is a symlink: its size and dates come from the target, as Finder shows.
     pub symlink: bool,
+    /// What the controls show and change; `None` when nothing here can be edited.
+    pub editable: Option<edit::Editable>,
 }
 
 pub enum InfoPaneEvent {
     Navigate(PathBuf),
     /// The Tags row: open Tags… for the items shown.
     EditTags,
+    /// A control changed: apply it to `paths`, or to the whole selection when
+    /// there are too many to have been read.
+    Change {
+        paths: Option<Vec<PathBuf>>,
+        change: crow_fs::attributes::Change,
+    },
+    /// Change All…: ask whether every `.extension` file should open in `app`.
+    ChangeAll {
+        app: crow_macos::OpenWithApp,
+        extension: String,
+        like: PathBuf,
+    },
+    /// Esc on a control: the keys go back to the list.
+    LeaveControls,
 }
 
 impl EventEmitter<InfoPaneEvent> for InfoPane {}
@@ -233,6 +252,7 @@ pub struct InfoPane {
     loaded: Option<LoadedInfo>,
     generation: u64,
     loader: Loader,
+    controls: edit::Controls,
     /// This pane's selected-path source in the cloud-status service.
     cloud_source: u64,
     /// This pane's plugin Info binding.
@@ -254,8 +274,16 @@ impl InfoPane {
 
     pub fn new(cx: &mut Context<Self>) -> Self {
         let default = cx.global::<Ui>().settings.show_preview;
-        let pane = Self::with_default(default, Arc::new(real_load), cx);
+        let effects = crate::effects::effects(cx);
+        let loader = move |target: &InfoTarget| {
+            let mut loaded = real_load(target);
+            edit::add_open_with(&mut loaded, effects.as_ref());
+            loaded
+        };
+        let pane = Self::with_default(default, Arc::new(loader), cx);
         observe_sizes(cx);
+        // An operation changed tags or attributes: read them again.
+        cx.observe_global::<InfoRevision>(Self::reload).detach();
         pane
     }
 
@@ -281,6 +309,7 @@ impl InfoPane {
             loaded: None,
             generation: 0,
             loader,
+            controls: edit::Controls::new(cx),
             cloud_source,
             plugin_surface: crate::plugins::new_surface(),
             _cloud_subscription: cloud_subscription,
@@ -523,6 +552,7 @@ impl InfoPane {
             self.target = target;
             self.loaded = None;
             self.generation += 1;
+            self.controls.forget();
             if let Some(service) = cx.try_global::<CloudStatusService>() {
                 let path = match &self.target {
                     Some(InfoTarget::Single { entry, .. }) => std::slice::from_ref(&entry.path),
@@ -542,6 +572,14 @@ impl InfoPane {
         } else if self.target.is_some() {
             self.target = None;
             cx.notify();
+        }
+    }
+
+    /// Read the shown items again, keeping what is drawn until the new read lands.
+    fn reload(&mut self, cx: &mut Context<Self>) {
+        if let Some(target) = self.target.clone() {
+            self.generation += 1;
+            self.start_load(target, cx);
         }
     }
 
@@ -597,7 +635,7 @@ impl InfoPane {
 }
 
 impl Render for InfoPane {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.visible
             && self.tab == InfoTab::Info
             && let Some(InfoTarget::Single { entry, .. }) = self.target.as_ref()
@@ -618,7 +656,7 @@ impl Render for InfoPane {
         }
         let theme = cx.global::<Ui>().theme.clone();
         let home = cx.global::<Ui>().home.clone();
-        self.body(&theme, &home, cx)
+        self.body(&theme, &home, window, cx)
     }
 }
 
@@ -627,18 +665,39 @@ impl InfoPane {
         cx.try_global::<CloudStatusService>().and_then(|service| service.0.read(cx).status(path))
     }
 
-    fn body(&self, theme: &Theme, home: &Path, cx: &mut Context<Self>) -> Div {
+    fn body(&self, theme: &Theme, home: &Path, window: &Window, cx: &mut Context<Self>) -> Div {
         let Some(target) = &self.target else {
             return div().text_color(color(theme.role("fg-muted"))).child("No selection");
         };
         let loaded = self.loaded.as_ref();
-        match target {
+        let body = match target {
             InfoTarget::Single { entry, items } => {
                 let cloud = self.cloud_status(&entry.path, cx);
-                single_body(entry, *items, loaded, cloud, theme, home, self.plugin_surface, cx)
+                single_body(self, entry, *items, loaded, cloud, theme, home, window, cx)
             }
-            InfoTarget::Many(summary) => many_body(summary, loaded, theme, home, cx),
-        }
+            InfoTarget::Many(summary) => many_body(self, summary, loaded, theme, home, window, cx),
+        };
+        self.with_control_keys(body, cx)
+    }
+}
+
+/// Counts the operations that changed what Info shows without changing the
+/// listing (tags, permissions, Locked, Hide extension, the default app).
+#[derive(Default)]
+pub struct InfoRevision(u64);
+
+impl gpui::Global for InfoRevision {}
+
+/// Every Info tab reads its items again.
+pub fn invalidate(cx: &mut App) {
+    cx.default_global::<InfoRevision>().0 += 1;
+}
+
+/// [`invalidate`] when `record` changed tags or attributes.
+pub fn note_changed(record: &crow_fs::ops::Record, cx: &mut App) {
+    use crow_fs::ops::Step;
+    if record.steps.iter().any(|step| matches!(step, Step::Tagged { .. } | Step::MetadataChanged { .. })) {
+        invalidate(cx);
     }
 }
 
@@ -754,6 +813,9 @@ pub fn tab_body(
     cx: &App,
 ) -> gpui::Stateful<Div> {
     let mode = cx.global::<Ui>().feedback.mode;
+    // The Info tab's own handle, so Tab can bring a control into view.
+    let own = (info.read(cx).tab == InfoTab::Info).then(|| info.read(cx).body_scroll());
+    let scroll = scroll.cloned().or(own);
     let motion = info.read(cx).tab_motion;
     let motion = motion.and_then(|motion| motion.progress(mode, crate::clock::now()).map(|t| (motion, t)));
     let body = if let Some((motion, t)) = motion {
@@ -774,19 +836,20 @@ pub fn tab_body(
         .min_h_0()
         .p_4()
         .overflow_y_scroll()
-        .when_some(scroll, |body, scroll| body.track_scroll(scroll))
+        .when_some(scroll.as_ref(), |body, scroll| body.track_scroll(scroll))
         .child(body)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn single_body(
+    pane: &InfoPane,
     entry: &Entry,
     items: Option<usize>,
     loaded: Option<&LoadedInfo>,
     cloud: Option<CloudStatus>,
     theme: &Theme,
     home: &Path,
-    plugin_surface: crate::plugins::SurfaceId,
+    window: &Window,
     cx: &mut Context<InfoPane>,
 ) -> Div {
     let fresh = loaded.and_then(|l| l.entry.as_ref());
@@ -842,25 +905,30 @@ fn single_body(
         body = body.child(field("Added", div().child(format_time(added)), theme));
     }
     body = body.child(field("Tags", tags_value(tags, tags_muted, theme, cx), theme));
-    body = body
-        .child(field("Permissions", div().font_family("Menlo").child(mode), theme))
-        .child(field("Owner", div().child(owner), theme))
-        .child(field("Group", div().child(group), theme));
+    body = body.child(field("Permissions", div().font_family("Menlo").child(mode), theme));
+    // A link's permissions shown here are its target's, so they are not edited.
+    body = if entry.is_symlink {
+        body.child(field("Owner", div().child(owner), theme)).child(field("Group", div().child(group), theme))
+    } else {
+        body.children(pane.control_rows(Some((owner, group)), theme, window, cx))
+    };
     if folder {
         let items = items.map_or_else(|| "—".to_owned(), |n| format!("{n} item{}", if n == 1 { "" } else { "s" }));
         body = body.child(field("Items", div().child(items), theme));
     }
-    for row in crate::plugins::info_rows(cx, plugin_surface).into_iter().take(16) {
+    for row in crate::plugins::info_rows(cx, pane.plugin_surface).into_iter().take(16) {
         body = body.child(field(&row.label, div().child(crate::style::display_text(&row.value).into_owned()), theme));
     }
     body
 }
 
 fn many_body(
+    pane: &InfoPane,
     summary: &SelectionSummary,
     loaded: Option<&LoadedInfo>,
     theme: &Theme,
     home: &Path,
+    window: &Window,
     cx: &mut Context<InfoPane>,
 ) -> Div {
     let count = format!("{} item{}", summary.count, if summary.count == 1 { "" } else { "s" });
@@ -885,6 +953,7 @@ fn many_body(
         .child(field("Size", div().child(size), theme))
         .child(field("Where", where_value, theme))
         .child(field("Tags", tags_value(tags, tags_muted, theme, cx), theme))
+        .children(pane.control_rows(None, theme, window, cx))
 }
 
 /// The Tags value: a button that opens Tags… for the items shown.
@@ -989,6 +1058,7 @@ fn real_load(target: &InfoTarget) -> LoadedInfo {
                 bytes: None,
                 bytes_partial: false,
                 symlink,
+                editable: (!symlink).then(|| edit::read(std::slice::from_ref(path), 1)).flatten(),
             }
         }
         InfoTarget::Many(summary) => {
@@ -1024,6 +1094,7 @@ fn real_load(target: &InfoTarget) -> LoadedInfo {
                 bytes,
                 bytes_partial: summary.bytes.is_none() && scanned < summary.count,
                 symlink: false,
+                editable: edit::read(&summary.tag_paths, summary.count),
             }
         }
     }

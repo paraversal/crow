@@ -6,10 +6,12 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc;
 
+use block2::RcBlock;
 use objc2::rc::{Retained, autoreleasepool};
 use objc2_app_kit::{NSWorkspace, NSWorkspaceOpenConfiguration};
-use objc2_foundation::{NSArray, NSURL};
+use objc2_foundation::{NSArray, NSError, NSURL};
 
 use crate::{localized_display_name_at, ns_url};
 
@@ -123,6 +125,30 @@ pub fn open_with_app(paths: &[PathBuf], app: &Path) -> Result<(), String> {
         );
     });
     Ok(())
+}
+
+/// Make `app` open every file of `like`'s type, as Get Info's Change All does. The
+/// system asks the user first for some types, so this waits for its answer: call it
+/// off the main thread.
+pub fn set_default_app(app: &Path, like: &Path) -> Result<(), String> {
+    let (sender, answer) = mpsc::channel();
+    autoreleasepool(|_| {
+        let handler = RcBlock::new(move |error: *mut NSError| {
+            // SAFETY: AppKit passes a valid error or null.
+            let error = unsafe { error.as_ref() }.map(|error| error.localizedDescription().to_string());
+            sender.send(error).ok();
+        });
+        NSWorkspace::sharedWorkspace().setDefaultApplicationAtURL_toOpenContentTypeOfFileAtURL_completionHandler(
+            &ns_url(app),
+            &ns_url(like),
+            Some(&handler),
+        );
+    });
+    match answer.recv() {
+        Ok(None) => Ok(()),
+        Ok(Some(error)) => Err(error),
+        Err(_) => Err("macOS didn't answer".to_owned()),
+    }
 }
 
 fn url_path(url: &NSURL) -> Option<PathBuf> {

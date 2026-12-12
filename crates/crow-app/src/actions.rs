@@ -109,6 +109,8 @@ actions!(
         MakeSymlink,
         /// The Tags… sheet: add and remove Finder tags on the selection.
         EditTags,
+        InfoFocusNext,
+        InfoFocusPrevious,
         /// ⌘R on an alias or symbolic link: its original, selected in its folder.
         ShowOriginal,
         ShowPackageContents,
@@ -381,6 +383,21 @@ pub fn finder_keymap() -> Vec<KeyBinding> {
         KeyBinding::new("cmd-,", OpenSettings, None),
         KeyBinding::new("tab", SwitchFocus, Some("Crow")),
         KeyBinding::new("cmd-shift-.", ToggleHiddenFiles, Some("Crow")),
+        // The Info tab's controls: deeper than the list and the window, so these
+        // win over Switch Focus, Quick Look, Rename and the arrows.
+        KeyBinding::new("tab", InfoFocusNext, Some("InfoControls")),
+        KeyBinding::new("shift-tab", InfoFocusPrevious, Some("InfoControls")),
+        KeyBinding::new("space", SheetConfirm, Some("InfoControls")),
+        KeyBinding::new("enter", SheetConfirm, Some("InfoControls")),
+        KeyBinding::new("escape", SheetCancel, Some("InfoControls")),
+        KeyBinding::new("up", MoveUp, Some("InfoControls")),
+        KeyBinding::new("down", MoveDown, Some("InfoControls")),
+        KeyBinding::new("left", NoAction {}, Some("InfoControls")),
+        KeyBinding::new("right", NoAction {}, Some("InfoControls")),
+        KeyBinding::new("k", MoveUp, Some("InfoControls && vim")),
+        KeyBinding::new("j", MoveDown, Some("InfoControls && vim")),
+        KeyBinding::new("h", NoAction {}, Some("InfoControls && vim")),
+        KeyBinding::new("l", NoAction {}, Some("InfoControls && vim")),
         KeyBinding::new("cmd-shift-p", TogglePreview, Some("Crow")),
         KeyBinding::new("ctrl-cmd-s", ToggleSidebar, Some("Crow")),
         KeyBinding::new("cmd-i", ShowInfo, Some("Crow")),

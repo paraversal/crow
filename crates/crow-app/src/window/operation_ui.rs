@@ -462,6 +462,41 @@ impl CrowWindow {
         cx.notify();
     }
 
+    pub(super) fn ask_change_all(
+        &mut self,
+        app: crow_macos::OpenWithApp,
+        extension: &str,
+        like: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.overlay_open() {
+            return;
+        }
+        let focus = cx.focus_handle();
+        window.focus(&focus, cx);
+        let buttons = (0..2).map(|_| cx.focus_handle()).collect();
+        self.sheet = Some(Sheet::ChangeAll { app, extension: extension.to_owned(), like, focus, buttons });
+        cx.notify();
+    }
+
+    /// Change All, confirmed: the system may ask too, so it waits off the main thread.
+    fn run_change_all(&mut self, app: PathBuf, like: PathBuf, cx: &mut Context<Self>) {
+        let effects = crate::effects::effects(cx);
+        let change = cx.background_spawn(async move { effects.set_default_app(&app, &like) });
+        cx.spawn(async move |_, cx| {
+            let result = change.await;
+            cx.update(|cx| {
+                if let Err(error) = result {
+                    operations::message(error, true, cx);
+                }
+                crate::info_pane::invalidate(cx);
+                cx.refresh_windows();
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn confirm_sheet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if matches!(self.sheet, Some(Sheet::BatchRename(_))) {
             self.submit_batch_rename(window, cx);
@@ -488,6 +523,12 @@ impl CrowWindow {
                 let (folders, finder) = (folders.clone(), *finder);
                 retire!(self, cx, sheet);
                 self.run_empty_trash(folders, finder, cx);
+            }
+            Some(Sheet::ChangeAll { app, like, .. }) => {
+                let (app, like) = (app.path.clone(), like.clone());
+                retire!(self, cx, sheet);
+                self.run_change_all(app, like, cx);
+                self.focus_center(window, cx);
             }
             Some(Sheet::RecreateFolder { items, .. }) => {
                 let items = items.clone();
@@ -604,6 +645,22 @@ impl CrowWindow {
                         .into_any_element(),
                 )
             }
+            Sheet::ChangeAll { app, extension, buttons, .. } => (
+                crate::info_pane::change_all_question(&app.name, extension),
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        button("sheet-cancel", "Cancel".into(), false, Some(&buttons[0]))
+                            .on_click(cx.listener(|this, _, window, cx| this.close_sheet(window, cx))),
+                    )
+                    .child(
+                        button("sheet-confirm", "Change All".into(), true, Some(&buttons[1]))
+                            .on_click(cx.listener(|this, _, window, cx| this.confirm_sheet(window, cx))),
+                    )
+                    .into_any_element(),
+            ),
             Sheet::ConfirmDelete { paths, buttons, .. } => {
                 let what = match &paths[..] {
                     [one] => {

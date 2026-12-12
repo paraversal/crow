@@ -1090,6 +1090,11 @@ fn finish_job(id: RequestId, outcome: Arc<Outcome>, cx: &mut App) {
     }
     crate::plugins::notify_operation_done(cx);
     crate::row_tags::forget_tagged(&record, cx);
+    // Even with no step: a change that was already so means Info is out of date.
+    if matches!(active.request, ops::Request::SetMetadata { .. }) {
+        crate::info_pane::invalidate(cx);
+    }
+    crate::info_pane::note_changed(&record, cx);
     crate::ui::refresh_volumes(cx);
     start_next(cx);
     cx.refresh_windows();
@@ -1478,6 +1483,7 @@ pub fn undo(index: Option<usize>, cx: &mut App, on_done: impl FnOnce(Vec<PathBuf
                     ops.redo_stack.push((reversed.clone(), index));
                     message(label, false, cx);
                     crate::row_tags::forget_tagged(&reversed, cx);
+                    crate::info_pane::note_changed(&reversed, cx);
                     crate::feedback::play(crow_core::motion::Event::Undo, cx);
                     crate::plugins::notify_operation_done(cx);
                     crate::ui::refresh_volumes(cx);
@@ -1489,6 +1495,7 @@ pub fn undo(index: Option<usize>, cx: &mut App, on_done: impl FnOnce(Vec<PathBuf
                     let renamed = reversed.rename_map();
                     message(text, true, cx);
                     crate::row_tags::forget_tagged(&reversed, cx);
+                    crate::info_pane::note_changed(&reversed, cx);
                     crate::plugins::notify_operation_done(cx);
                     crate::ui::refresh_volumes(cx);
                     on_done(restored, renamed, cx);
@@ -1534,6 +1541,7 @@ pub fn redo(cx: &mut App, on_done: impl FnOnce(Vec<PathBuf>, RenameMap, &mut App
                     redo_into_row(ops, original, Record { label: label.clone(), steps: redone.steps }, false);
                     message(format!("Redo {label}"), false, cx);
                     crate::row_tags::forget_tagged(&touched, cx);
+                    crate::info_pane::note_changed(&touched, cx);
                     crate::feedback::play(crow_core::motion::Event::Undo, cx);
                     crate::plugins::notify_operation_done(cx);
                     crate::ui::refresh_volumes(cx);
@@ -1559,6 +1567,7 @@ pub fn redo(cx: &mut App, on_done: impl FnOnce(Vec<PathBuf>, RenameMap, &mut App
                     ops.redo_stack.push((Arc::new(rest), original));
                     message(text, true, cx);
                     crate::row_tags::forget_tagged(&touched, cx);
+                    crate::info_pane::note_changed(&touched, cx);
                     crate::plugins::notify_operation_done(cx);
                     crate::ui::refresh_volumes(cx);
                     on_done(results, renamed, cx);

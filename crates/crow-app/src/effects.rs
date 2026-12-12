@@ -36,6 +36,9 @@ pub trait Effects: Send + Sync {
     fn installed_apps(&self) -> Vec<OpenWithApp>;
     /// Open `paths` together in `app`.
     fn open_with(&self, paths: &[PathBuf], app: &Path) -> Result<(), String>;
+    /// Get Info's Change All: every file of `like`'s type opens in `app` from now on.
+    /// Waits for the system (which may ask the user): off the main thread.
+    fn set_default_app(&self, app: &Path, like: &Path) -> Result<(), String>;
     /// Share… `paths`: the system's share picker, pointing at `anchor` (window coordinates).
     /// False when it could not open.
     fn share(&self, window: &mut Window, paths: Vec<PathBuf>, anchor: Bounds<Pixels>) -> bool;
@@ -168,6 +171,10 @@ impl Effects for SystemEffects {
 
     fn open_with(&self, paths: &[PathBuf], app: &Path) -> Result<(), String> {
         crow_macos::open_with_app(paths, app)
+    }
+
+    fn set_default_app(&self, app: &Path, like: &Path) -> Result<(), String> {
+        crow_macos::set_default_app(app, like)
     }
 
     fn share(&self, window: &mut Window, paths: Vec<PathBuf>, anchor: Bounds<Pixels>) -> bool {
@@ -388,6 +395,8 @@ pub enum Call {
     InstalledApps,
     /// The files, then the app.
     OpenWith(Vec<PathBuf>, PathBuf),
+    /// The app, then the file whose type it takes.
+    SetDefaultApp(PathBuf, PathBuf),
     OpenTerminal(String, PathBuf),
     ToggleQuickLook(PathBuf),
     UpdateQuickLook(PathBuf),
@@ -655,6 +664,10 @@ impl Effects for RecordingEffects {
 
     fn open_with(&self, paths: &[PathBuf], app: &Path) -> Result<(), String> {
         self.open_result(Call::OpenWith(paths.to_vec(), app.to_path_buf()))
+    }
+
+    fn set_default_app(&self, app: &Path, like: &Path) -> Result<(), String> {
+        self.open_result(Call::SetDefaultApp(app.to_path_buf(), like.to_path_buf()))
     }
 
     fn open_terminal(&self, app: &str, path: &Path) -> Result<(), String> {
