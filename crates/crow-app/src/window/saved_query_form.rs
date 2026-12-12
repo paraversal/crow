@@ -296,6 +296,9 @@ impl SavedQueryForm {
 impl CrowWindow {
     pub(super) fn save_search(&mut self, _: &SaveSearch, window: &mut Window, cx: &mut Context<Self>) {
         let Some(search) = self.active_search(cx) else { return };
+        if search.read(cx).is_recents() {
+            return;
+        }
         let id = search.read(cx).saved_query_id();
         self.open_saved_query_form(id, Some(search), window, cx);
     }

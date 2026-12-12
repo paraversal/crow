@@ -24395,7 +24395,13 @@ fn cmd_shift_f_opens_recents_newest_opened_first_and_the_sidebar_row_does_too(cx
     assert_eq!(pane(&view, &cx).read_with(&cx, |pane, _| pane.location().clone()), Location::Recents);
     let session = pane(&view, &cx).read_with(&cx, |pane, _| pane.saved_session()).expect("the Recents session");
     assert!(session.read_with(&cx, |search, _| search.is_recents()));
+    assert!(session.read_with(&cx, |search, cx| search.has_query(cx)), "Recents is never idle");
     assert_eq!(session.read_with(&cx, |search, _| search.title().to_owned()), "Recents");
+    // Must render the result rows and footer, never the idle examples or a Save button.
+    assert!(cx.debug_bounds("search-idle").is_none(), "Recents must not render the idle search screen");
+    assert!(cx.debug_bounds("search-row-0").is_some(), "Recents renders its rows");
+    assert!(cx.debug_bounds("search-footer").is_some(), "Recents renders its footer");
+    assert!(cx.debug_bounds("search-save").is_none(), "Recents is built-in and cannot be saved");
     assert_eq!(
         session.read_with(&cx, |search, _| search.result_paths()),
         [root.join("new.txt"), root.join("mid.txt"), root.join("old.txt")],

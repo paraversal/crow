@@ -538,7 +538,6 @@ impl SearchView {
         search
     }
 
-    #[cfg(test)]
     pub fn is_recents(&self) -> bool {
         self.recents
     }
@@ -2208,9 +2207,9 @@ impl SearchView {
         self.searching
     }
 
-    /// Whether the field has a query; the bottom bar shows no count in idle.
+    /// Whether the field has a query (or a built-in query like Recents); the bottom bar shows no count in idle.
     pub fn has_query(&self, cx: &App) -> bool {
-        !self.query(cx).trim().is_empty() || !self.predicates.is_empty()
+        !self.query(cx).trim().is_empty() || !self.predicates.is_empty() || self.recents
     }
 
     /// How many results the list holds so far.
@@ -3104,26 +3103,28 @@ impl SearchView {
         let controls = look.map_or(1.0, |look| look.controls);
         let reveal = move |natural: f32| (look.is_some() && controls < 1.0).then(|| px(natural * controls));
         let save_label = if self.saved.is_some() { "Update…" } else { "Save…" };
-        row = row.child(
-            div()
-                .id("search-save")
-                .debug_selector(|| "search-save".into())
-                .role(Role::Button)
-                .aria_label(save_label)
-                .flex_none()
-                .h(px(30.))
-                .px(px(10.))
-                .rounded(px(8.))
-                .flex()
-                .items_center()
-                .text_size(px(13.))
-                .text_color(band_fg)
-                .hover(move |style| style.bg(save_surface))
-                .on_click(cx.listener(|_, _, _, cx| cx.emit(SearchEvent::Save)))
-                .opacity(controls)
-                .when_some(reveal(80.), |save, width| save.max_w(width).overflow_hidden().whitespace_nowrap())
-                .child(save_label),
-        );
+        if !self.recents {
+            row = row.child(
+                div()
+                    .id("search-save")
+                    .debug_selector(|| "search-save".into())
+                    .role(Role::Button)
+                    .aria_label(save_label)
+                    .flex_none()
+                    .h(px(30.))
+                    .px(px(10.))
+                    .rounded(px(8.))
+                    .flex()
+                    .items_center()
+                    .text_size(px(13.))
+                    .text_color(band_fg)
+                    .hover(move |style| style.bg(save_surface))
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(SearchEvent::Save)))
+                    .opacity(controls)
+                    .when_some(reveal(80.), |save, width| save.max_w(width).overflow_hidden().whitespace_nowrap())
+                    .child(save_label),
+            );
+        }
         let destination = self.is_destination();
         let title = destination.then(|| {
             // The destination title stays visible; Done would imply closing the tab.
@@ -3521,7 +3522,7 @@ impl SearchView {
 
     /// Idle, error, empty or results, depending on the query and what has arrived.
     fn render_body(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
-        if self.query(cx).trim().is_empty() && self.predicates.is_empty() {
+        if !self.has_query(cx) {
             return self.render_idle(cx);
         }
         if self.results.is_empty() {
@@ -4343,7 +4344,7 @@ impl Render for SearchView {
         self.update_plugin_command_context(window, cx);
         let ui = cx.global::<Ui>();
         let theme = ui.theme.clone();
-        let idle = self.query(cx).trim().is_empty() && self.predicates.is_empty();
+        let idle = !self.has_query(cx);
         let now = crate::clock::now();
         if cx
             .global::<Operations>()
