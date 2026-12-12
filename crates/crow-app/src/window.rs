@@ -2049,11 +2049,17 @@ impl CrowWindow {
         };
 
         // Q8: search mode shows the selected result's path; otherwise the cursor's.
-        let virtual_path = active_search.as_ref().and_then(|search| {
-            let search = search.read(cx);
-            (search.is_destination() && search.selected_entry().is_none())
-                .then(|| SharedString::from(search.title().to_owned()))
-        });
+        let virtual_path = active_search
+            .as_ref()
+            .and_then(|search| {
+                let search = search.read(cx);
+                (search.is_destination() && search.selected_entry().is_none())
+                    .then(|| SharedString::from(search.title().to_owned()))
+            })
+            .or_else(|| {
+                (pane.in_trash() && pane.cursor_entry(cx).is_none())
+                    .then(|| SharedString::from(crow_core::Place::Trash.title()))
+            });
         let (target, last_is_dir) =
             if virtual_path.is_some() { (PathBuf::new(), false) } else { self.bar_target(pane, cx) };
         let parts: Vec<(String, std::path::PathBuf)> = crate::style::display_components(&target)
@@ -3009,6 +3015,18 @@ impl Sheet {
 }
 
 impl CrowWindow {
+    /// The label shown in the toolbar and the search placeholder: the folder's
+    /// display name for a real folder, or the place/destination's title (`"Trash"`,
+    /// `"Recents"`, …) so `.Trash` never leaks into the chrome.
+    fn window_title(&self, cx: &App) -> String {
+        let pane = self.pane().read(cx);
+        if pane.location().as_folder().is_some() {
+            crate::style::display_name(&pane.current_dir(cx))
+        } else {
+            self.location_name(pane.location(), cx)
+        }
+    }
+
     /// A location's human name: a folder's last component, a saved title, or a
     /// clear unavailable label. Never a made-up path for a virtual destination.
     fn location_name(&self, location: &Location, cx: &App) -> String {
@@ -4053,14 +4071,7 @@ impl Render for CrowWindow {
         let theme = ui.theme.clone();
         let show_preview = self.info.read(cx).visible();
         let (font, font_size) = (ui_font(&ui.settings.font_family), ui.settings.font_size);
-        let title = {
-            let pane = self.pane().read(cx);
-            if pane.folder().is_some() {
-                crate::style::display_name(&pane.current_dir(cx))
-            } else {
-                self.location_name(pane.location(), cx)
-            }
-        };
+        let title = self.window_title(cx);
         // The single-folder views share the preview column; column view has its own.
         let mode = self.pane().read(cx).mode();
         let list_view = mode != ViewMode::Columns;

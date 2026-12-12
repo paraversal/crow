@@ -24259,6 +24259,7 @@ fn the_sidebar_trash_row_opens_every_volumes_trash_as_one_folder(cx: &mut TestAp
         "Date Added reads Date Trashed, and Original Location is shown"
     );
     assert_eq!(view.read_with(&cx, |w, cx| w.location_name(&Location::Trash, cx)), "Trash");
+    assert_eq!(view.read_with(&cx, |w, cx| w.window_title(cx)), "Trash", "toolbar shows Trash, not .Trash");
     // Back leaves it like any folder.
     cx.dispatch_action(GoBack);
     settle(&view, &mut cx);
