@@ -995,7 +995,7 @@ fn settle(view: &Entity<CrowWindow>, cx: &mut VisualTestContext) {
         cx.executor().advance_clock(std::time::Duration::from_millis(20));
         cx.run_until_parked();
         let busy = view.read_with(cx, |w, cx| {
-            w.tabs.iter().any(|(_, pane)| pane.read(cx).is_settling(cx)) || cx.global::<Operations>().is_settling()
+            w.all_panes().any(|pane| pane.read(cx).is_settling(cx)) || cx.global::<Operations>().is_settling()
         });
         if !busy {
             cx.run_until_parked();
@@ -14452,7 +14452,7 @@ fn platform_drag_updates_keep_one_list_target(cx: &mut TestAppContext) {
     cx.run_until_parked();
     let alpha = cx.debug_bounds("row-alpha").expect("alpha row").center();
     let notes = cx.debug_bounds("row-notes.txt").expect("notes row").center();
-    let pane = view.read_with(&cx, |window, _| window.tabs.active().clone());
+    let pane = view.read_with(&cx, |window, _| window.pane().clone());
     let target = |cx: &VisualTestContext| pane.read_with(cx, |pane, _| pane.drop_row());
 
     cx.simulate_event(gpui::FileDropEvent::Entered {
@@ -14497,7 +14497,7 @@ fn platform_drag_updates_keep_one_column_target(cx: &mut TestAppContext) {
     settle(&view, &mut cx);
     cx.update(|window, _| window.refresh());
     cx.run_until_parked();
-    let pane = view.read_with(&cx, |window, _| window.tabs.active().clone());
+    let pane = view.read_with(&cx, |window, _| window.pane().clone());
     assert_eq!(pane.read_with(&cx, |pane, _| pane.mode()), ViewMode::Columns, "column view is active");
     let at = gpui::point(px(320.), px(90.));
     cx.simulate_event(gpui::FileDropEvent::Entered {
@@ -25645,4 +25645,154 @@ fn a_mount_that_arrives_after_stepping_into_a_column_leaves_it_there(cx: &mut Te
     settle(&view, &mut cx);
     assert_eq!(dir(&view, &cx), moved);
     assert_eq!(message_line(&cx), Some(("Connected to “nas”".to_owned(), false)));
+}
+
+#[gpui::test]
+fn paired_browsers_retain_focus_and_order(cx: &mut TestAppContext) {
+    let root = fixture("paired-focus");
+    let (view, mut cx) = open_sized(cx, &root, 1280., 800.);
+    let first = pane(&view, &cx);
+    cx.simulate_keystrokes(r"cmd-\");
+    settle(&view, &mut cx);
+    let second = pane(&view, &cx);
+    assert_ne!(first, second);
+    assert_eq!(selected(&view, &cx).as_deref(), Some("alpha"));
+    cx.simulate_keystrokes("down alt-enter");
+    assert_eq!(pane(&view, &cx), first);
+    assert_eq!(selected(&view, &cx).as_deref(), Some("alpha"));
+    cx.simulate_keystrokes(r"cmd-shift-\");
+    assert_eq!(pane(&view, &cx), first);
+    assert!(view.read_with(&cx, |w, _| w.tabs.active().iter().next() == Some(&second)));
+    cx.simulate_keystrokes("cmd-t cmd-w");
+    settle(&view, &mut cx);
+    assert_eq!(pane(&view, &cx), first);
+    cx.simulate_keystrokes("cmd-w");
+    settle(&view, &mut cx);
+    assert_eq!(pane(&view, &cx), second);
+    assert_eq!(selected(&view, &cx).as_deref(), Some("beta"));
+    assert!(cx.debug_bounds("pane-divider").is_none());
+}
+
+#[gpui::test]
+fn paired_open_always_targets_right_and_keeps_history(cx: &mut TestAppContext) {
+    let root = fixture("paired-right");
+    let (view, mut cx) = open(cx, &root);
+    let first = pane(&view, &cx);
+    cx.simulate_keystrokes("shift-enter");
+    settle(&view, &mut cx);
+    let right = pane(&view, &cx);
+    assert_ne!(first, right);
+    assert_eq!(dir(&view, &cx), root.join("alpha"));
+    cx.simulate_keystrokes("down shift-enter");
+    settle(&view, &mut cx);
+    assert_eq!(dir(&view, &cx), root.join("alpha/inner"));
+    assert_eq!(pane(&view, &cx), right);
+    cx.simulate_keystrokes("cmd-[");
+    settle(&view, &mut cx);
+    assert_eq!(dir(&view, &cx), root.join("alpha"));
+    cx.simulate_keystrokes("alt-enter down down shift-enter");
+    settle(&view, &mut cx);
+    assert_eq!(pane(&view, &cx), right);
+    assert_eq!(selected(&view, &cx).as_deref(), Some("notes.txt"));
+    cx.simulate_keystrokes(r"shift-enter cmd-\");
+    settle(&view, &mut cx);
+    assert_eq!(pane(&view, &cx), right);
+    assert!(view.read_with(&cx, |w, _| w.tabs.active().other().is_none()));
+}
+
+#[gpui::test]
+fn paired_transfers_leave_focus_at_source(cx: &mut TestAppContext) {
+    let root = fixture("paired-transfers");
+    let (view, mut cx) = open(cx, &root);
+    let source = pane(&view, &cx);
+    cx.simulate_keystrokes("shift-enter");
+    settle(&view, &mut cx);
+    cx.simulate_keystrokes("alt-enter down down cmd-shift-c");
+    settle(&view, &mut cx);
+    assert_eq!(pane(&view, &cx), source);
+    assert!(root.join("alpha/notes.txt").exists());
+    assert!(root.join("notes.txt").exists());
+    cx.simulate_keystrokes("up cmd-shift-m");
+    settle(&view, &mut cx);
+    assert_eq!(pane(&view, &cx), source);
+    assert!(root.join("alpha/beta").exists());
+    assert!(!root.join("beta").exists());
+    cx.simulate_keystrokes("cmd-z");
+    settle(&view, &mut cx);
+    assert!(root.join("beta").exists());
+}
+
+#[gpui::test]
+fn paired_toolbar_and_close_at_narrow_width(cx: &mut TestAppContext) {
+    let root = fixture("paired-narrow");
+    let (view, mut cx) = open_sized(cx, &root, 640., 540.);
+    let first = pane(&view, &cx);
+    click_selector(&mut cx, "split-view");
+    settle(&view, &mut cx);
+    let second = pane(&view, &cx);
+    assert_ne!(first, second);
+    let left = cx.debug_bounds("left-pane").unwrap();
+    let right = cx.debug_bounds("right-pane").unwrap();
+    assert!(left.right() < right.left() && right.right() <= px(640.));
+    assert!((left.size.width - right.size.width).abs() <= px(1.));
+    click_selector(&mut cx, "close-left-pane");
+    settle(&view, &mut cx);
+    assert_eq!(pane(&view, &cx), second);
+    assert!(cx.debug_bounds("pane-divider").is_none());
+}
+
+#[gpui::test]
+fn paired_divider_resizes_and_drag_targets_the_other_folder(cx: &mut TestAppContext) {
+    let root = fixture("paired-drag");
+    let (view, mut cx) = open_sized(cx, &root, 1280., 800.);
+    let left = pane(&view, &cx);
+    cx.simulate_keystrokes("shift-enter");
+    settle(&view, &mut cx);
+    let at = cx.debug_bounds("pane-divider").unwrap().center();
+    let end = at + gpui::point(px(55.), px(0.));
+    let modifiers = gpui::Modifiers::default();
+    cx.simulate_mouse_down(at, MouseButton::Left, modifiers);
+    cx.simulate_mouse_move(end, Some(MouseButton::Left), modifiers);
+    cx.simulate_mouse_up(end, MouseButton::Left, modifiers);
+    settle(&view, &mut cx);
+    let moved = cx.debug_bounds("pane-divider").unwrap().center();
+    assert!((moved.x - end.x).abs() <= px(1.));
+    double_click(&mut cx, moved);
+    settle(&view, &mut cx);
+    assert_eq!(cx.debug_bounds("pane-divider").unwrap().center(), at);
+    let from = cx.debug_bounds("row-notes.txt").unwrap().center();
+    let to = cx.debug_bounds("right-pane").unwrap().center();
+    cx.simulate_mouse_down(from, MouseButton::Left, modifiers);
+    assert_eq!(pane(&view, &cx), left);
+    cx.simulate_mouse_move(to, Some(MouseButton::Left), modifiers);
+    cx.simulate_mouse_up(to, MouseButton::Left, modifiers);
+    settle(&view, &mut cx);
+    assert!(root.join("alpha/notes.txt").exists());
+    assert!(!root.join("notes.txt").exists());
+}
+
+#[gpui::test]
+fn paired_list_keeps_scroll_and_scroll_does_not_change_focus(cx: &mut TestAppContext) {
+    let root = fixture("paired-scroll");
+    for i in 0..100 {
+        std::fs::write(root.join(format!("item-{i}")), "").unwrap();
+    }
+    let (view, mut cx) = open_sized(cx, &root, 1280., 500.);
+    let first = pane(&view, &cx);
+    first.update(&mut cx, |pane, cx| {
+        pane.focused_folder_for_test().read(cx).scroll_strict(35);
+        cx.notify();
+    });
+    settle(&view, &mut cx);
+    let top = first.read_with(&cx, |p, cx| p.split_top_row(cx)).unwrap();
+    assert!(top > 0);
+    cx.simulate_keystrokes(r"cmd-\");
+    settle(&view, &mut cx);
+    let second = pane(&view, &cx);
+    assert_eq!(second.read_with(&cx, |p, cx| p.split_top_row(cx)), Some(top));
+    scroll(&mut cx, "left-pane", 6.);
+    settle(&view, &mut cx);
+    assert_eq!(pane(&view, &cx), second);
+    assert_ne!(first.read_with(&cx, |p, cx| p.split_top_row(cx)), Some(top));
+    assert_eq!(second.read_with(&cx, |p, cx| p.split_top_row(cx)), Some(top));
 }

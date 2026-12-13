@@ -159,7 +159,7 @@ impl CrowWindow {
 
     fn origin(&self, window: &Window, cx: &App) -> Option<Origin> {
         let pane = self.pane();
-        let tab = self.tabs.iter().find(|(_, candidate)| *candidate == pane).map(|(tab, _)| tab)?;
+        let tab = self.active_tab_id()?;
         let window = window.window_handle().downcast::<CrowWindow>()?;
         Some(Origin { window, tab, dir: pane.read(cx).current_dir(cx), surface: self.operation_surface(cx) })
     }

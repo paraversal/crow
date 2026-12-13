@@ -72,6 +72,12 @@ pub struct MenuSlot {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CommandId {
+    ToggleSplit,
+    FocusOtherPane,
+    SwapPanes,
+    OpenOnRight,
+    CopyToOtherPane,
+    MoveToOtherPane,
     NewTab,
     CloseTab,
     NextTab,
@@ -214,6 +220,12 @@ impl CommandId {
     /// must not change this string.
     pub fn key(self) -> &'static str {
         match self {
+            CommandId::ToggleSplit => "toggle-split",
+            CommandId::FocusOtherPane => "focus-other-pane",
+            CommandId::SwapPanes => "swap-panes",
+            CommandId::OpenOnRight => "open-on-right",
+            CommandId::CopyToOtherPane => "copy-to-other-pane",
+            CommandId::MoveToOtherPane => "move-to-other-pane",
             CommandId::NewTab => "new-tab",
             CommandId::CloseTab => "close-tab",
             CommandId::NextTab => "next-tab",
@@ -400,6 +412,14 @@ pub const COMMANDS: &[Command] = &[
         action: &Rename,
         scope: KeyScope::List,
         menu: Some(MenuSlot { menu: MenuName::File, section: 1, title: "Rename" }),
+        palette: true,
+    },
+    Command {
+        id: CommandId::OpenOnRight,
+        label: "Open on Right",
+        action: &crate::actions::OpenOnRight,
+        scope: KeyScope::List,
+        menu: Some(MenuSlot { menu: MenuName::File, section: 1, title: "Open on Right" }),
         palette: true,
     },
     Command {
@@ -601,6 +621,23 @@ pub const COMMANDS: &[Command] = &[
         action: &CopyPath,
         scope: KeyScope::List,
         menu: Some(MenuSlot { menu: MenuName::Edit, section: 1, title: "Copy Path" }),
+        palette: true,
+    },
+    // Keep Copy and Move Here first for tied palette matches.
+    Command {
+        id: CommandId::CopyToOtherPane,
+        label: "Copy to Other Pane",
+        action: &crate::actions::CopyToOtherPane,
+        scope: KeyScope::List,
+        menu: Some(MenuSlot { menu: MenuName::Edit, section: 1, title: "Copy to Other Pane" }),
+        palette: true,
+    },
+    Command {
+        id: CommandId::MoveToOtherPane,
+        label: "Move to Other Pane",
+        action: &crate::actions::MoveToOtherPane,
+        scope: KeyScope::List,
+        menu: Some(MenuSlot { menu: MenuName::Edit, section: 1, title: "Move to Other Pane" }),
         palette: true,
     },
     Command {
@@ -1067,6 +1104,30 @@ pub const COMMANDS: &[Command] = &[
     },
     // Window
     Command {
+        id: CommandId::ToggleSplit,
+        label: "Toggle Split View",
+        action: &crate::actions::ToggleSplit,
+        scope: KeyScope::Window,
+        menu: Some(MenuSlot { menu: MenuName::Window, section: 0, title: "Toggle Split View" }),
+        palette: true,
+    },
+    Command {
+        id: CommandId::FocusOtherPane,
+        label: "Focus Other Pane",
+        action: &crate::actions::FocusOtherPane,
+        scope: KeyScope::Window,
+        menu: Some(MenuSlot { menu: MenuName::Window, section: 0, title: "Focus Other Pane" }),
+        palette: true,
+    },
+    Command {
+        id: CommandId::SwapPanes,
+        label: "Swap Panes",
+        action: &crate::actions::SwapPanes,
+        scope: KeyScope::Window,
+        menu: Some(MenuSlot { menu: MenuName::Window, section: 0, title: "Swap Panes" }),
+        palette: true,
+    },
+    Command {
         id: CommandId::PreviousTab,
         label: "Previous Tab",
         action: &crate::actions::PreviousTab,
@@ -1084,10 +1145,10 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         id: CommandId::CloseTab,
-        label: "Close Tab",
+        label: "Close Pane or Tab",
         action: &CloseTab,
         scope: KeyScope::Window,
-        menu: Some(MenuSlot { menu: MenuName::Window, section: 0, title: "Close Tab" }),
+        menu: Some(MenuSlot { menu: MenuName::Window, section: 0, title: "Close Pane or Tab" }),
         palette: true,
     },
     // Palette-only

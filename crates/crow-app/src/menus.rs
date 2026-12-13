@@ -317,6 +317,7 @@ mod tests {
                 "Show Package Contents",
                 "—",
                 "Rename",
+                "Open on Right",
                 "Duplicate",
                 "Compress",
                 "Make Alias",
@@ -363,6 +364,8 @@ mod tests {
                 "Paste",
                 "Move Item Here",
                 "Copy Path",
+                "Copy to Other Pane",
+                "Move to Other Pane",
                 "Select All",
                 "Extend Selection to Start",
                 "Extend Selection to End",
@@ -428,7 +431,20 @@ mod tests {
             by_name("Crow"),
             ["About Crow", "Settings…", "—", "Services", "—", "Hide Crow", "Hide Others", "Show All", "—", "Quit Crow",]
         );
-        assert_eq!(by_name("Window"), ["Minimize", "Zoom", "—", "Show Previous Tab", "Show Next Tab", "Close Tab"]);
+        assert_eq!(
+            by_name("Window"),
+            [
+                "Minimize",
+                "Zoom",
+                "—",
+                "Toggle Split View",
+                "Focus Other Pane",
+                "Swap Panes",
+                "Show Previous Tab",
+                "Show Next Tab",
+                "Close Pane or Tab"
+            ]
+        );
         assert_eq!(by_name("Help"), ["Crow Keyboard Shortcuts", "Acknowledgements"]);
     }
 }

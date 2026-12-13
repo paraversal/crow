@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crow_core::drag::{DragMachine, Finish, Spring};
-use crow_core::{Location, SidebarEdit, Tabs, TipId, TipsMode, ViewMode, ZeroMatchStreak};
+use crow_core::{Location, Panes, SidebarEdit, Tabs, TipId, TipsMode, ViewMode, ZeroMatchStreak};
 use gpui::{
     App, Bounds, Context, CursorStyle, Entity, ExternalPaths, FocusHandle, Focusable, FontWeight, IntoElement,
     MouseButton, Render, Role, ScrollHandle, SharedString, Subscription, Task, TitlebarOptions, Toggled, Window,
@@ -151,7 +151,7 @@ pub fn apply_show_hidden(show: bool, cx: &mut App) {
                     return;
                 }
                 window.show_hidden = show;
-                for (_, pane) in window.tabs.iter() {
+                for pane in window.all_panes() {
                     pane.update(cx, |pane, cx| pane.set_show_hidden(show, cx));
                 }
                 if let Some(search) = &window.search {
@@ -252,7 +252,8 @@ struct Exits {
 }
 
 pub struct CrowWindow {
-    tabs: Tabs<Entity<Pane>>,
+    tabs: Tabs<Panes<Entity<Pane>>>,
+    split_drag: Option<split::Resize>,
     sidebar: Entity<Sidebar>,
     /// The right column's tab choice and Info target, shared by every tab.
     info: Entity<InfoPane>,
@@ -451,7 +452,7 @@ impl CrowWindow {
             cx.observe_global::<Ui>(|this, cx| {
                 let default = cx.global::<Ui>().settings.show_preview;
                 this.info.update(cx, |info, cx| info.set_default(default, cx));
-                for (_, pane) in this.tabs.iter() {
+                for pane in this.all_panes() {
                     pane.update(cx, |pane, cx| pane.apply_view(cx));
                 }
             }),
@@ -468,7 +469,8 @@ impl CrowWindow {
             }),
         ];
         Self {
-            tabs: Tabs::new(pane),
+            split_drag: None,
+            tabs: Tabs::new(Panes::new(pane)),
             sidebar,
             info,
             info_from_sidebar: false,
@@ -527,8 +529,12 @@ impl CrowWindow {
         }
     }
 
+    fn all_panes(&self) -> impl Iterator<Item = &Entity<Pane>> {
+        self.tabs.iter().flat_map(|(_, panes)| panes.iter())
+    }
+
     fn pane(&self) -> &Entity<Pane> {
-        self.tabs.active()
+        self.tabs.active().focused()
     }
 
     /// The search session that owns the center: the transient Cmd-F overlay, or
@@ -543,7 +549,9 @@ impl CrowWindow {
     /// Tell every tab whether it is visible; hidden saved sessions defer reruns.
     fn sync_tab_activity(&self, cx: &mut App) {
         let active = self.tabs.active_index();
-        for (index, (_, pane)) in self.tabs.iter().enumerate() {
+        for (index, pane) in
+            self.tabs.iter().enumerate().flat_map(|(i, (_, panes))| panes.iter().map(move |pane| (i, pane)))
+        {
             pane.update(cx, |pane, cx| pane.set_tab_active(index == active, cx));
         }
     }
@@ -688,6 +696,15 @@ impl CrowWindow {
             self.close_search(window, cx);
         }
         self.close_tip(cx);
+        let pane = self.make_browser(dir, window, cx);
+        self.tabs.open(Panes::new(pane));
+        self.sync_tab_activity(cx);
+        self.announce_active_scope(cx);
+        self.focus_center(window, cx);
+        cx.notify();
+    }
+
+    fn make_browser(&mut self, dir: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Entity<Pane> {
         let show_hidden = self.show_hidden;
         // A new tab keeps the window's view when views don't follow folders.
         let start_mode = Some(self.pane().read(cx).mode());
@@ -696,11 +713,7 @@ impl CrowWindow {
         self._subscriptions
             .push(cx.subscribe_in(&pane, window, |this, _, event, window, cx| this.on_pane_event(event, window, cx)));
         self.panes.borrow_mut().push(pane.downgrade());
-        self.tabs.open(pane);
-        self.sync_tab_activity(cx);
-        self.announce_active_scope(cx);
-        self.focus_center(window, cx);
-        cx.notify();
+        pane
     }
 
     /// A tab switch or the end of a search changes the active plugin scope even
@@ -717,9 +730,16 @@ impl CrowWindow {
             self.close_search(window, cx);
         }
         self.close_tip(cx);
+        if self.tabs.active().other().is_some() {
+            self.tabs.active_mut().focus_other();
+            self.keep_focused(window, cx);
+            return;
+        }
         if let Some(closed) = self.tabs.close_active() {
             // Free the closed tab's 100k listing off the main thread.
-            closed.update(cx, |pane, cx| pane.release_listings(cx));
+            for pane in closed.iter() {
+                pane.update(cx, |pane, cx| pane.release_listings(cx));
+            }
         } else {
             // The last tab closes the window; Crow stays running with no windows.
             // Pending work asks first, or the window stays open with its tab.
@@ -727,7 +747,9 @@ impl CrowWindow {
                 return;
             }
             // Release its listing before the window drops.
-            self.pane().update(cx, |pane, cx| pane.release_listings(cx));
+            for pane in self.tabs.active().iter() {
+                pane.update(cx, |pane, cx| pane.release_listings(cx));
+            }
             window.remove_window();
             return;
         }
@@ -781,7 +803,7 @@ impl CrowWindow {
         // This window is already borrowed: update it directly, then let the
         // setting update the other windows (its own handle update fails safely).
         self.show_hidden = show;
-        for (_, pane) in self.tabs.iter() {
+        for pane in self.all_panes() {
             pane.update(cx, |pane, cx| {
                 pane.begin_list_fade();
                 pane.set_show_hidden(show, cx);
@@ -1255,11 +1277,11 @@ impl CrowWindow {
         let viewport = window.viewport_size().width;
         let left_share = self.left_share(cx);
         let width = viewport - self.side_panes.left_width() * left_share;
-        let narrow = viewport < px(760.) || width < px(530.);
+        let narrow = viewport < px(760.) || width < px(568.);
         // The fifth view segment costs 34 px: Search shrinks to its icon and then the segment goes later.
-        let search_icon_only = width < px(520.);
-        let no_space_segment = width < px(364.);
-        let tight = width < px(330.);
+        let search_icon_only = width < px(558.);
+        let no_space_segment = width < px(402.);
+        let tight = width < px(458.);
         let (back, forward, mode, back_label, forward_label) = {
             let pane = self.pane().read(cx);
             let back_target = if self.search.is_some() { Some(pane.location()) } else { pane.back_target() };
@@ -1796,6 +1818,22 @@ impl CrowWindow {
                     .child(folder_group.when(fade < 1.0, |el| el.opacity(fade)))
                     .child(go_to.when(fade < 1.0, |el| el.opacity(fade)))
                     .child(search_field)
+                    .child({
+                        let label =
+                            if self.tabs.active().other().is_some() { "Keep Focused Pane" } else { "Split View" };
+                        nav_button(
+                            "split-view",
+                            label.into(),
+                            label.into(),
+                            Glyph::Split,
+                            true,
+                            &crate::actions::ToggleSplit,
+                            cx,
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.toggle_split(&crate::actions::ToggleSplit, window, cx)
+                        }))
+                    })
             })
             .when(right_sidebar_hidden, |bar| {
                 bar.child(div().when(compact_search, |button| button.self_start().mt(px(11.))).child(
@@ -1811,16 +1849,16 @@ impl CrowWindow {
             })
     }
 
+    fn tab_name(&self, panes: &Panes<Entity<Pane>>, cx: &App) -> String {
+        let mut names = panes.iter().map(|pane| self.location_name(pane.read(cx).location(), cx));
+        let left = names.next().expect("nonempty tab");
+        if let Some(right) = names.next() { format!("{left}  |  {right}") } else { left }
+    }
+
     /// Notice tabs that opened or closed since the last draw and start their motion.
     fn track_tabs(&mut self, mode: crow_core::motion::Effective, now: std::time::Instant, cx: &mut Context<Self>) {
-        let tabs: Vec<(crow_core::TabId, String)> = self
-            .tabs
-            .iter()
-            .map(|(id, pane)| {
-                let location = pane.read(cx).location().clone();
-                (id, self.location_name(&location, cx))
-            })
-            .collect();
+        let tabs: Vec<(crow_core::TabId, String)> =
+            self.tabs.iter().map(|(id, panes)| (id, self.tab_name(panes, cx))).collect();
         if mode != crow_core::motion::Effective::Off && !self.last_tabs.is_empty() {
             let before: Vec<_> = self.last_tabs.iter().map(|(id, _)| *id).collect();
             let now_ids: Vec<_> = tabs.iter().map(|(id, _)| *id).collect();
@@ -1934,10 +1972,10 @@ impl CrowWindow {
             .collect();
         ghosts.sort_by_key(|motion| motion.index);
         for (ix, (id, pane)) in self.tabs.iter().enumerate() {
-            let location = pane.read(cx).location();
-            let name = self.location_name(location, cx);
+            let location = pane.focused().read(cx).location();
+            let name = self.tab_name(pane, cx);
             let parent = match location {
-                Location::Folder(path) => {
+                Location::Folder(path) if pane.other().is_none() => {
                     path.parent().map(|parent| crate::style::display_path(parent, &cx.global::<Ui>().home))
                 }
                 _ => None,
@@ -2530,7 +2568,7 @@ impl CrowWindow {
                 .is_some_and(|path| operations::drop_would_act(paths, path))
                 .then(|| hit.on(DropSurface::Search));
         }
-        self.pane().read(cx).drop_hit_for(pointer, paths, cx)
+        self.browser_at(pointer, cx).read(cx).drop_hit_for(pointer, paths, cx)
     }
 
     fn active_tab_id(&self) -> Option<crow_core::TabId> {
@@ -2571,6 +2609,10 @@ impl CrowWindow {
         if self.sheet.is_some() || self.palette.is_some() {
             return;
         }
+        let browser = self.browser_at(position, cx).clone();
+        if self.drag_pane.as_ref().is_some_and(|owner| owner != &browser) {
+            self.end_drag_session(window, cx);
+        }
         let now = cx.background_executor().now();
         let id = match self.drag.active() {
             Some(id) => id,
@@ -2578,8 +2620,8 @@ impl CrowWindow {
                 self.drag_epoch = Some(now);
                 self.drag_devices = DragDevices::default();
                 self.drag_tab = self.active_tab_id();
-                self.drag_pane = Some(self.pane().clone());
-                let pane = self.pane().read(cx);
+                self.drag_pane = Some(browser.clone());
+                let pane = browser.read(cx);
                 let origin = pane.focused_path(cx);
                 let back = pane.back_folders();
                 self.drag.begin(origin, back)
@@ -3717,7 +3759,7 @@ impl CrowWindow {
     /// Redraw every pane and the search results after app-wide clipboard state
     /// changes (a copy's flash, a cut's mark, Escape/undo clearing it).
     fn notify_views(&self, cx: &mut App) {
-        for (_, pane) in self.tabs.iter() {
+        for pane in self.all_panes() {
             pane.update(cx, |_, cx| cx.notify());
         }
         if let Some(search) = &self.search {
@@ -3926,6 +3968,12 @@ impl CrowWindow {
     fn run_command(&mut self, command: palette::CommandId, window: &mut Window, cx: &mut Context<Self>) {
         use palette::CommandId;
         match command {
+            CommandId::ToggleSplit => self.toggle_split(&crate::actions::ToggleSplit, window, cx),
+            CommandId::FocusOtherPane => self.focus_other_pane(&crate::actions::FocusOtherPane, window, cx),
+            CommandId::SwapPanes => self.swap_panes(&crate::actions::SwapPanes, window, cx),
+            CommandId::OpenOnRight => self.open_on_right(&crate::actions::OpenOnRight, window, cx),
+            CommandId::CopyToOtherPane => self.copy_to_other_pane(&crate::actions::CopyToOtherPane, window, cx),
+            CommandId::MoveToOtherPane => self.move_to_other_pane(&crate::actions::MoveToOtherPane, window, cx),
             CommandId::NewTab => self.new_tab(&NewTab, window, cx),
             CommandId::CloseTab => self.close_tab(&CloseTab, window, cx),
             CommandId::NextTab => self.next_tab(&NextTab, window, cx),
@@ -4210,7 +4258,7 @@ impl Render for CrowWindow {
         let title = self.window_title(cx);
         // The single-folder views share the preview column; column view has its own.
         let mode = self.pane().read(cx).mode();
-        let list_view = mode != ViewMode::Columns;
+        let list_view = mode != ViewMode::Columns || self.tabs.active().other().is_some();
         window.set_window_title(&title);
         let band_mode = cx.global::<Ui>().feedback.mode;
         let search_open = self.search.is_some();
@@ -4484,13 +4532,11 @@ impl Render for CrowWindow {
         let center: gpui::AnyElement = match &self.search {
             Some(search) => div().flex_1().min_w_0().h_full().child(search.clone()).into_any_element(),
             None => {
-                let pane = self.pane().clone();
                 let mut width = window.viewport_size().width - self.side_panes.left_width() * self.left_share(cx);
                 if preview.is_some() {
                     width -= self.side_panes.right_width() * preview_share;
                 }
-                pane.update(cx, |pane, _| pane.set_content_width(width));
-                div().flex_1().min_w_0().h_full().child(pane).into_any_element()
+                self.render_browsers(width, cx)
             }
         };
         div()
@@ -4499,12 +4545,15 @@ impl Render for CrowWindow {
             .aria_label("Crow")
             .on_mouse_move(cx.listener(|this, event: &gpui::MouseMoveEvent, window, cx| {
                 if event.pressed_button == Some(MouseButton::Left) {
+                    this.resize_pair(event.position.x, cx);
                     this.drag_side_pane(event.position.x, cx);
                 } else {
                     this.finish_side_pane_resize(cx);
                 }
                 if cx.has_active_drag() {
-                    this.pane().update(cx, |pane, cx| pane.update_drag_target(event.position, cx));
+                    for browser in this.tabs.active().iter() {
+                        browser.update(cx, |pane, cx| pane.update_drag_target(event.position, cx));
+                    }
                 }
                 this.drag_pointer_moved(event.position, window, cx);
             }))
@@ -4522,6 +4571,12 @@ impl Render for CrowWindow {
             .key_context("Crow")
             .on_action(cx.listener(Self::run_plugin_command))
             .on_action(cx.listener(Self::apply_plugin_command_result))
+            .on_action(cx.listener(Self::toggle_split))
+            .on_action(cx.listener(Self::focus_other_pane))
+            .on_action(cx.listener(Self::swap_panes))
+            .on_action(cx.listener(Self::open_on_right))
+            .on_action(cx.listener(Self::copy_to_other_pane))
+            .on_action(cx.listener(Self::move_to_other_pane))
             .on_action(cx.listener(Self::new_tab))
             .on_action(cx.listener(Self::new_window))
             .on_action(cx.listener(Self::minimize))
@@ -4903,7 +4958,7 @@ impl CrowWindow {
     /// Whether any tab is still settling (loading, building rows, reconciling) or
     /// an operation is running; `fuzz::settle` waits on this.
     pub fn is_busy(&self, cx: &App) -> bool {
-        self.tabs.iter().any(|(_, pane)| pane.read(cx).is_settling(cx))
+        self.all_panes().any(|pane| pane.read(cx).is_settling(cx))
             || cx.global::<crate::operations::Operations>().is_settling()
     }
 
@@ -4945,7 +5000,9 @@ impl CrowWindow {
         // have finished; the runner's Settle step waits for that.
         let busy = self.is_busy(cx);
         let active = self.tabs.active_index();
-        for (index, (_, pane)) in self.tabs.iter().enumerate() {
+        for (index, pane) in
+            self.tabs.iter().enumerate().flat_map(|(i, (_, panes))| panes.iter().map(move |pane| (i, pane)))
+        {
             let pane = pane.read(cx);
             for violation in pane.invariant_violations(cx) {
                 out.push(Violation::new(violation.check, format!("tab {index}: {}", violation.detail)));
@@ -5052,6 +5109,7 @@ mod path_edit;
 pub(crate) mod saved_query_form;
 pub(crate) mod shelf;
 pub(crate) mod side_panes;
+mod split;
 mod tag_editor;
 pub(crate) use app_chooser::open_with;
 mod tag_picker;

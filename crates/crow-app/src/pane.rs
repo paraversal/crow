@@ -463,6 +463,7 @@ pub struct Pane {
     /// The list view's columns after Name, and the widths shared by header and rows.
     columns: Vec<Arc<dyn Column>>,
     table: TableLayout,
+    paired: bool,
     content_width: Pixels,
     resize: Option<ResizeDrag>,
     preview: Option<Preview>,
@@ -681,6 +682,7 @@ impl Pane {
             unreadable: [cx.focus_handle(), cx.focus_handle()],
             table: default_table(&columns),
             columns,
+            paired: false,
             content_width: Pixels::ZERO,
             resize: None,
             preview: None,
@@ -1059,7 +1061,8 @@ impl Pane {
     }
 
     /// The containing window sets this before rendering the pane.
-    pub(crate) fn set_content_width(&mut self, width: Pixels) {
+    pub(crate) fn set_content_width(&mut self, width: Pixels, paired: bool) {
+        self.paired = paired;
         self.content_width = width;
     }
 
@@ -1917,6 +1920,15 @@ impl Pane {
         self.load_preview(cx);
         self.refresh_saved(cx);
         cx.notify();
+    }
+
+    pub(super) fn split_top_row(&self, cx: &App) -> Option<usize> {
+        (self.mode == ViewMode::List && !self.is_filtering())
+            .then(|| first_visible_row(self.focused_folder().read(cx).scroll()))
+    }
+
+    pub(super) fn initial_selection(&self, paths: Vec<PathBuf>, top_row: Option<usize>, cx: &mut Context<Self>) {
+        self.focused_folder().update(cx, |folder, _| folder.initial_selection(paths, top_row));
     }
 
     /// The selection cursor's path, even before the listing catches up.
@@ -4551,6 +4563,10 @@ impl Pane {
         (row < folder.row_count()).then_some((k, row))
     }
 
+    pub(super) fn contains_point(&self, point: Point<Pixels>) -> bool {
+        self.root_bounds.get().is_some_and(|bounds| bounds.contains(&point))
+    }
+
     pub fn update_drag_target(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
         self.update_drag_row(position, cx);
     }
@@ -6593,7 +6609,7 @@ impl Pane {
         // summary on the Preview tab, the item's metadata on the Info tab. It takes
         // the rest of the strip when the columns leave room, and keeps
         // PREVIEW_COLUMN_WIDTH when they don't (the strip scrolls instead).
-        let visible = self.info.read(cx).visible();
+        let visible = !self.paired && self.info.read(cx).visible();
         if visible
             && self.info.read(cx).tab() != InfoTab::Activity
             && let Some((entry, items)) = self.preview_parts(cx)
@@ -7241,7 +7257,13 @@ impl Render for Pane {
                 let field = self.render_filter_field(FilterPlace::List, window, cx);
                 let no_matches = self.render_no_matches(cx);
                 let footer = self.render_filter_footer(FilterPlace::List, cx);
-                let widths = self.table.fitted(f32::from(self.content_width) - 2.0 * LIST_SIDE_INSET);
+                let available = (f32::from(self.content_width) - 2.0 * LIST_SIDE_INSET).max(0.);
+                let mut widths = self.table.fitted(available);
+                // At half of a narrow window even "Size" truncates. Give Name the row.
+                if self.paired && available < 250. && !widths.is_empty() {
+                    widths[0] = available;
+                    widths[1..].fill(0.);
+                }
                 div()
                     .size_full()
                     .flex()

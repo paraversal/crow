@@ -96,11 +96,12 @@ pub struct Panes<T> {
     left: T,
     right: Option<T>,
     focus_right: bool,
+    left_share: f32,
 }
 
 impl<T> Panes<T> {
     pub fn new(left: T) -> Self {
-        Self { left, right: None, focus_right: false }
+        Self { left, right: None, focus_right: false, left_share: 0.5 }
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &T> {
@@ -120,9 +121,25 @@ impl<T> Panes<T> {
         if self.right.is_some() {
             return Err(right);
         }
+        self.left_share = 0.5;
         self.right = Some(right);
         self.focus_right = true;
         Ok(())
+    }
+
+    pub fn left_share(&self) -> f32 {
+        self.left_share
+    }
+
+    pub fn resize(&mut self, share: f32) {
+        self.left_share = share.clamp(0., 1.);
+    }
+
+    pub fn swap(&mut self) {
+        if let Some(right) = &mut self.right {
+            std::mem::swap(&mut self.left, right);
+            self.focus_right = !self.focus_right;
+        }
     }
 
     pub fn focus_other(&mut self) {
@@ -174,6 +191,10 @@ mod tests {
         tabs.cycle(-1);
         assert_eq!(*tabs.active().focused(), "b");
         assert_eq!(tabs.active().other(), Some(&"a"));
+        tabs.active_mut().swap();
+        assert_eq!(*tabs.active().focused(), "b");
+        assert_eq!(tabs.active().iter().copied().collect::<Vec<_>>(), ["b", "a"]);
+        tabs.active_mut().swap();
         tabs.active_mut().focus_other();
         assert_eq!(tabs.active().iter().copied().collect::<Vec<_>>(), ["a", "b"]);
         assert_eq!(tabs.active_mut().unsplit(), Some("b"));
