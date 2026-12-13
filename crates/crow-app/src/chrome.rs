@@ -175,7 +175,7 @@ fn tooltip<E: StatefulInteractiveElement>(
 }
 
 /// The small button at a sidebar's edge that hides it (or, in the toolbar, brings it back):
-/// its bar is on the side the column is, it stays quiet until hovered, and runs `action` (the same command as the key and
+/// its bar is on the side the column is, it looks like the toolbar's other buttons, and runs `action` (the same command as the key and
 /// the menu item). `label` is the tooltip and the aria label.
 pub fn sidebar_toggle(
     id: &'static str,
@@ -186,7 +186,7 @@ pub fn sidebar_toggle(
     cx: &App,
 ) -> Stateful<Div> {
     let hover_icon = color(theme.role("fg"));
-    let icon = crate::icons::glyph(glyph, 14., "fg-subtle", theme)
+    let icon = crate::icons::glyph(glyph, 16., "fg-muted", theme)
         .id("icon")
         .group_hover(id, move |s| s.text_color(hover_icon));
     let button = div()
@@ -196,8 +196,8 @@ pub fn sidebar_toggle(
         .aria_label(label)
         .group(id)
         .flex_none()
-        .w(px(24.))
-        .h(px(24.))
+        .w(px(28.))
+        .h(px(28.))
         .rounded(px(6.))
         .flex()
         .items_center()

@@ -1772,10 +1772,10 @@ impl CrowWindow {
             // button that brings the sidebar back sits right after them.
             .pl(px({
                 let base = if tight { 8. } else { 12. };
-                base + (86. + 28. - base) * (1.0 - left_share)
+                base + (86. + 30. - base) * (1.0 - left_share)
             }))
             .when(left_share < 1.0, |bar| {
-                bar.child(div().absolute().top(px(14.)).left(px(84.)).opacity(1.0 - left_share).child(
+                bar.child(div().absolute().top(px(12.)).left(px(84.)).opacity(1.0 - left_share).child(
                     chrome::sidebar_toggle(
                         "show-left-sidebar",
                         "Show Left Sidebar",
@@ -4335,7 +4335,7 @@ impl Render for CrowWindow {
                         .h(px(BAND_HEIGHT))
                         .flex_none()
                         .w_full()
-                        .child(div().absolute().top(px(14.)).right(px(8.)).child(chrome::sidebar_toggle(
+                        .child(div().absolute().top(px(12.)).right(px(8.)).child(chrome::sidebar_toggle(
                             "hide-left-sidebar",
                             "Hide Left Sidebar",
                             icons::Glyph::SidebarLeft,
