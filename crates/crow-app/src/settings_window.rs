@@ -3232,32 +3232,11 @@ impl Render for SettingsWindow {
         );
         rows.insert(ControlId::EditSettings, config_row.into_any_element());
 
-        // The titlebar is transparent, so the window's own background shows through
-        // it in every theme. A press moves the window; a double-click does what
-        // the system setting says.
-        let titlebar = div()
-            .id("settings-titlebar")
-            .debug_selector(|| "settings-titlebar".to_owned())
-            .flex_none()
-            .h(px(38.))
-            .w_full()
-            .flex()
-            .items_center()
+        let titlebar = drag_band("settings-titlebar", cx)
             .justify_center()
             .text_size(px(13.))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(color(theme.role("fg-muted")))
-            .on_mouse_down(
-                gpui::MouseButton::Left,
-                cx.listener(|_, event: &gpui::MouseDownEvent, window, cx| {
-                    let effects = crate::effects::effects(cx);
-                    if event.click_count > 1 {
-                        effects.titlebar_double_click(window);
-                    } else {
-                        effects.start_window_move(window);
-                    }
-                }),
-            )
             .child("Settings");
 
         let search_focused = self.search_handle(cx).is_focused(window);
@@ -3267,15 +3246,15 @@ impl Render for SettingsWindow {
             .flex()
             .items_center()
             .gap(px(7.))
-            .mx(px(16.))
-            .mt(px(8.))
+            .mx(px(8.))
+            .flex_none()
             .h(px(28.))
             .pl(px(9.))
             .pr(px(8.))
             .rounded(px(7.))
-            .bg(color(theme.role("surface")))
+            .bg(color(theme.role("bg")))
             .border_1()
-            .border_color(if search_focused { color(theme.role("fg-subtle")) } else { color(theme.role("surface")) })
+            .border_color(color(theme.role(if search_focused { "fg-subtle" } else { "border" })))
             .child(glyph(Glyph::Search, 13., "fg-muted", &theme))
             .child(div().flex_1().min_w_0().child(self.search.clone()));
 
@@ -3377,17 +3356,64 @@ impl Render for SettingsWindow {
             }))
             .size_full()
             .flex()
-            .flex_col()
             .bg(color(theme.role("bg")))
             .text_color(color(theme.role("fg")))
             .font_family(font)
             .text_size(px(font_size))
-            .child(titlebar)
-            .child(search_row)
-            .children(error_region)
-            .child(div().flex_1().min_h_0().flex().child(self.sidebar(&theme, window, cx)).child(scroll))
+            // Finder's layout: the sidebar runs to the top of the window, under
+            // the traffic lights, and holds the search field.
+            .child(
+                div()
+                    .debug_selector(|| "settings-sidebar-column".to_owned())
+                    .w(px(184.))
+                    .flex_none()
+                    .h_full()
+                    .flex()
+                    .flex_col()
+                    .bg(color(theme.role("bg-inset")))
+                    .border_r_1()
+                    .border_color(color(theme.role("border")))
+                    .child(drag_band("settings-sidebar-titlebar", cx))
+                    .child(search_row)
+                    .child(self.sidebar(&theme, window, cx)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .flex()
+                    .flex_col()
+                    .child(titlebar)
+                    .children(error_region)
+                    .child(scroll),
+            )
             .children(self.render_saved_query_editor(window, &theme, cx))
     }
+}
+
+/// A band along the top of a column. The titlebar is transparent, so a press
+/// here moves the window and a double-click does what the system setting says.
+fn drag_band(id: &'static str, cx: &mut Context<SettingsWindow>) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .debug_selector(move || id.to_owned())
+        .flex_none()
+        .h(px(38.))
+        .w_full()
+        .flex()
+        .items_center()
+        .on_mouse_down(
+            gpui::MouseButton::Left,
+            cx.listener(|_, event: &gpui::MouseDownEvent, window, cx| {
+                let effects = crate::effects::effects(cx);
+                if event.click_count > 1 {
+                    effects.titlebar_double_click(window);
+                } else {
+                    effects.start_window_move(window);
+                }
+            }),
+        )
 }
 
 fn category_colors(theme: &Theme, focused: bool) -> (gpui::Rgba, gpui::Rgba) {
@@ -3443,17 +3469,13 @@ impl SettingsWindow {
             .role(Role::ListBox)
             .aria_label("Settings categories")
             .track_focus(&self.sidebar)
-            .w(px(184.))
-            .flex_none()
-            .h_full()
+            .flex_1()
+            .min_h_0()
             .overflow_y_scroll()
             .p(px(8.))
             .flex()
             .flex_col()
             .gap(px(2.))
-            .bg(color(theme.role("bg-inset")))
-            .border_r_1()
-            .border_color(color(theme.role("border")))
             .children(rows)
             .into_any_element()
     }
@@ -4443,6 +4465,17 @@ mod tests {
             .expect("reopened");
         let category = window.update(&mut vcx.cx, |view, _, _| view.category).expect("settings");
         assert_eq!(category, Category::General, "an unknown id falls back to the first category");
+    }
+
+    #[gpui::test]
+    fn the_sidebar_runs_to_the_top_and_holds_the_search_field(cx: &mut TestAppContext) {
+        let (_view, mut vcx) = open_settings(cx);
+        let column = vcx.debug_bounds("settings-sidebar-column").expect("sidebar column");
+        let search = vcx.debug_bounds("settings-search-row").expect("search row");
+        let list = vcx.debug_bounds("settings-sidebar").expect("category list");
+        assert_eq!(column.top(), px(0.));
+        assert!(search.left() > column.left() && search.right() < column.right(), "{search:?} in {column:?}");
+        assert!(list.top() >= search.bottom(), "{list:?} under {search:?}");
     }
 
     #[gpui::test]
@@ -5895,11 +5928,13 @@ preview_providers = ["example.one.preview"]
         use crate::effects::Call;
         let (_view, mut vcx) = open_settings(cx);
         draw(&mut vcx);
-        let at = vcx.debug_bounds("settings-titlebar").expect("titlebar band").center();
-        vcx.simulate_click(at, gpui::Modifiers::default());
-        vcx.run_until_parked();
-        let calls = vcx.update(|_, cx| crate::effects::recording(cx).expect("recording effects").take_calls());
-        assert!(calls.contains(&Call::StartWindowMove), "{calls:?}");
+        for band in ["settings-titlebar", "settings-sidebar-titlebar"] {
+            let at = vcx.debug_bounds(band).expect("titlebar band").center();
+            vcx.simulate_click(at, gpui::Modifiers::default());
+            vcx.run_until_parked();
+            let calls = vcx.update(|_, cx| crate::effects::recording(cx).expect("recording effects").take_calls());
+            assert!(calls.contains(&Call::StartWindowMove), "{band}: {calls:?}");
+        }
     }
 
     #[gpui::test]

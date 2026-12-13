@@ -33,6 +33,8 @@ All notable changes to Crow are listed here. The format follows
   selected files; Other… and File > Open With… pick from every installed app by typing.
 
 ### Changed
+- **Settings** has a Finder-style sidebar that runs to the top of the window, with the search
+  field inside it.
 - Activity labels wrap instead of squeezing file names to nothing; very long names are cut
   in the middle. A running or waiting job's buttons sit under its label.
 - The buttons that hide and show the two sidebars are panel icons with a bar on their side,
