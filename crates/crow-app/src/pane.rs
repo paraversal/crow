@@ -1384,6 +1384,17 @@ impl Pane {
         self.visit_location(Location::Folder(dir), false, None, cx);
     }
 
+    /// The volume at `gone` was ejected or unmounted: a tab showing a folder on
+    /// it goes to `home`, in place, rather than keeping a listing of nothing.
+    pub fn leave_volume(&mut self, gone: &Path, home: &Path, cx: &mut Context<Self>) {
+        if !self.history.current().as_folder().is_some_and(|dir| dir.starts_with(gone)) {
+            return;
+        }
+        self.sidebar_walk = false;
+        self.plugin_walk_dirs = None;
+        self.visit_location(Location::Folder(home.to_path_buf()), true, None, cx);
+    }
+
     fn visit_location(
         &mut self,
         location: Location,

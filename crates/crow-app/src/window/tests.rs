@@ -8081,13 +8081,15 @@ fn palette_home_row_names_the_account_and_keeps_the_tilde_path(cx: &mut TestAppC
 
 #[gpui::test]
 fn palette_twins_get_distinct_labels(cx: &mut TestAppContext) {
+    // Rows match on their whole path, which holds a random temp name. That name is
+    // only letters and digits, so the `_` keeps the query from matching it.
     let root = fixture("palette-match");
     for side in ["a", "b"] {
-        std::fs::create_dir_all(root.join(side).join("twin")).expect("create fixture");
+        std::fs::create_dir_all(root.join(side).join("tw_in")).expect("create fixture");
     }
     let (view, mut cx) = open(cx, &root);
     for side in ["a", "b"] {
-        let twin = root.join(side).join("twin");
+        let twin = root.join(side).join("tw_in");
         pane(&view, &cx).update(&mut cx, |pane, cx| pane.navigate(twin, cx));
         settle(&view, &mut cx);
     }
@@ -8096,13 +8098,13 @@ fn palette_twins_get_distinct_labels(cx: &mut TestAppContext) {
     settle(&view, &mut cx);
 
     cx.simulate_keystrokes("cmd-k");
-    cx.simulate_input("twin");
+    cx.simulate_input("tw_in");
     settle(&view, &mut cx);
     wait_for_palette_files(&view, &mut cx);
     settle_palette(&view, &mut cx);
     let rows = view.read_with(&cx, |w, _| w.palette_rows());
-    assert_eq!(rows.len(), 2, "two folders named twin: {rows:?}");
-    assert!(rows[0].ends_with("/a/twin") && rows[1].ends_with("/b/twin"), "the paths tell them apart: {rows:?}");
+    assert_eq!(rows.len(), 2, "two folders named tw_in: {rows:?}");
+    assert!(rows[0].ends_with("/a/tw_in") && rows[1].ends_with("/b/tw_in"), "the paths tell them apart: {rows:?}");
 }
 
 #[gpui::test]
@@ -25899,4 +25901,117 @@ fn paired_reduced_motion_never_moves_the_divider(cx: &mut TestAppContext) {
         assert_eq!(cx.debug_bounds("remaining-pane").is_some(), mode == Effective::Low);
         finish_motion(&view, &mut cx);
     }
+}
+
+#[gpui::test]
+fn the_info_tags_row_edits_the_sidebar_folder_info_shows(cx: &mut TestAppContext) {
+    use crow_fs::tags::{RED, Tag};
+    let root = fixture("tags-info-sidebar");
+    let (alpha, inner) = (root.join("alpha"), root.join("alpha/inner"));
+    crow_fs::tags::write(&alpha, &[Tag::new("Red", RED)]).unwrap();
+    let (view, mut cx) = open(cx, &root);
+    settle(&view, &mut cx);
+    // Visit alpha so the sidebar has its row.
+    cx.simulate_keystrokes("cmd-down");
+    settle(&view, &mut cx);
+    cx.simulate_keystrokes("cmd-up");
+    settle(&view, &mut cx);
+    cx.simulate_keystrokes("cmd-i tab");
+    settle(&view, &mut cx);
+    for _ in 0..20 {
+        if view.read_with(&cx, |w, cx| w.sidebar.read(cx).cursor_path(cx)).as_deref() == Some(alpha.as_path()) {
+            break;
+        }
+        cx.simulate_keystrokes("down");
+        settle(&view, &mut cx);
+    }
+    assert_eq!(view.read_with(&cx, |w, cx| w.sidebar.read(cx).cursor_path(cx)), Some(alpha.clone()));
+    // The walk shows alpha in the pane, whose own selection is not alpha.
+    let selected = pane(&view, &cx).read_with(&cx, |pane, cx| pane.selected_paths(cx));
+    assert!(!selected.contains(&alpha), "{selected:?}");
+    let tags = cx.debug_bounds("info-tags").expect("the Tags row is a button");
+    cx.simulate_click(tags.center(), Default::default());
+    settle(&view, &mut cx);
+    let lines = view.read_with(&cx, |w, _| w.tag_editor_lines()).expect("Tags… opened");
+    assert!(lines.iter().any(|line| line.ends_with("[x] Red")), "alpha's tags: {lines:?}");
+    // Red is on all of what is edited, so Space takes it off alpha alone.
+    cx.simulate_keystrokes("down");
+    cx.run_until_parked();
+    let lines = view.read_with(&cx, |w, _| w.tag_editor_lines()).unwrap();
+    let at = |start: &dyn Fn(&str) -> bool| lines.iter().position(|line| start(line)).unwrap();
+    for _ in 0..at(&|line| line.starts_with("> ")).saturating_sub(at(&|line| line.ends_with("Red"))) {
+        cx.simulate_keystrokes("up");
+    }
+    cx.simulate_keystrokes("space enter");
+    settle(&view, &mut cx);
+    assert_eq!(disk_tags(&alpha), []);
+    assert_eq!(disk_tags(&inner), []);
+}
+
+#[gpui::test]
+fn ejecting_the_shown_volume_takes_its_tabs_home(cx: &mut TestAppContext) {
+    let root = fixture("eject-shown");
+    let stick = root.join("alpha");
+    let volume = |path: &Path| crow_macos::Volume {
+        name: "Stick".into(),
+        path: path.to_path_buf(),
+        total_bytes: 1_000_000,
+        free_bytes: 500_000,
+        ejectable: true,
+        read_only: false,
+    };
+    let (view, mut cx) = open(cx, &root);
+    let set_volumes = |cx: &mut VisualTestContext, volumes: Vec<crow_macos::Volume>| {
+        cx.update(|_, cx| cx.global_mut::<Ui>().volumes = volumes);
+        cx.run_until_parked();
+    };
+    set_volumes(&mut cx, vec![volume(&stick)]);
+    // A background tab and the active one both on the volume, one tab elsewhere.
+    cx.simulate_keystrokes("cmd-t");
+    settle(&view, &mut cx);
+    for dir in [stick.join("inner"), stick.clone()] {
+        pane(&view, &cx).update(&mut cx, |pane, cx| pane.navigate(dir, cx));
+        settle(&view, &mut cx);
+        cx.simulate_keystrokes("cmd-t");
+        settle(&view, &mut cx);
+    }
+    pane(&view, &cx).update(&mut cx, |pane, cx| pane.navigate(root.join("beta"), cx));
+    settle(&view, &mut cx);
+    let dirs = |cx: &VisualTestContext| {
+        view.read_with(cx, |w, cx| {
+            w.all_panes().map(|pane| pane.read(cx).location().as_folder().unwrap().to_path_buf()).collect::<Vec<_>>()
+        })
+    };
+    let home = cx.read(|cx| cx.global::<Ui>().home.clone());
+    let before = dirs(&cx);
+    assert_eq!(before.iter().filter(|dir| dir.starts_with(&stick)).count(), 2, "{before:?}");
+
+    // A rename drops one path and adds another: left alone.
+    set_volumes(&mut cx, vec![volume(&root.join("renamed"))]);
+    assert_eq!(dirs(&cx), before);
+    set_volumes(&mut cx, vec![volume(&stick)]);
+
+    set_volumes(&mut cx, Vec::new());
+    settle(&view, &mut cx);
+    let after = dirs(&cx);
+    let expected: Vec<_> =
+        before.iter().map(|dir| if dir.starts_with(&stick) { home.clone() } else { dir.clone() }).collect();
+    assert_eq!(after, expected);
+}
+
+#[gpui::test]
+fn info_labels_keep_their_width_in_a_narrow_column(cx: &mut TestAppContext) {
+    let root = fixture("info-narrow");
+    let (view, mut cx) = open_sized(cx, &root, 640., 600.);
+    write_config(&view, &mut cx, "settings.toml", "motion = \"off\"\n[window]\nsidebar_width = 480\n");
+    show_info_on(&view, &mut cx, "down down");
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let bounds = |cx: &mut VisualTestContext, id: &'static str| cx.debug_bounds(id).expect(id);
+    let body = bounds(&mut cx, "info-body");
+    assert!(body.size.width < px(200.), "the column is at its narrowest: {body:?}");
+    let (name, label) = (bounds(&mut cx, "info-label-Name"), bounds(&mut cx, "info-label-Permissions"));
+    assert_eq!(label.size.height, name.size.height, "Permissions stays on one line");
+    let value = bounds(&mut cx, "info-value-Permissions");
+    assert!(value.top() >= label.bottom(), "no room beside the label, so the mode goes under it: {value:?}");
+    assert!(value.right() <= body.right(), "{value:?} {body:?}");
 }

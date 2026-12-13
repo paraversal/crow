@@ -24,6 +24,7 @@ use crate::tags::Tag;
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fmt;
+use std::fs;
 use std::io;
 use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
@@ -790,6 +791,9 @@ pub enum OpError {
     TrashLocked(Vec<PathBuf>),
     /// Someone else owns the item: Crow doesn't ask for an administrator.
     NotPermitted(PathBuf),
+    /// Undo couldn't move an item out of the Trash: macOS refuses that without
+    /// Full Disk Access. The path is where the item came from.
+    TrashAccess(PathBuf),
     /// Put Back: the folder an item came from no longer exists. Nothing moved;
     /// the UI offers to recreate it.
     FolderGone(PathBuf),
@@ -853,6 +857,9 @@ impl fmt::Display for OpError {
                 many => write!(f, "{} items are locked", many.len()),
             },
             OpError::NotPermitted(p) => write!(f, "You don't have permission to change “{}”", name(p)),
+            OpError::TrashAccess(p) => {
+                write!(f, "Crow can't take “{}” out of the Trash. Allow Full Disk Access in System Settings.", name(p))
+            }
             OpError::SomeFailed { failed: 1, first } => first.fmt(f),
             OpError::SomeFailed { failed, first } => write!(f, "{first} ({} more items weren't changed)", failed - 1),
             OpError::FolderGone(p) => write!(f, "The folder “{}” no longer exists", name(p)),
@@ -1923,7 +1930,8 @@ fn undo_step(
             }
             // Nothing edits a file in the Trash, so its content indicators must still match.
             verify(trashed, expected, Match::AfterRename)?;
-            keeping_lock(&reversed.locked, trashed, || job::move_item(trashed, original, None), |_| original.clone())?;
+            keeping_lock(&reversed.locked, trashed, || job::move_item(trashed, original, None), |_| original.clone())
+                .map_err(|error| trash_refusal(error, trashed, original))?;
             let identity = identity(original).ok();
             reversed.steps.push(Step::Restored { original: original.clone(), trashed: trashed.clone(), identity });
         }
@@ -1991,6 +1999,19 @@ fn undo_step(
     Ok(())
 }
 
+/// Say that Full Disk Access is missing when `error`, from moving `trashed` back
+/// to `original`, is macOS keeping the Trash to itself: "Operation not permitted",
+/// in a folder that can't be listed either.
+fn trash_refusal(error: OpError, trashed: &Path, original: &Path) -> OpError {
+    let refused = matches!(&error, OpError::Io(_, cause) if cause.raw_os_error() == Some(libc::EPERM));
+    let unlistable = || {
+        trashed
+            .parent()
+            .is_some_and(|trash| fs::read_dir(trash).is_err_and(|e| e.kind() == io::ErrorKind::PermissionDenied))
+    };
+    if refused && unlistable() { OpError::TrashAccess(original.to_path_buf()) } else { error }
+}
+
 /// A failed attribute write, saying why: a read-only volume, a locked item or
 /// someone else's.
 pub(crate) fn metadata_error(path: &Path, error: io::Error) -> OpError {
@@ -2019,6 +2040,25 @@ pub(crate) fn tag_error(path: &Path, error: io::Error) -> OpError {
 #[cfg(test)]
 mod name_tests {
     use super::*;
+
+    #[test]
+    fn a_refusal_from_an_unreadable_trash_names_full_disk_access() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (trashed, original) = (dir.path().join("a 2.txt"), Path::new("/home/a.txt"));
+        let eperm = || OpError::Io(trashed.clone(), Arc::new(io::Error::from_raw_os_error(libc::EPERM)));
+        // A Trash that can be listed refused for some other reason.
+        assert!(matches!(trash_refusal(eperm(), &trashed, original), OpError::Io(..)));
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o100)).unwrap();
+        let refused = trash_refusal(eperm(), &trashed, original);
+        let other = trash_refusal(OpError::NotFound(trashed.clone()), &trashed, original);
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(
+            refused.to_string(),
+            "Crow can't take “a.txt” out of the Trash. Allow Full Disk Access in System Settings."
+        );
+        assert!(matches!(other, OpError::NotFound(..)), "{other:?}");
+    }
     use std::os::unix::ffi::{OsStrExt, OsStringExt};
 
     fn bytes_path(dir: &Path, name: &[u8]) -> PathBuf {

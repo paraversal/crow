@@ -251,8 +251,14 @@ struct Exits {
     connect_sheet: Option<crate::motion_ui::Leaving<connect::ConnectSheet>>,
 }
 
+fn volume_paths(cx: &App) -> Vec<PathBuf> {
+    cx.global::<Ui>().volumes.iter().map(|volume| volume.path.clone()).collect()
+}
+
 pub struct CrowWindow {
     tabs: Tabs<Panes<Entity<Pane>>>,
+    /// The mounted volumes last seen, to notice one going away.
+    volume_paths: Vec<PathBuf>,
     split_drag: Option<split::Resize>,
     split_motion: split::Motion,
     sidebar: Entity<Sidebar>,
@@ -451,6 +457,7 @@ impl CrowWindow {
             // A reloaded views.toml applies to every tab's folder at once; a changed
             // show_preview is the column's new default for this window.
             cx.observe_global::<Ui>(|this, cx| {
+                this.leave_gone_volumes(cx);
                 let default = cx.global::<Ui>().settings.show_preview;
                 this.info.update(cx, |info, cx| info.set_default(default, cx));
                 for pane in this.all_panes() {
@@ -473,6 +480,7 @@ impl CrowWindow {
             split_drag: None,
             split_motion: Default::default(),
             tabs: Tabs::new(Panes::new(pane)),
+            volume_paths: volume_paths(cx),
             sidebar,
             info,
             info_from_sidebar: false,
@@ -533,6 +541,26 @@ impl CrowWindow {
 
     fn all_panes(&self) -> impl Iterator<Item = &Entity<Pane>> {
         self.tabs.iter().flat_map(|(_, panes)| panes.iter())
+    }
+
+    /// Move every tab off a volume that was ejected or unmounted. A rename also
+    /// drops a path but adds one, and is left alone.
+    fn leave_gone_volumes(&mut self, cx: &mut Context<Self>) {
+        let now = volume_paths(cx);
+        if now == self.volume_paths {
+            return;
+        }
+        let before = std::mem::replace(&mut self.volume_paths, now);
+        if self.volume_paths.iter().any(|path| !before.contains(path)) {
+            return;
+        }
+        let home = cx.global::<Ui>().home.clone();
+        let panes: Vec<_> = self.all_panes().cloned().collect();
+        for gone in before.iter().filter(|path| !self.volume_paths.contains(path)) {
+            for pane in &panes {
+                pane.update(cx, |pane, cx| pane.leave_volume(gone, &home, cx));
+            }
+        }
     }
 
     fn pane(&self) -> &Entity<Pane> {
@@ -1050,12 +1078,12 @@ impl CrowWindow {
                 self.focus_center(window, cx);
                 cx.notify();
             }
-            InfoPaneEvent::EditTags => {
+            InfoPaneEvent::EditTags { paths } => {
                 // The Info tab shows the search's selection while search is open.
-                let paths = match &self.search {
+                let paths = paths.clone().unwrap_or_else(|| match &self.search {
                     Some(search) => search.read(cx).selected_paths(),
                     None => self.pane().read(cx).selected_paths(cx),
-                };
+                });
                 self.open_tag_editor(paths, window, cx);
             }
             InfoPaneEvent::Change { paths, change } => {
@@ -1772,10 +1800,10 @@ impl CrowWindow {
             // button that brings the sidebar back sits right after them.
             .pl(px({
                 let base = if tight { 8. } else { 12. };
-                base + (86. + 28. - base) * (1.0 - left_share)
+                base + (86. + 30. - base) * (1.0 - left_share)
             }))
             .when(left_share < 1.0, |bar| {
-                bar.child(div().absolute().top(px(14.)).left(px(84.)).opacity(1.0 - left_share).child(
+                bar.child(div().absolute().top(px(12.)).left(px(84.)).opacity(1.0 - left_share).child(
                     chrome::sidebar_toggle(
                         "show-left-sidebar",
                         "Show Left Sidebar",
@@ -4335,7 +4363,7 @@ impl Render for CrowWindow {
                         .h(px(BAND_HEIGHT))
                         .flex_none()
                         .w_full()
-                        .child(div().absolute().top(px(14.)).right(px(8.)).child(chrome::sidebar_toggle(
+                        .child(div().absolute().top(px(12.)).right(px(8.)).child(chrome::sidebar_toggle(
                             "hide-left-sidebar",
                             "Hide Left Sidebar",
                             icons::Glyph::SidebarLeft,
