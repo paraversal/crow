@@ -204,8 +204,11 @@ pub struct LoadedInfo {
 
 pub enum InfoPaneEvent {
     Navigate(PathBuf),
-    /// The Tags row: open Tags… for the items shown.
-    EditTags,
+    /// The Tags row: open Tags… for the item shown, or for the whole selection
+    /// when `paths` is `None`.
+    EditTags {
+        paths: Option<Vec<PathBuf>>,
+    },
     /// A control changed: apply it to `paths`, or to the whole selection when
     /// there are too many to have been read.
     Change {
@@ -913,7 +916,8 @@ fn single_body(
     if added.is_some() {
         body = body.child(field("Added", div().child(format_time(added)), theme));
     }
-    body = body.child(field("Tags", tags_value(tags, tags_muted, theme, cx), theme));
+    let shown = Some(vec![entry.path.clone()]);
+    body = body.child(field("Tags", tags_value(tags, tags_muted, shown, theme, cx), theme));
     body = body.child(field("Permissions", div().font_family("Menlo").child(mode), theme));
     // A link's permissions shown here are its target's, so they are not edited.
     body = if entry.is_symlink {
@@ -961,12 +965,18 @@ fn many_body(
         .child(field("Kind", div().child(kind), theme))
         .child(field("Size", div().child(size), theme))
         .child(field("Where", where_value, theme))
-        .child(field("Tags", tags_value(tags, tags_muted, theme, cx), theme))
+        .child(field("Tags", tags_value(tags, tags_muted, None, theme, cx), theme))
         .children(pane.control_rows(None, theme, window, cx))
 }
 
 /// The Tags value: a button that opens Tags… for the items shown.
-fn tags_value(tags: String, muted: bool, theme: &Theme, cx: &mut Context<InfoPane>) -> AnyElement {
+fn tags_value(
+    tags: String,
+    muted: bool,
+    paths: Option<Vec<PathBuf>>,
+    theme: &Theme,
+    cx: &mut Context<InfoPane>,
+) -> AnyElement {
     div()
         .id("info-tags")
         .debug_selector(|| "info-tags".into())
@@ -976,7 +986,7 @@ fn tags_value(tags: String, muted: bool, theme: &Theme, cx: &mut Context<InfoPan
         // The accent colour, as the Where button: the Info tab's one colour for "click me".
         .text_color(color(theme.role(if muted { "fg-muted" } else { "accent" })))
         .hover(|style| style.underline())
-        .on_click(cx.listener(|_, _, _, cx| cx.emit(InfoPaneEvent::EditTags)))
+        .on_click(cx.listener(move |_, _, _, cx| cx.emit(InfoPaneEvent::EditTags { paths: paths.clone() })))
         .child(tags)
         .into_any_element()
 }
@@ -1033,22 +1043,27 @@ fn where_value(parent: Option<&Path>, home: &Path, theme: &Theme, cx: &mut Conte
 }
 
 fn field(label: &str, value: impl IntoElement, theme: &Theme) -> Div {
+    let selector = format!("info-label-{label}");
+    let value_selector = format!("info-value-{label}");
+    // The label never narrows below its own text, so a narrow column doesn't break a
+    // word; the value moves under it when there is no room beside it.
     div()
         .flex()
+        .flex_wrap()
         .items_start()
-        .gap_3()
+        .gap_x_3()
         .py_1()
         .border_b_1()
         .border_color(crate::style::hairline(theme))
         .child(
             div()
-                .w(px(84.))
-                .max_w(relative(0.4))
+                .min_w(px(84.))
+                .max_w(relative(1.))
                 .flex_none()
                 .text_color(color(theme.role("fg-muted")))
-                .child(label.to_owned()),
+                .child(div().debug_selector(move || selector).child(label.to_owned())),
         )
-        .child(div().flex_1().min_w_0().child(value))
+        .child(div().debug_selector(move || value_selector).flex_1().min_w(px(80.)).child(value))
 }
 
 fn real_load(target: &InfoTarget) -> LoadedInfo {
