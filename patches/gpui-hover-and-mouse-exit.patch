@@ -1,8 +1,8 @@
 diff --git a/crates/gpui/src/window.rs b/crates/gpui/src/window.rs
-index 55a9218..da818e9 100644
+index 8c9624f5..e4e71bd9 100644
 --- a/crates/gpui/src/window.rs
 +++ b/crates/gpui/src/window.rs
-@@ -2248,6 +2248,12 @@ impl Window {
+@@ -2606,6 +2606,12 @@ impl Window {
                              .retain(|callback| callback(window, cx));
  
                          window.bounds_changed(cx);
@@ -15,7 +15,7 @@ index 55a9218..da818e9 100644
                          window.refresh();
  
                          SystemWindowTabController::update_last_active(cx, window.handle.id);
-@@ -6211,6 +6217,14 @@ impl Window {
+@@ -6960,6 +6966,14 @@ impl Window {
          } else if let Some(touch_event) = event.touch_event() {
              self.dispatch_touch_event(touch_event, cx);
          }
@@ -30,17 +30,11 @@ index 55a9218..da818e9 100644
          if let PlatformInput::LongPress(long_press) = &event {
              match long_press.phase {
                  crate::TouchPhase::Started if !self.default_prevented => {
-@@ -8436,13 +8450,82 @@ mod tests {
-         Context, CursorStyle, DispatchPhase, DragMoveEvent, Empty, ExternalDragPayload,
-         ExternalPaths, FileDragPaths, FileDropEvent, FocusHandle, InputEvent as _,
-         InteractiveElement as _, IntoElement, KeyDownEvent, Keystroke, LongPressEvent, MouseButton,
--        MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, PlatformInput, Point,
-+        MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, PlatformInput, Point,
-         Render, RequestFrameOptions, ScaledPixels, StatefulInteractiveElement as _, Styled,
-         TestAppContext, ThermalState, TouchDragEvent, TouchEvent, TouchId, TouchPhase, Underline,
--        UnderlineStyle, Window, WindowAppearance, WindowOptions, canvas, div, hsla, point, px,
-+        UnderlineStyle, VisualTestContext, Window, WindowAppearance, WindowOptions, canvas, div, hsla, point, px,
-         size,
+@@ -9199,8 +9213,78 @@ mod tests {
+         TouchDragEvent, TouchEvent, TouchId, TouchPhase, Underline, UnderlineStyle, Window,
+         WindowAppearance, WindowBounds, WindowOptions, canvas, div, hsla, point,
+         prelude::FluentBuilder as _, px, size,
++    MouseExitEvent, VisualTestContext,
      };
  
 +    #[gpui::test]

@@ -124,6 +124,10 @@ actions!(
         GoToTrash,
         /// Go ▸ Recents (⇧⌘F): the documents you opened, newest first.
         GoToRecents,
+        /// Go ▸ Connect to Server…: mount an SMB, AFP, NFS or WebDAV share.
+        ConnectToServer,
+        /// The bottom bar's Cancel beside "Connecting to …".
+        StopConnecting,
         CopyFiles,
         CutFiles,
         PasteFiles,

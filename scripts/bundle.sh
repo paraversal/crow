@@ -44,7 +44,7 @@ for arg in "$@"; do
   esac
 done
 
-[ -d vendor/zed/.git ] || ./scripts/fetch-gpui.sh
+[ -d vendor/gpui/.git ] || ./scripts/fetch-gpui.sh
 
 pkgid=$(cargo pkgid -p crow-app)
 version=${pkgid##*[@#]}

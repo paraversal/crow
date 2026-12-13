@@ -1,6 +1,6 @@
 # AGENTS.md — Crow
 
-Crow is a Finder-style file explorer for macOS in Rust on GPUI (vendored Zed, `vendor/`, fetched by `scripts/fetch-gpui.sh`). Read `README.md` (layout, config, keys) and `docs/testing.md` (tests, bench, hand checks).
+Crow is a Finder-style file explorer for macOS in Rust on GPUI ([zed-industries/gpui](https://github.com/zed-industries/gpui) at a pinned commit, patched, in `vendor/gpui`, fetched by `scripts/fetch-gpui.sh`). Read `README.md` (layout, config, keys) and `docs/testing.md` (tests, bench, hand checks).
 
 ## Working on a plan
 Everything under `docs/plans/` is local (ignored): milestone status in `docs/plans/ROADMAP.md`, the M9 index at `docs/plans/done/m9/README.md`, untriaged work in `docs/plans/inbox.md`, implementation plans, fix lists, progress logs and the UI-overhaul boards. Implement them with the personal `execute-plan` skill. Keep the `<plan>.progress.md` beside its plan current after every step, and **ask the user about anything unclear or undecided instead of choosing yourself.** Give the critic the plan and progress paths at hand-off. From a separate worktree, use the paths in the checkout that holds the local files.
@@ -54,7 +54,7 @@ A change that adds or removes a feature updates `docs/features.md` in the same c
 One branch and PR per milestone or fix list; squash-merged to `main` by the user after CI is green and they've hand-tested. Don't merge yourself. `./scripts/bundle.sh` builds `target/bundle/Crow.app` for hand tests.
 
 ## Ignore
-`vendor/zed/CLAUDE.md` and other files under `vendor/` describe Zed's own repo. Their rules (e.g. editing README banners, PR title formats) don't apply to Crow.
+`vendor/gpui/AGENTS.md` and other files under `vendor/` describe GPUI's own repo. Their rules (e.g. editing README banners, PR title formats) don't apply to Crow.
 
 <!-- OPENWIKI:START -->
 

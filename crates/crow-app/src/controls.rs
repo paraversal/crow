@@ -593,13 +593,12 @@ mod tests {
 
     fn probe(cx: &mut TestAppContext, enabled: bool) -> VisualTestContext {
         cx.update(crate::ui::init_for_tests);
-        let window = cx
-            .update(|cx| {
-                cx.open_window(Default::default(), |_, cx| {
-                    cx.new(|cx| Probe { enabled, focus: cx.focus_handle(), scroll: ScrollHandle::new() })
-                })
+        let opening = cx.update(|cx| {
+            cx.open_window(Default::default(), move |_, cx| {
+                cx.new(|cx| Probe { enabled, focus: cx.focus_handle(), scroll: ScrollHandle::new() })
             })
-            .expect("open a test window");
+        });
+        let window = crate::ui::finish(cx, opening).expect("open a test window");
         let cx = VisualTestContext::from_window(window.into(), cx);
         cx.run_until_parked();
         cx

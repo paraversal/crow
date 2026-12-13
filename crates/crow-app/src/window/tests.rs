@@ -748,10 +748,11 @@ fn side_dividers_resize_and_left_width_persists(app: &mut TestAppContext) {
     cx.simulate_mouse_up(end, gpui::MouseButton::Left, modifiers);
     settle(&view, &mut cx);
     assert_eq!(saved_width(), 390);
-    let new_window = cx.update(|_, cx| {
+    let opening = cx.update(|_, cx| {
         ui::reload_config(cx);
-        super::open(root.join("alpha"), false, None, cx).expect("open another window")
+        super::open(root.join("alpha"), false, None, cx)
     });
+    let new_window = ui::finish(&cx.cx, opening).expect("open another window");
     let new_view = new_window.root(app).expect("root view");
     let mut other = VisualTestContext::from_window(new_window.into(), app);
     settle(&new_view, &mut other);
@@ -963,9 +964,9 @@ fn open_untouched(
         before(cx);
     });
     let dir = dir.to_path_buf();
-    let window: WindowHandle<CrowWindow> = cx
-        .update(|cx| cx.open_window(options, |window, cx| cx.new(|cx| CrowWindow::new(dir, false, None, window, cx))))
-        .expect("open window");
+    let opening = cx
+        .update(|cx| cx.open_window(options, |window, cx| cx.new(|cx| CrowWindow::new(dir, false, None, window, cx))));
+    let window: WindowHandle<CrowWindow> = crate::ui::finish(cx, opening).expect("open window");
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     let view = window.root(&mut cx).expect("root view");
     settle(&view, &mut cx);
@@ -1748,18 +1749,18 @@ fn sidebar_click_shows_fill_before_window_confirms_navigation(cx: &mut TestAppCo
 
     // Render the sidebar on its own so the click emits navigation but the
     // browser cannot confirm it before we inspect the first frame.
-    let window = cx
-        .update(|cx| {
-            cx.open_window(WindowOptions::default(), |window, cx| {
-                cx.new(|cx| {
-                    let mut sidebar = Sidebar::new(cx);
-                    sidebar.set_current(root.join("alpha"), cx);
-                    window.focus(&sidebar.focus_handle(cx), cx);
-                    sidebar
-                })
+    let current = root.join("alpha");
+    let opening = cx.update(|cx| {
+        cx.open_window(WindowOptions::default(), move |window, cx| {
+            cx.new(|cx| {
+                let mut sidebar = Sidebar::new(cx);
+                sidebar.set_current(current, cx);
+                window.focus(&sidebar.focus_handle(cx), cx);
+                sidebar
             })
         })
-        .expect("sidebar window");
+    });
+    let window = crate::ui::finish(cx, opening).expect("sidebar window");
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     let sidebar = window.root(&mut cx).expect("sidebar");
     cx.run_until_parked();
@@ -13565,8 +13566,8 @@ fn conflicts_ask_first_and_keep_both_by_default(cx: &mut TestAppContext) {
 }
 
 fn second_window(cx: &mut VisualTestContext, dir: &Path) -> (Entity<CrowWindow>, VisualTestContext) {
-    let handle =
-        cx.update(|_, cx| crate::window::open(dir.to_path_buf(), false, None, cx)).expect("open a second window");
+    let opening = cx.update(|_, cx| crate::window::open(dir.to_path_buf(), false, None, cx));
+    let handle = crate::ui::finish(&cx.cx, opening).expect("open a second window");
     let mut second = VisualTestContext::from_window(handle.into(), cx);
     let view = handle.root(&mut second).expect("second root view");
     (view, second)
@@ -17047,14 +17048,12 @@ fn settings_default_view_reaches_two_browser_windows(cx: &mut TestAppContext) {
     let (first, mut fcx) = open(cx, &tree.path);
     let second_dir = tree.path.join("second");
     std::fs::create_dir_all(&second_dir).unwrap();
-    let second: WindowHandle<CrowWindow> = fcx
-        .cx
-        .update(|cx| {
-            cx.open_window(WindowOptions::default(), |window, cx| {
-                cx.new(|cx| CrowWindow::new(second_dir.clone(), false, None, window, cx))
-            })
+    let opening = fcx.cx.update(|cx| {
+        cx.open_window(WindowOptions::default(), move |window, cx| {
+            cx.new(|cx| CrowWindow::new(second_dir, false, None, window, cx))
         })
-        .expect("second window");
+    });
+    let second: WindowHandle<CrowWindow> = crate::ui::finish(&fcx.cx, opening).expect("second window");
     let mut scx = VisualTestContext::from_window(second.into(), &fcx.cx);
     let second_view = second.root(&mut scx).expect("second root");
     settle(&second_view, &mut scx);
@@ -18593,13 +18592,11 @@ fn first_launch_asks_once_and_show_tips_writes_auto(cx: &mut TestAppContext) {
 
     // A relaunch reads the answer and does not ask again.
     cx.update(|_, cx| crate::onboarding::init(cx));
-    let window: WindowHandle<CrowWindow> = cx
-        .update(|_, cx| {
-            cx.open_window(Default::default(), |window, cx| {
-                cx.new(|cx| CrowWindow::new(root.to_path_buf(), false, None, window, cx))
-            })
-        })
-        .expect("second window");
+    let dir = root.to_path_buf();
+    let opening = cx.update(|_, cx| {
+        cx.open_window(Default::default(), move |window, cx| cx.new(|cx| CrowWindow::new(dir, false, None, window, cx)))
+    });
+    let window: WindowHandle<CrowWindow> = crate::ui::finish(&cx.cx, opening).expect("second window");
     let second = window.root(&mut cx).expect("second root");
     assert!(!onboarding_sheet_open(&second, &cx), "the answer survives the relaunch");
 }
@@ -22332,13 +22329,17 @@ fn the_bar_shares_one_slot_between_a_scan_a_download_and_sizing(cx: &mut TestApp
     assert!(activity(&state).is_none());
     state.sizing = Some((12, 40));
     let sizing = activity(&state).expect("sizing");
-    assert_eq!((sizing.id, sizing.fraction, sizing.stoppable), ("bar-sizing", Some(0.3), false));
+    assert_eq!((sizing.id, sizing.fraction, sizing.stop), ("bar-sizing", Some(0.3), None));
     assert_eq!(sizing.spoken.as_ref(), "Sizing 12 of 40 folders");
     state.downloading = Some(3);
     assert_eq!(activity(&state).expect("download").id, "bar-downloading");
     state.scan = Some(("Scanning x · 5 items".to_owned(), None));
     let scan = activity(&state).expect("scan");
-    assert_eq!((scan.id, scan.stoppable), ("bar-scan", true), "a scan the user asked for wins");
+    assert_eq!(
+        (scan.id, scan.stop),
+        ("bar-scan", Some(crate::bottom_bar::Stop::Scan)),
+        "a scan the user asked for wins"
+    );
 }
 
 fn history(cx: &VisualTestContext) -> Vec<(String, String)> {
@@ -25277,4 +25278,371 @@ fn dropping_files_onto_trash_sidebar_or_pane_uses_request_trash(cx: &mut TestApp
     drop_at(&mut cx, trash_row, vec![already_trashed], gpui::Modifiers::default(), Default::default());
     settle(&view, &mut cx);
     assert_eq!(cx.read(|cx| cx.global::<Operations>().log.len()), log_len, "no-op for items already in Trash");
+}
+
+// ----- Connect to Server (M12 D1). The mounter is always the fake one. -----
+
+fn connect_lines(view: &Entity<CrowWindow>, cx: &VisualTestContext) -> Option<Vec<String>> {
+    view.read_with(cx, |w, cx| w.connect_sheet_lines(cx))
+}
+
+/// Answer the pending mount as the system would.
+fn finish_mount(cx: &mut VisualTestContext, result: Result<PathBuf, crow_macos::MountError>) -> bool {
+    let answered = cx.update(|_, cx| crate::effects::recording(cx).expect("recording effects").finish_mount(result));
+    cx.run_until_parked();
+    answered
+}
+
+fn mount_calls(cx: &mut VisualTestContext) -> Vec<crate::effects::Call> {
+    use crate::effects::Call;
+    let mut calls = effect_calls(cx);
+    calls.retain(|call| matches!(call, Call::MountServer(_) | Call::CancelMount(_)));
+    calls
+}
+
+fn open_connect(view: &Entity<CrowWindow>, cx: &mut VisualTestContext) {
+    cx.dispatch_action(crate::actions::ConnectToServer);
+    cx.run_until_parked();
+    settle(view, cx);
+    assert!(connect_lines(view, cx).is_some(), "the sheet is open");
+}
+
+fn connect_to(view: &Entity<CrowWindow>, cx: &mut VisualTestContext, address: &str) {
+    open_connect(view, cx);
+    cx.simulate_input(address);
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert!(connect_lines(view, cx).is_none(), "Return in the field connects and closes");
+}
+
+fn servers_toml(cx: &VisualTestContext) -> String {
+    std::fs::read_to_string(config_dir(cx).join("servers.toml")).unwrap_or_default()
+}
+
+fn message_line(cx: &VisualTestContext) -> Option<(String, bool)> {
+    cx.read(|cx| cx.global::<Operations>().message.as_ref().map(|(text, error)| (text.to_string(), *error)))
+}
+
+#[gpui::test]
+fn connect_to_server_mounts_from_the_palette_and_shows_the_folder(cx: &mut TestAppContext) {
+    use crate::effects::Call;
+    let root = fixture("connect");
+    let share = root.join("alpha");
+    let (view, mut cx) = open(cx, &root);
+    settle(&view, &mut cx);
+    cx.simulate_keystrokes("cmd-k");
+    cx.simulate_input(">connect to server");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(connect_lines(&view, &cx), Some(vec![String::new()]), "nothing listed yet");
+    let found = violations(&view, &mut cx);
+    assert!(found.is_empty(), "{found:?}");
+    effect_calls(&mut cx);
+
+    // A bare host with a password typed: smb, and the password goes nowhere.
+    cx.simulate_input("sam:hunter2@nas/Media Files");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(mount_calls(&mut cx), [Call::MountServer("smb://nas/Media%20Files".into())]);
+    let state = bar_state(&view, &mut cx);
+    let activity = crate::bottom_bar::activity(&state).expect("a line while it mounts");
+    assert_eq!(
+        (activity.id, activity.label.as_ref(), activity.stop),
+        ("bar-connect", "Connecting to nas/Media Files…", Some(crate::bottom_bar::Stop::Connection))
+    );
+    assert_eq!(dir(&view, &cx), root.path, "nothing moves until it is mounted");
+
+    assert!(finish_mount(&mut cx, Ok(share.clone())));
+    settle(&view, &mut cx);
+    assert_eq!(dir(&view, &cx), share);
+    assert_eq!(bar_state(&view, &mut cx).connecting, None);
+    assert_eq!(mount_calls(&mut cx), [], "a finished mount is not cancelled");
+    let recent = cx.read(|cx| cx.global::<Ui>().recent_servers.addresses());
+    assert_eq!(recent.iter().map(ToString::to_string).collect::<Vec<_>>(), ["smb://nas/Media Files"]);
+    // It is offered again, and nothing Crow wrote holds the name or password.
+    let file = cx.read(|cx| cx.global::<Ui>().state_dir.join("recent-servers.json"));
+    wait_until(&mut cx, "recent-servers.json", |_| file.is_file());
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert!(!text.contains("hunter2") && !text.contains("sam"), "{text}");
+    open_connect(&view, &mut cx);
+    assert_eq!(connect_lines(&view, &cx), Some(vec![String::new(), "smb://nas/Media Files".into()]));
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert_eq!(connect_lines(&view, &cx), None);
+    let list = pane(&view, &cx).read_with(&cx, |p, _| p.focus_handle().clone());
+    assert!(cx.update(|window, _| list.is_focused(window)), "Esc gives the keys back to the list");
+}
+
+#[gpui::test]
+fn connecting_is_cancelled_by_escape_the_bar_button_and_a_newer_connect(cx: &mut TestAppContext) {
+    use crate::effects::Call;
+    let root = fixture("connect-cancel");
+    let (view, mut cx) = open(cx, &root);
+    settle(&view, &mut cx);
+
+    // Esc.
+    connect_to(&view, &mut cx, "one");
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert_eq!(bar_state(&view, &mut cx).connecting, None);
+    assert_eq!(mount_calls(&mut cx), [Call::MountServer("smb://one".into()), Call::CancelMount("smb://one".into())]);
+    // A late answer (the real mounter gives none) changes nothing.
+    finish_mount(&mut cx, Ok(root.join("alpha")));
+    settle(&view, &mut cx);
+    assert_eq!(dir(&view, &cx), root.path);
+    assert!(cx.read(|cx| cx.global::<Ui>().recent_servers.addresses().is_empty()));
+
+    // The bar's Stop button.
+    connect_to(&view, &mut cx, "two");
+    settle(&view, &mut cx);
+    let button = cx.debug_bounds("bar-stop-connect").expect("the Stop button");
+    cx.simulate_click(button.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
+    assert_eq!(mount_calls(&mut cx), [Call::MountServer("smb://two".into()), Call::CancelMount("smb://two".into())]);
+
+    // A second connect gives up on the first.
+    connect_to(&view, &mut cx, "three");
+    connect_to(&view, &mut cx, "four");
+    assert_eq!(
+        mount_calls(&mut cx),
+        [
+            Call::MountServer("smb://three".into()),
+            Call::CancelMount("smb://three".into()),
+            Call::MountServer("smb://four".into()),
+        ]
+    );
+    assert_eq!(bar_state(&view, &mut cx).connecting.as_deref(), Some("Connecting to four…"));
+}
+
+#[gpui::test]
+fn a_failed_connection_says_why_and_a_bad_address_stays_in_the_sheet(cx: &mut TestAppContext) {
+    let root = fixture("connect-fail");
+    let (view, mut cx) = open(cx, &root);
+    settle(&view, &mut cx);
+
+    connect_to(&view, &mut cx, "nas");
+    finish_mount(&mut cx, Err(crow_macos::MountError::Failed("No route to host".into())));
+    assert_eq!(message_line(&cx), Some(("Can't connect to “nas”: No route to host".into(), true)));
+    assert_eq!(bar_state(&view, &mut cx).connecting, None);
+    assert_eq!(dir(&view, &cx), root.path);
+    assert!(cx.read(|cx| cx.global::<Ui>().recent_servers.addresses().is_empty()), "only what mounted");
+
+    // Closing the system's window says nothing.
+    connect_to(&view, &mut cx, "nas");
+    finish_mount(&mut cx, Err(crow_macos::MountError::Cancelled));
+    assert_eq!(message_line(&cx), None);
+    assert_eq!(bar_state(&view, &mut cx).connecting, None);
+
+    effect_calls(&mut cx);
+    open_connect(&view, &mut cx);
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(message_line(&cx), Some(("Type a server address".into(), true)));
+    cx.simulate_input("ftp://old");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(connect_lines(&view, &cx).map(|lines| lines[0].clone()), Some("ftp://old".into()));
+    assert!(message_line(&cx).is_some_and(|(text, error)| error && text.contains("ftp://")));
+    assert_eq!(mount_calls(&mut cx), []);
+}
+
+#[gpui::test]
+fn favorite_servers_are_added_listed_and_removed_by_keyboard(cx: &mut TestAppContext) {
+    use crate::effects::Call;
+    let root = fixture("connect-favorites");
+    let (view, mut cx) = open(cx, &root);
+    settle(&view, &mut cx);
+    write_config(&view, &mut cx, "servers.toml", "# mine\n\n[[server]]\naddress = \"afp://attic/Old\" # keep\n");
+    cx.update(|_, cx| crate::ui::record_server(&crow_core::ServerAddress::parse("seen").unwrap(), cx));
+
+    open_connect(&view, &mut cx);
+    assert_eq!(connect_lines(&view, &cx).unwrap(), ["", "*afp://attic/Old", "smb://seen"]);
+    // Type one, Tab to +, Return: written to servers.toml, comments kept, sheet open.
+    cx.simulate_input("nas/media");
+    cx.simulate_keystrokes("tab enter");
+    wait_until(&mut cx, "the favorite", |cx| {
+        connect_lines(&view, cx).is_some_and(|lines| lines.contains(&"> *smb://nas/media".to_owned()))
+    });
+    let text = servers_toml(&cx);
+    assert!(text.contains("# mine") && text.contains("# keep"), "{text}");
+    assert!(text.contains("address = \"smb://nas/media\""), "{text}");
+    let found = violations(&view, &mut cx);
+    assert!(found.is_empty(), "{found:?}");
+
+    // Tab goes on to − (+ is off now), then the list; Up and Down fill the field.
+    cx.simulate_keystrokes("tab tab");
+    cx.simulate_keystrokes("down");
+    assert_eq!(
+        connect_lines(&view, &cx).unwrap(),
+        ["smb://seen", "*afp://attic/Old", "*smb://nas/media", "> smb://seen"]
+    );
+    cx.simulate_keystrokes("up up");
+    assert_eq!(connect_lines(&view, &cx).unwrap()[..2], ["afp://attic/Old", "> *afp://attic/Old"]);
+    // Delete takes the favorite off; a recent server is not removable.
+    cx.simulate_keystrokes("backspace");
+    wait_until(&mut cx, "the removal", |cx| {
+        connect_lines(&view, cx).is_some_and(|lines| !lines.iter().any(|line| line.contains("*afp")))
+    });
+    let text = servers_toml(&cx);
+    assert!(text.contains("# mine") && !text.contains("attic"), "{text}");
+    cx.simulate_keystrokes("down down");
+    assert_eq!(connect_lines(&view, &cx).unwrap()[0], "smb://seen");
+    cx.simulate_keystrokes("backspace");
+    cx.run_until_parked();
+    assert_eq!(connect_lines(&view, &cx).unwrap(), ["smb://seen", "*smb://nas/media", "> smb://seen"]);
+
+    // Return on a highlighted line connects to it.
+    effect_calls(&mut cx);
+    cx.simulate_keystrokes("up enter");
+    cx.run_until_parked();
+    assert_eq!(connect_lines(&view, &cx), None);
+    assert_eq!(mount_calls(&mut cx), [Call::MountServer("smb://nas/media".into())]);
+}
+
+#[gpui::test]
+fn the_server_list_takes_vim_keys_and_shift_tab_reaches_the_buttons(cx: &mut TestAppContext) {
+    let root = fixture("connect-vim");
+    let (view, mut cx) = open(cx, &root);
+    settle(&view, &mut cx);
+    write_config(&view, &mut cx, "settings.toml", "keymap = \"vim\"\n");
+    write_config(&view, &mut cx, "servers.toml", "[[server]]\naddress = \"one\"\n[[server]]\naddress = \"two\"\n");
+    open_connect(&view, &mut cx);
+    // j and k are letters in the field.
+    cx.simulate_input("jk");
+    assert_eq!(connect_lines(&view, &cx).unwrap()[0], "jk");
+    cx.simulate_keystrokes("down j");
+    assert_eq!(connect_lines(&view, &cx).unwrap(), ["smb://two", "*smb://one", "> *smb://two"]);
+    cx.simulate_keystrokes("k");
+    assert_eq!(connect_lines(&view, &cx).unwrap()[0], "smb://one");
+    // Up from the first line is the field again, where k types.
+    cx.simulate_keystrokes("k");
+    cx.simulate_input("x");
+    assert_eq!(connect_lines(&view, &cx).unwrap()[0], "smb://onex");
+    // Shift-Tab from the field reaches Connect, then Cancel; Return presses Cancel.
+    effect_calls(&mut cx);
+    cx.simulate_keystrokes("shift-tab shift-tab enter");
+    cx.run_until_parked();
+    assert_eq!(connect_lines(&view, &cx), None);
+    assert_eq!(mount_calls(&mut cx), []);
+}
+
+#[gpui::test]
+fn a_broken_servers_file_is_reported_and_left_alone(cx: &mut TestAppContext) {
+    let root = fixture("connect-broken");
+    let (view, mut cx) = open(cx, &root);
+    settle(&view, &mut cx);
+    let broken = "[[server]]\naddres = \"nas\"\n";
+    write_config(&view, &mut cx, "servers.toml", broken);
+    let issue = cx.read(crate::ui::config_error_file).expect("the file is reported");
+    assert!(issue.0.starts_with("servers.toml line "), "{}", issue.0);
+    open_connect(&view, &mut cx);
+    cx.simulate_input("nas");
+    // Tab skips + and −, which are off.
+    cx.simulate_keystrokes("tab enter");
+    cx.run_until_parked();
+    assert_eq!(connect_lines(&view, &cx), None, "Tab reached Cancel");
+    assert_eq!(servers_toml(&cx), broken);
+}
+
+#[gpui::test]
+fn a_mount_that_arrives_after_moving_on_leaves_the_window_where_it_is(cx: &mut TestAppContext) {
+    let root = fixture("connect-moved");
+    let share = root.join("alpha");
+    let (view, mut cx) = open(cx, &root);
+    settle(&view, &mut cx);
+    let connected = Some(("Connected to “nas”".to_owned(), false));
+
+    // Another folder.
+    connect_to(&view, &mut cx, "nas");
+    cx.simulate_keystrokes("cmd-up");
+    settle(&view, &mut cx);
+    let moved = dir(&view, &cx);
+    assert_ne!(moved, root.path);
+    finish_mount(&mut cx, Ok(share.clone()));
+    settle(&view, &mut cx);
+    assert_eq!(dir(&view, &cx), moved);
+    assert_eq!(message_line(&cx), connected);
+    assert_eq!(bar_state(&view, &mut cx).connecting, None);
+    assert_eq!(cx.read(|cx| cx.global::<Ui>().recent_servers.addresses().len()), 1, "it did connect");
+
+    // Away and back again is the same place, so the share is shown.
+    cx.simulate_keystrokes("cmd-[");
+    settle(&view, &mut cx);
+    assert_eq!(dir(&view, &cx), root.path);
+    connect_to(&view, &mut cx, "nas");
+    cx.simulate_keystrokes("cmd-up cmd-[");
+    settle(&view, &mut cx);
+    finish_mount(&mut cx, Ok(share.clone()));
+    settle(&view, &mut cx);
+    assert_eq!(dir(&view, &cx), share);
+}
+
+#[gpui::test]
+fn a_mount_that_arrives_on_another_tab_moves_neither_tab(cx: &mut TestAppContext) {
+    let root = fixture("connect-tab");
+    let share = root.join("alpha");
+    let (view, mut cx) = open(cx, &root);
+    settle(&view, &mut cx);
+
+    connect_to(&view, &mut cx, "nas");
+    cx.simulate_keystrokes("cmd-t");
+    settle(&view, &mut cx);
+    assert_eq!(view.read_with(&cx, |w, _| w.tab_count()), 2);
+    let second = pane(&view, &cx);
+    finish_mount(&mut cx, Ok(share));
+    settle(&view, &mut cx);
+    assert_eq!(pane(&view, &cx), second, "the tab stays in front");
+    assert_eq!(dir(&view, &cx), root.path);
+    assert_eq!(message_line(&cx), Some(("Connected to “nas”".to_owned(), false)));
+    cx.simulate_keystrokes("cmd-shift-[");
+    settle(&view, &mut cx);
+    assert_ne!(pane(&view, &cx), second);
+    assert_eq!(dir(&view, &cx), root.path, "nor does the tab that asked");
+}
+
+#[gpui::test]
+fn a_mount_takes_no_keys_from_the_palette_or_a_rename(cx: &mut TestAppContext) {
+    let root = fixture("connect-busy");
+    let share = root.join("alpha");
+    let (view, mut cx) = open(cx, &root);
+    settle(&view, &mut cx);
+
+    connect_to(&view, &mut cx, "nas");
+    cx.simulate_keystrokes("cmd-k");
+    finish_mount(&mut cx, Ok(share.clone()));
+    settle(&view, &mut cx);
+    assert_eq!(dir(&view, &cx), root.path);
+    assert!(cx.update(|window, cx| view.read(cx).text_focused(window, cx)), "the palette keeps the keys");
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+
+    connect_to(&view, &mut cx, "nas");
+    cx.simulate_keystrokes("down enter");
+    settle(&view, &mut cx);
+    assert!(pane(&view, &cx).read_with(&cx, |p, _| p.is_renaming()));
+    finish_mount(&mut cx, Ok(share));
+    settle(&view, &mut cx);
+    assert_eq!(dir(&view, &cx), root.path);
+    assert!(pane(&view, &cx).read_with(&cx, |p, _| p.is_renaming()), "the rename goes on");
+}
+
+#[gpui::test]
+fn a_mount_that_arrives_after_stepping_into_a_column_leaves_it_there(cx: &mut TestAppContext) {
+    let root = fixture("connect-column");
+    let share = root.join("alpha");
+    let (view, mut cx) = open(cx, &root);
+    settle(&view, &mut cx);
+    cx.simulate_keystrokes("cmd-3 down");
+    settle(&view, &mut cx);
+
+    // Right steps into the next column: another folder, though the tab's location is the same.
+    connect_to(&view, &mut cx, "nas");
+    cx.simulate_keystrokes("right");
+    settle(&view, &mut cx);
+    let moved = dir(&view, &cx);
+    assert_eq!(moved, root.join("beta"));
+    finish_mount(&mut cx, Ok(share));
+    settle(&view, &mut cx);
+    assert_eq!(dir(&view, &cx), moved);
+    assert_eq!(message_line(&cx), Some(("Connected to “nas”".to_owned(), false)));
 }

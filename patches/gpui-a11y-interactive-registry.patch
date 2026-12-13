@@ -1,6 +1,8 @@
+diff --git a/crates/gpui/src/elements/div.rs b/crates/gpui/src/elements/div.rs
+index 9cdf9da5..bc2e013c 100644
 --- a/crates/gpui/src/elements/div.rs
 +++ b/crates/gpui/src/elements/div.rs
-@@ -2636,6 +2636,22 @@
+@@ -2654,6 +2654,22 @@ impl Interactivity {
                          .record_debug_bounds(debug_selector.clone(), bounds);
                  }
  
@@ -14,7 +16,7 @@
 +                    window.next_frame.record_interactive_element(crate::InteractiveElementInfo {
 +                        role: self.override_role,
 +                        label: self.aria.label.clone(),
-+                        disabled: self.aria.disabled,
++                        disabled: Some(self.aria.disabled),
 +                        selector: self.debug_selector.clone(),
 +                        bounds,
 +                    });
@@ -23,9 +25,11 @@
                  self.paint_hover_group_handler(window, cx);
  
                  if style.visibility == Visibility::Hidden {
+diff --git a/crates/gpui/src/window.rs b/crates/gpui/src/window.rs
+index cbb6317b..17a549e4 100644
 --- a/crates/gpui/src/window.rs
 +++ b/crates/gpui/src/window.rs
-@@ -1047,6 +1047,24 @@
+@@ -1059,6 +1059,24 @@ pub(crate) struct DeferredDraw {
      accessed_entities: FxHashSet<EntityId>,
  }
  
@@ -50,7 +54,7 @@
  pub(crate) struct Frame {
      pub(crate) focus: Option<FocusId>,
      pub(crate) window_active: bool,
-@@ -1065,6 +1083,8 @@
+@@ -1078,6 +1096,8 @@ pub(crate) struct Frame {
      pub(crate) debug_bounds: FxHashMap<String, Bounds<Pixels>>,
      #[cfg(any(test, feature = "test-support"))]
      debug_bounds_records: Vec<(String, Bounds<Pixels>)>,
@@ -59,7 +63,7 @@
      #[cfg(any(feature = "inspector", debug_assertions))]
      pub(crate) next_inspector_instance_ids: FxHashMap<Rc<crate::InspectorElementPath>, usize>,
      #[cfg(any(feature = "inspector", debug_assertions))]
-@@ -1102,6 +1122,11 @@
+@@ -1116,6 +1136,11 @@ impl Frame {
          self.debug_bounds_records.push((selector, bounds));
      }
  
@@ -71,7 +75,7 @@
      pub(crate) fn new(dispatch_tree: DispatchTree) -> Self {
          Frame {
              focus: None,
-@@ -1122,6 +1147,8 @@
+@@ -1137,6 +1162,8 @@ impl Frame {
              debug_bounds: FxHashMap::default(),
              #[cfg(any(test, feature = "test-support"))]
              debug_bounds_records: Vec::new(),
@@ -80,7 +84,7 @@
  
              #[cfg(any(feature = "inspector", debug_assertions))]
              next_inspector_instance_ids: FxHashMap::default(),
-@@ -1151,6 +1178,7 @@
+@@ -1167,6 +1194,7 @@ impl Frame {
          {
              self.debug_bounds.clear();
              self.debug_bounds_records.clear();
@@ -88,7 +92,7 @@
          }
  
          #[cfg(any(feature = "inspector", debug_assertions))]
-@@ -7440,6 +7468,28 @@
+@@ -8149,6 +8177,28 @@ impl Window {
          self.a11y.debug_tree_json()
      }
  

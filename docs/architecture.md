@@ -1,6 +1,6 @@
 # Architecture
 
-Crow is a Cargo workspace. The UI is GPUI (Zed's GPU-accelerated framework), vendored in `vendor/` at a pinned commit by `scripts/fetch-gpui.sh`, with Crow's changes kept as `patches/gpui-*.patch`.
+Crow is a Cargo workspace. The UI is GPUI (Zed's GPU-accelerated framework, from [its own repository](https://github.com/zed-industries/gpui)), vendored in `vendor/gpui` at a pinned commit by `scripts/fetch-gpui.sh`, with Crow's changes kept as `patches/gpui-*.patch`.
 
 ## Crates
 

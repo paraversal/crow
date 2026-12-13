@@ -1,8 +1,8 @@
 diff --git a/crates/gpui/src/app.rs b/crates/gpui/src/app.rs
-index 42882e2..7862e78 100644
+index c6d61d3b..cc982b9c 100644
 --- a/crates/gpui/src/app.rs
 +++ b/crates/gpui/src/app.rs
-@@ -48,7 +48,7 @@ use crate::{
+@@ -53,7 +53,7 @@ use crate::{
      Action, ActionBuildError, ActionRegistry, ActivationPolicy, ActivityGuard, Any, AnyView,
      AnyWindowHandle, AppContext, AppLifecyclePhase, Arena, ArenaBox, Asset, AssetSource,
      BackgroundExecutor, Bounds, ClipboardItem, ClipboardReadError, CursorStyle, DispatchPhase,
@@ -11,7 +11,7 @@ index 42882e2..7862e78 100644
      FocusMap, ForegroundExecutor, Global, KeyBinding, KeyContext, Keymap, Keystroke, LayoutId,
      Menu, MenuItem, MissingGlyph, OwnedMenu, PathPromptOptions, Pixels, Platform, PlatformDisplay,
      PlatformKeyboardLayout, PlatformKeyboardMapper, Point, PowerMode, Priority, PromptBuilder,
-@@ -3113,6 +3113,11 @@ impl App {
+@@ -3272,6 +3272,11 @@ impl App {
          self.active_drag.as_ref()?.value.downcast_ref::<T>()
      }
  
@@ -23,7 +23,7 @@ index 42882e2..7862e78 100644
      /// Gets the cursor style of the currently active drag operation.
      pub fn active_drag_cursor_style(&self) -> Option<CursorStyle> {
          self.active_drag.as_ref().and_then(|drag| drag.cursor_style)
-@@ -3667,6 +3672,9 @@ pub struct AnyDrag {
+@@ -3850,6 +3855,9 @@ pub struct AnyDrag {
      /// The element's origin when the drag started, for the cancel animation.
      /// `None` for a drag that came from outside the app (AppKit owns it).
      pub origin: Option<Point<Pixels>>,
@@ -34,10 +34,10 @@ index 42882e2..7862e78 100644
  
  /// Lazily resolves the payload handed to the platform when an internal drag is
 diff --git a/crates/gpui/src/elements/div.rs b/crates/gpui/src/elements/div.rs
-index 9a3853b..aece2df 100644
+index 3849e479..27cff091 100644
 --- a/crates/gpui/src/elements/div.rs
 +++ b/crates/gpui/src/elements/div.rs
-@@ -3136,6 +3136,7 @@ impl Interactivity {
+@@ -3154,6 +3154,7 @@ impl Interactivity {
                                  cursor_style: drag_cursor_style,
                                  external_payload_source,
                                  origin: Some(hitbox.origin),
@@ -46,10 +46,10 @@ index 9a3853b..aece2df 100644
                              pending_mouse_down.take();
                              window.refresh();
 diff --git a/crates/gpui/src/interactive.rs b/crates/gpui/src/interactive.rs
-index cfb1410..27d62af 100644
+index c69a70db..7054c0c5 100644
 --- a/crates/gpui/src/interactive.rs
 +++ b/crates/gpui/src/interactive.rs
-@@ -753,6 +753,40 @@ impl Render for ExternalPaths {
+@@ -773,6 +773,40 @@ impl Render for ExternalPaths {
      }
  }
  
@@ -90,7 +90,7 @@ index cfb1410..27d62af 100644
  /// A file drop event from the platform, generated when files are dragged and dropped onto the window.
  #[derive(Debug, Clone)]
  pub enum FileDropEvent {
-@@ -762,16 +796,28 @@ pub enum FileDropEvent {
+@@ -782,16 +816,28 @@ pub enum FileDropEvent {
          position: Point<Pixels>,
          /// The paths of the files that are being dragged.
          paths: ExternalPaths,
@@ -120,10 +120,10 @@ index cfb1410..27d62af 100644
      /// The user has stopped dragging the files over the window.
      Exited,
 diff --git a/crates/gpui/src/platform.rs b/crates/gpui/src/platform.rs
-index 1f344f2..126898d 100644
+index 9b4db309..9e08fd60 100644
 --- a/crates/gpui/src/platform.rs
 +++ b/crates/gpui/src/platform.rs
-@@ -1379,6 +1379,9 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
+@@ -1341,6 +1341,9 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
          false
      }
      fn set_edited(&mut self, _edited: bool) {}
@@ -131,22 +131,21 @@ index 1f344f2..126898d 100644
 +    /// `None` leaves the platform's own choice.
 +    fn set_file_drop_operation(&self, _operation: Option<crate::DragOperation>) {}
      fn set_document_path(&self, _path: Option<&std::path::Path>) {}
-     fn toggle_simple_fullscreen(&self) {}
-     fn is_simple_fullscreen(&self) -> bool {
+     fn can_preview_files(&self) -> bool {
+         false
 diff --git a/crates/gpui/src/window.rs b/crates/gpui/src/window.rs
-index 68afa43..a43cc2a 100644
+index d4280a1e..8c9624f5 100644
 --- a/crates/gpui/src/window.rs
 +++ b/crates/gpui/src/window.rs
-@@ -11,7 +11,7 @@ use crate::{
-     AsyncWindowContext, AtlasTile, AvailableSpace, Background, BorderStyle, Bounds, BoxShadow,
-     Capslock, Context, Corners, CursorHideMode, CursorStyle, Decorations, DevicePixels,
-     DispatchActionListener, DispatchNodeId, DispatchTree, DisplayId, Edges, Effect, Entity,
--    EntityId, EventEmitter, FileDropEvent, FontId, Global, GlobalElementId, GlyphId, GpuSpecs,
-+    EntityId, EventEmitter, ExternalDragOperations, FileDropEvent, FontId, Global, GlobalElementId, GlyphId, GpuSpecs,
-     Hsla, InputHandler, InputPreference, IsZero, KeyBinding, KeyContext, KeyDownEvent, KeyEvent,
-     Keystroke, KeystrokeEvent, LayoutId, LineLayoutIndex, Modifiers, ModifiersChangedEvent,
-     MonochromeSprite, MouseButton, MouseEvent, MouseMoveEvent, MouseUpEvent, PaintedPath, Path,
-@@ -1347,6 +1347,11 @@ pub struct Window {
+@@ -21,6 +21,7 @@ use crate::{
+     RenderSvgParams, Replay, ResizeEdge, SMOOTH_SVG_SCALE_FACTOR, SUBPIXEL_VARIANTS_X,
+     SUBPIXEL_VARIANTS_Y, ScaledPixels, Scene, Shadow, SharedString, Size, SpriteAnimation,
+     SpriteAnimationId, StrikethroughStyle, Style, SubpixelSprite, Subscription, SystemWindowTab,
++    ExternalDragOperations,
+     SystemWindowTabController, TabStopMap, Task, TextInputConfiguration, TextInputStateChange,
+     TextRenderingMode, TextStyle, TextStyleRefinement, ThermalState, TransformationMatrix,
+     Underline, UnderlineStyle, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
+@@ -1667,6 +1668,11 @@ pub struct Window {
      pub(crate) pending_input_observers: SingleSubscriberSet<AnyObserver>,
      prompt: Option<RenderablePromptHandle>,
      drag_return: Option<DragReturn>,
@@ -158,7 +157,7 @@ index 68afa43..a43cc2a 100644
      pub(crate) client_inset: Option<Pixels>,
      /// The hitbox that has captured the pointer, if any.
      /// While captured, mouse events route to this hitbox regardless of hit testing.
-@@ -2480,6 +2485,8 @@ impl Window {
+@@ -2872,6 +2878,8 @@ impl Window {
              pending_input_observers: SingleSubscriberSet::new(),
              prompt: None,
              drag_return: None,
@@ -167,7 +166,7 @@ index 68afa43..a43cc2a 100644
              client_inset: None,
              image_cache_stack: Vec::new(),
              captured_hitbox: None,
-@@ -3776,6 +3783,24 @@ impl Window {
+@@ -4257,6 +4265,24 @@ impl Window {
          self.modifiers
      }
  
@@ -192,18 +191,7 @@ index 68afa43..a43cc2a 100644
      /// Returns true if the last input event was keyboard-based (key press, tab navigation, etc.)
      /// This is used for focus-visible styling to show focus indicators only for keyboard navigation.
      pub fn last_input_was_keyboard(&self) -> bool {
-@@ -6079,6 +6104,10 @@ impl Window {
-         self.last_input_modality = match &event {
-             PlatformInput::KeyDown(_) => InputModality::Keyboard,
-             PlatformInput::MouseMove(_) | PlatformInput::MouseDown(_) => InputModality::Mouse,
-+            // A native file drag becomes mouse moves and a mouse up below; after
-+            // typing it must not stay in keyboard modality, or no hitbox counts
-+            // as hovered and the drag can neither highlight nor drop.
-+            PlatformInput::FileDrop(_) => InputModality::Mouse,
-             PlatformInput::Touch(_) => InputModality::Touch,
-             _ => self.last_input_modality,
-         };
-@@ -6134,8 +6163,11 @@ impl Window {
+@@ -6839,8 +6865,11 @@ impl Window {
              // Translate dragging and dropping of external files from the operating system
              // to internal drag and drop events.
              PlatformInput::FileDrop(file_drop) => match file_drop {
@@ -216,7 +204,7 @@ index 68afa43..a43cc2a 100644
                      let source_window = self.handle.window_id();
                      if !cx.restore_platform_drag(source_window) && cx.active_drag.is_none() {
                          cx.active_drag = Some(AnyDrag {
-@@ -6145,29 +6177,41 @@ impl Window {
+@@ -6850,29 +6879,41 @@ impl Window {
                              cursor_style: None,
                              external_payload_source: None,
                              origin: None,
@@ -263,11 +251,11 @@ index 68afa43..a43cc2a 100644
                          click_count: 1,
                      })
                  }
-diff --git a/crates/gpui_linux/src/linux/wayland/client.rs b/crates/gpui_linux/src/linux/wayland/client.rs
-index 1cfb2e9..c857979 100644
---- a/crates/gpui_linux/src/linux/wayland/client.rs
-+++ b/crates/gpui_linux/src/linux/wayland/client.rs
-@@ -485,6 +485,8 @@ where
+diff --git a/crates/gpui_platform_linux/src/linux/wayland/client.rs b/crates/gpui_platform_linux/src/linux/wayland/client.rs
+index 2b6c4581..66403e25 100644
+--- a/crates/gpui_platform_linux/src/linux/wayland/client.rs
++++ b/crates/gpui_platform_linux/src/linux/wayland/client.rs
+@@ -486,6 +486,8 @@ where
              window,
              PlatformInput::FileDrop(FileDropEvent::Submit {
                  position: self.position,
@@ -276,7 +264,7 @@ index 1cfb2e9..c857979 100644
              }),
          ))
      }
-@@ -507,7 +509,12 @@ where
+@@ -508,7 +510,12 @@ where
          self.position = position;
          Some((
              window,
@@ -290,7 +278,7 @@ index 1cfb2e9..c857979 100644
          ))
      }
  }
-@@ -2966,7 +2973,11 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
+@@ -2988,7 +2995,11 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
                  let position = Point::new(x.into(), y.into());
                  state.drag.position = position;
  
@@ -303,11 +291,11 @@ index 1cfb2e9..c857979 100644
                  drop(state);
                  drag_window.handle_input(input);
              }
-diff --git a/crates/gpui_linux/src/linux/x11/client.rs b/crates/gpui_linux/src/linux/x11/client.rs
-index e21f019..be0eab2 100644
---- a/crates/gpui_linux/src/linux/x11/client.rs
-+++ b/crates/gpui_linux/src/linux/x11/client.rs
-@@ -945,7 +945,11 @@ impl X11Client {
+diff --git a/crates/gpui_platform_linux/src/linux/x11/client.rs b/crates/gpui_platform_linux/src/linux/x11/client.rs
+index 77ef8a78..0ba944eb 100644
+--- a/crates/gpui_platform_linux/src/linux/x11/client.rs
++++ b/crates/gpui_platform_linux/src/linux/x11/client.rs
+@@ -951,7 +951,11 @@ impl X11Client {
                      let position = state.xdnd_state.position;
                      drop(state);
                      window
@@ -320,7 +308,7 @@ index e21f019..be0eab2 100644
                      window.handle_input(PlatformInput::FileDrop(FileDropEvent::Exited {}));
                      self.0.borrow_mut().xdnd_state = Xdnd::default();
                  } else if event.type_ == state.atoms.XdndPosition {
-@@ -979,7 +983,11 @@ impl X11Client {
+@@ -987,7 +991,11 @@ impl X11Client {
                      let position = state.xdnd_state.position;
                      drop(state);
                      window
@@ -333,7 +321,7 @@ index e21f019..be0eab2 100644
                  } else if event.type_ == state.atoms.XdndDrop {
                      xdnd_send_finished(
                          &state.xcb_connection,
-@@ -990,7 +998,11 @@ impl X11Client {
+@@ -998,7 +1006,11 @@ impl X11Client {
                      let position = state.xdnd_state.position;
                      drop(state);
                      window
@@ -346,7 +334,7 @@ index e21f019..be0eab2 100644
                      self.0.borrow_mut().xdnd_state = Xdnd::default();
                  }
              }
-@@ -1027,6 +1039,8 @@ impl X11Client {
+@@ -1035,6 +1047,8 @@ impl X11Client {
                      let input = PlatformInput::FileDrop(FileDropEvent::Entered {
                          position: state.xdnd_state.position,
                          paths: gpui::ExternalPaths(paths),
@@ -355,33 +343,19 @@ index e21f019..be0eab2 100644
                      });
                      drop(state);
                      window.handle_input(input);
-diff --git a/crates/gpui_macos/src/window.rs b/crates/gpui_macos/src/window.rs
-index b3492c0..1aa387c 100644
---- a/crates/gpui_macos/src/window.rs
-+++ b/crates/gpui_macos/src/window.rs
-@@ -8,13 +8,14 @@ use anyhow::Result;
- use block2::RcBlock;
- use dispatch2::DispatchQueue;
- use gpui::{
--    AnyWindowHandle, BackgroundExecutor, Bounds, Capslock, CursorStyle, ExternalDragPayload,
--    ExternalPaths, FileDropEvent, ForegroundExecutor, FrameRequestSource, KeyDownEvent, Keystroke,
--    Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
--    Pixels, PlatformAtlas, PlatformDisplay, PlatformFrameSignal, PlatformInput,
--    PlatformInputHandler, PlatformWindow, Point, PromptButton, PromptLevel, RequestFrameOptions,
--    SharedString, Size, SystemWindowTab, WindowAppearance, WindowBackgroundAppearance,
--    WindowBounds, WindowControlArea, WindowKind, WindowParams, WindowVisibility, point, px, size,
-+    AnyWindowHandle, BackgroundExecutor, Bounds, Capslock, CursorStyle, DragOperation,
-+    ExternalDragOperations, ExternalDragPayload, ExternalPaths, FileDropEvent, ForegroundExecutor,
-+    FrameRequestSource, KeyDownEvent, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton,
-+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, PlatformAtlas, PlatformDisplay,
-+    PlatformFrameSignal, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton,
-+    PromptLevel, RequestFrameOptions, SharedString, Size, SystemWindowTab, WindowAppearance,
-+    WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowKind, WindowParams,
-+    WindowVisibility, point, px, size,
+diff --git a/crates/gpui_platform_macos/src/window.rs b/crates/gpui_platform_macos/src/window.rs
+index 1fa98793..fc763059 100644
+--- a/crates/gpui_platform_macos/src/window.rs
++++ b/crates/gpui_platform_macos/src/window.rs
+@@ -16,6 +16,7 @@ use gpui::{
+     RequestFrameOptions, SharedString, Size, SystemWindowTab, WindowAppearance,
+     WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowKind, WindowParams,
+     WindowVisibility, point, px, size,
++    DragOperation, ExternalDragOperations,
  };
  #[cfg(any(test, feature = "test-support"))]
  use image::RgbaImage;
-@@ -689,6 +690,12 @@ struct MacWindowState {
+@@ -700,6 +701,12 @@ struct MacWindowState {
      keystroke_for_do_command: Option<Keystroke>,
      do_command_handled: Option<bool>,
      external_files_dragged: bool,
@@ -394,17 +368,17 @@ index b3492c0..1aa387c 100644
      // Whether the next left-mouse click is also the focusing click.
      first_mouse: bool,
      // When true, the whole content view is reported as app-owned titlebar content via
-@@ -1201,6 +1208,9 @@ impl MacWindow {
-                 keystroke_for_do_command: None,
-                 do_command_handled: None,
-                 external_files_dragged: false,
-+                external_drag_modifiers: Modifiers::default(),
-+                external_drag_operations: ExternalDragOperations::default(),
-+                external_drag_display: None,
-                 first_mouse: false,
-                 app_owns_titlebar_drag,
-                 fullscreen_restore_bounds: Bounds::default(),
-@@ -1987,6 +1997,10 @@ impl PlatformWindow for MacWindow {
+@@ -1225,6 +1232,9 @@ impl MacWindow {
+                     keystroke_for_do_command: None,
+                     do_command_handled: None,
+                     external_files_dragged: false,
++                    external_drag_modifiers: Modifiers::default(),
++                    external_drag_operations: ExternalDragOperations::default(),
++                    external_drag_display: None,
+                     first_mouse: false,
+                     app_owns_titlebar_drag,
+                     fullscreen_restore_bounds: Bounds::default(),
+@@ -2031,6 +2041,10 @@ impl PlatformWindow for MacWindow {
          false
      }
  
@@ -415,7 +389,7 @@ index b3492c0..1aa387c 100644
      fn set_edited(&mut self, edited: bool) {
          unsafe {
              let window = self.0.lock().native_window;
-@@ -3797,9 +3811,50 @@ fn screen_point_to_gpui_point(this: &AnyObject, position: NSPoint) -> Point<Pixe
+@@ -4068,9 +4082,50 @@ fn screen_point_to_gpui_point(this: &AnyObject, position: NSPoint) -> Point<Pixe
      point(px(window_x as f32), px(window_y as f32))
  }
  
@@ -469,7 +443,7 @@ index b3492c0..1aa387c 100644
  }
  
  extern "C" fn dragging_entered(
-@@ -3807,17 +3862,23 @@ extern "C" fn dragging_entered(
+@@ -4078,17 +4133,23 @@ extern "C" fn dragging_entered(
      _: Sel,
      dragging_info: *mut AnyObject,
  ) -> NSDragOperation {
@@ -500,7 +474,7 @@ index b3492c0..1aa387c 100644
      }
      NSDragOperation::None
  }
-@@ -3827,15 +3888,22 @@ extern "C" fn dragging_updated(
+@@ -4098,15 +4159,22 @@ extern "C" fn dragging_updated(
      _: Sel,
      dragging_info: *mut AnyObject,
  ) -> NSDragOperation {
@@ -530,7 +504,7 @@ index b3492c0..1aa387c 100644
      } else {
          NSDragOperation::None
      }
-@@ -3853,7 +3921,12 @@ extern "C" fn perform_drag_operation(
+@@ -4124,7 +4192,12 @@ extern "C" fn perform_drag_operation(
  ) -> Bool {
      let window_state = unsafe { get_window_state(this) };
      let position = drag_event_position(&window_state, dragging_info);
@@ -544,7 +518,7 @@ index b3492c0..1aa387c 100644
  }
  
  fn external_paths_from_event(dragging_info: *mut AnyObject) -> Option<ExternalPaths> {
-@@ -3914,10 +3987,17 @@ extern "C" fn dragging_session_ended(
+@@ -4181,10 +4254,17 @@ extern "C" fn dragging_session_ended(
      // SAFETY: AppKit invokes this selector on the GPUIWindow instance registered in build_classes,
      // which always has WINDOW_STATE_IVAR initialized to the owning MacWindowState.
      let window_state = unsafe { get_window_state(this) };
@@ -563,11 +537,11 @@ index b3492c0..1aa387c 100644
      }
      send_file_drop_event(window_state, FileDropEvent::Ended);
  }
-diff --git a/crates/gpui_windows/src/window.rs b/crates/gpui_windows/src/window.rs
-index 5d8415a..bd3fd00 100644
---- a/crates/gpui_windows/src/window.rs
-+++ b/crates/gpui_windows/src/window.rs
-@@ -1202,6 +1202,8 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
+diff --git a/crates/gpui_platform_windows/src/window.rs b/crates/gpui_platform_windows/src/window.rs
+index a63b8c69..13745ab4 100644
+--- a/crates/gpui_platform_windows/src/window.rs
++++ b/crates/gpui_platform_windows/src/window.rs
+@@ -1280,6 +1280,8 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
                          scale_factor,
                      ),
                      paths: ExternalPaths(paths),
@@ -576,7 +550,7 @@ index 5d8415a..bd3fd00 100644
                  });
                  self.handle_drag_drop(input);
              } else {
-@@ -1239,6 +1241,8 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
+@@ -1317,6 +1319,8 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
                  cursor_position.y as f32,
                  scale_factor,
              ),
@@ -585,7 +559,7 @@ index 5d8415a..bd3fd00 100644
          });
          self.handle_drag_drop(input);
  
-@@ -1281,6 +1285,8 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
+@@ -1359,6 +1363,8 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
                  cursor_position.y as f32,
                  scale_factor,
              ),

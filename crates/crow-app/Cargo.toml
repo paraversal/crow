@@ -36,7 +36,7 @@ chrono.workspace = true
 futures = "0.3"
 image = { version = "0.25", default-features = false, features = ["png"], optional = true }
 # The Mac text system without a platform (the platform needs the main thread; tests have none).
-gpui_apple = { path = "../../vendor/zed/crates/gpui_apple", features = ["font-kit"], optional = true }
+gpui_apple = { package = "gpui_platform_apple", path = "../../vendor/gpui/crates/gpui_platform_apple", features = ["font-kit"], optional = true }
 libc = "0.2"
 notify.workspace = true
 rand = { version = "0.9", optional = true }
@@ -52,7 +52,7 @@ url = "2"
 image = { version = "0.25", default-features = false, features = ["png"] }
 tempfile.workspace = true
 gpui = { workspace = true, features = ["test-support"] }
-gpui_apple = { path = "../../vendor/zed/crates/gpui_apple", features = ["font-kit"] }
+gpui_apple = { package = "gpui_platform_apple", path = "../../vendor/gpui/crates/gpui_platform_apple", features = ["font-kit"] }
 # `current_headless_renderer`, for the component shots' tests.
 gpui_platform = { workspace = true, features = ["test-support"] }
 rand = "0.9"

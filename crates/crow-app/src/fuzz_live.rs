@@ -272,161 +272,168 @@ pub fn run(args: &[String]) -> ExitCode {
         })
         .detach();
 
-        let Some(handle) = window::open(app_setup.root.clone(), false, None, cx) else {
-            eprintln!("crow --fuzz: could not open the window");
-            crate::fuzz_events::seed_failure_without_counts(
-                "fuzz-live",
-                app_options.seed,
-                0,
-                "window",
-                "could not open the window",
-                &app_replay,
-            );
-            set_outcome(&app_outcome, Outcome { failed: true });
-            app_setup.discard();
-            exit_failure();
-        };
-        if let Err(error) = handle.entity(cx) {
-            eprintln!("crow --fuzz: {error}");
-            crate::fuzz_events::seed_failure_without_counts(
-                "fuzz-live",
-                app_options.seed,
-                0,
-                "window",
-                &error.to_string(),
-                &app_replay,
-            );
-            set_outcome(&app_outcome, Outcome { failed: true });
-            app_setup.discard();
-            exit_failure();
-        }
-        let frames = Arc::new(Mutex::new(FrameLog::default()));
-        install_heartbeat(
-            frames.clone(),
-            app_trace.clone(),
-            app_outcome.clone(),
-            app_options.seed,
-            app_replay.clone(),
-            app_options.script.is_none().then(|| script_path.clone()),
-            cx,
-        );
-        let options = app_options.clone();
-        let setup = app_setup.clone();
-        let trace = app_trace.clone();
-        let source = StepSource { replay: replay.clone(), log: script_log };
-        let replay_args = replay_args.clone();
+        let opening = window::open(app_setup.root.clone(), false, None, cx);
         cx.spawn(async move |cx| {
-            let churn = options.churn.then(|| Churn::start(&setup.root, options.seed));
-            let result =
-                run_steps(handle, &setup.root, &options, source, &frames, &trace, churn.as_ref(), cx).await;
-            frames.lock().expect("frames").active = false;
-            if let Some(churn) = &churn {
-                churn.pause();
-            }
-            let steps = frames.lock().expect("frames").steps;
-            let elapsed = frames.lock().expect("frames").elapsed();
-            let slow = !frames.lock().expect("frames").slow.is_empty();
-            let (report, stats) =
-                frames.lock().expect("frames").report(&options, &setup.tree_label, &replay_args, steps, elapsed);
-            print!("{report}");
-            crate::fuzz_events::frame_summary(
-                options.seed,
-                crate::fuzz_events::Frames {
-                    heartbeats: stats.heartbeats,
-                    threshold_ms: SLOW_MS,
-                    over_budget: stats.over_limit,
-                    worst_frame_ms: stats.worst_ms,
-                    freeze_threshold_ms: FREEZE_MS,
-                    freeze: stats.freeze,
-                    slow_steps: stats.slow,
-                    steps,
-                    executed_steps: steps,
-                    duration: elapsed,
-                },
-            );
-            match result {
-                RunResult::Paused { index } => {
-                    println!(
-                        "PAUSED before step {index}. The window stays open; attach with:\n  xcrun xctrace record --template 'Time Profiler' --attach crow\nTree: {}\nQuit Crow (⌘Q) when the profile is done.",
-                        setup.root.display()
-                    );
-                    crate::fuzz_events::seed_end("fuzz-live", options.seed, steps, elapsed, "paused");
-                    set_outcome(&app_outcome, Outcome { failed: false });
-                }
-                RunResult::Finished { violations, script } => {
-                    let failed = stats.freeze || !violations.is_empty();
-                    let failure = violations.first().map(|(index, violation)| {
-                        (*index, violation.check.to_owned(), violation.detail.clone())
-                    });
-                    let failure = failure.or_else(|| {
-                        stats.freeze.then(|| {
-                            (
-                                stats.worst_index.unwrap_or(steps),
-                                "freeze".to_owned(),
-                                format!("frame over {FREEZE_MS:.0} ms: {:.1} ms", stats.worst_ms),
-                            )
-                        })
-                    });
-                    if let Some((index, invariant, detail)) = failure {
-                        let mut replay = app_replay.clone();
-                        replay.command.push("--until".to_owned());
-                        replay.command.push(index.to_string());
-                        replay.script = Some(script.iter().map(encode_step).collect::<Vec<_>>().join("\n"));
-                        crate::fuzz_events::seed_failure(
-                            "fuzz-live",
-                            options.seed,
-                            index,
-                            steps,
-                            &invariant,
-                            &detail,
-                            elapsed,
-                            &replay,
-                        );
-                    }
-                    crate::fuzz_events::seed_end(
+            let opened = opening.await;
+            cx.update(move |cx| {
+                let Some(handle) = opened else {
+                    eprintln!("crow --fuzz: could not open the window");
+                    crate::fuzz_events::seed_failure_without_counts(
                         "fuzz-live",
-                        options.seed,
-                        steps,
-                        elapsed,
-                        if failed { "failed" } else { "passed" },
-                    );
-                    if !violations.is_empty() {
-                        println!("{} invariant violation(s) (first at step {})", violations.len(), violations[0].0);
-                    }
-                    set_outcome(&app_outcome, Outcome { failed });
-                    cleanup(&setup, failed || slow, cx).await;
-                    if failed {
-                        exit_failure();
-                    }
-                    cx.update(|cx| cx.quit());
-                }
-                RunResult::Failed { index, violation, script } => {
-                    let mut replay = app_replay.clone();
-                    replay.command.push("--until".to_owned());
-                    replay.command.push(index.to_string());
-                    replay.script = Some(script.iter().map(encode_step).collect::<Vec<_>>().join("\n"));
-                    crate::fuzz_events::seed_failure(
-                        "fuzz-live",
-                        options.seed,
-                        index,
-                        index,
-                        violation.check,
-                        &violation.detail,
-                        elapsed,
-                        &replay,
-                    );
-                    println!(
-                        "FAIL seed={} step={index}: {} — {}\nreplay: {replay_args} --until {index}\nscript:\n{}",
-                        options.seed,
-                        violation.check,
-                        violation.detail,
-                        crate::fuzz::Script(script).print()
+                        app_options.seed,
+                        0,
+                        "window",
+                        "could not open the window",
+                        &app_replay,
                     );
                     set_outcome(&app_outcome, Outcome { failed: true });
-                    cleanup(&setup, true, cx).await;
+                    app_setup.discard();
+                    exit_failure();
+                };
+                if let Err(error) = handle.entity(cx) {
+                    eprintln!("crow --fuzz: {error}");
+                    crate::fuzz_events::seed_failure_without_counts(
+                        "fuzz-live",
+                        app_options.seed,
+                        0,
+                        "window",
+                        &error.to_string(),
+                        &app_replay,
+                    );
+                    set_outcome(&app_outcome, Outcome { failed: true });
+                    app_setup.discard();
                     exit_failure();
                 }
-            }
+                let frames = Arc::new(Mutex::new(FrameLog::default()));
+                install_heartbeat(
+                    frames.clone(),
+                    app_trace.clone(),
+                    app_outcome.clone(),
+                    app_options.seed,
+                    app_replay.clone(),
+                    app_options.script.is_none().then(|| script_path.clone()),
+                    cx,
+                );
+                let options = app_options.clone();
+                let setup = app_setup.clone();
+                let trace = app_trace.clone();
+                let source = StepSource { replay: replay.clone(), log: script_log };
+                let replay_args = replay_args.clone();
+                cx.spawn(async move |cx| {
+                    let churn = options.churn.then(|| Churn::start(&setup.root, options.seed));
+                    let result =
+                        run_steps(handle, &setup.root, &options, source, &frames, &trace, churn.as_ref(), cx).await;
+                    frames.lock().expect("frames").active = false;
+                    if let Some(churn) = &churn {
+                        churn.pause();
+                    }
+                    let steps = frames.lock().expect("frames").steps;
+                    let elapsed = frames.lock().expect("frames").elapsed();
+                    let slow = !frames.lock().expect("frames").slow.is_empty();
+                    let (report, stats) =
+                        frames.lock().expect("frames").report(&options, &setup.tree_label, &replay_args, steps, elapsed);
+                    print!("{report}");
+                    crate::fuzz_events::frame_summary(
+                        options.seed,
+                        crate::fuzz_events::Frames {
+                            heartbeats: stats.heartbeats,
+                            threshold_ms: SLOW_MS,
+                            over_budget: stats.over_limit,
+                            worst_frame_ms: stats.worst_ms,
+                            freeze_threshold_ms: FREEZE_MS,
+                            freeze: stats.freeze,
+                            slow_steps: stats.slow,
+                            steps,
+                            executed_steps: steps,
+                            duration: elapsed,
+                        },
+                    );
+                    match result {
+                        RunResult::Paused { index } => {
+                            println!(
+                                "PAUSED before step {index}. The window stays open; attach with:\n  xcrun xctrace record --template 'Time Profiler' --attach crow\nTree: {}\nQuit Crow (⌘Q) when the profile is done.",
+                                setup.root.display()
+                            );
+                            crate::fuzz_events::seed_end("fuzz-live", options.seed, steps, elapsed, "paused");
+                            set_outcome(&app_outcome, Outcome { failed: false });
+                        }
+                        RunResult::Finished { violations, script } => {
+                            let failed = stats.freeze || !violations.is_empty();
+                            let failure = violations.first().map(|(index, violation)| {
+                                (*index, violation.check.to_owned(), violation.detail.clone())
+                            });
+                            let failure = failure.or_else(|| {
+                                stats.freeze.then(|| {
+                                    (
+                                        stats.worst_index.unwrap_or(steps),
+                                        "freeze".to_owned(),
+                                        format!("frame over {FREEZE_MS:.0} ms: {:.1} ms", stats.worst_ms),
+                                    )
+                                })
+                            });
+                            if let Some((index, invariant, detail)) = failure {
+                                let mut replay = app_replay.clone();
+                                replay.command.push("--until".to_owned());
+                                replay.command.push(index.to_string());
+                                replay.script = Some(script.iter().map(encode_step).collect::<Vec<_>>().join("\n"));
+                                crate::fuzz_events::seed_failure(
+                                    "fuzz-live",
+                                    options.seed,
+                                    index,
+                                    steps,
+                                    &invariant,
+                                    &detail,
+                                    elapsed,
+                                    &replay,
+                                );
+                            }
+                            crate::fuzz_events::seed_end(
+                                "fuzz-live",
+                                options.seed,
+                                steps,
+                                elapsed,
+                                if failed { "failed" } else { "passed" },
+                            );
+                            if !violations.is_empty() {
+                                println!("{} invariant violation(s) (first at step {})", violations.len(), violations[0].0);
+                            }
+                            set_outcome(&app_outcome, Outcome { failed });
+                            cleanup(&setup, failed || slow, cx).await;
+                            if failed {
+                                exit_failure();
+                            }
+                            cx.update(|cx| cx.quit());
+                        }
+                        RunResult::Failed { index, violation, script } => {
+                            let mut replay = app_replay.clone();
+                            replay.command.push("--until".to_owned());
+                            replay.command.push(index.to_string());
+                            replay.script = Some(script.iter().map(encode_step).collect::<Vec<_>>().join("\n"));
+                            crate::fuzz_events::seed_failure(
+                                "fuzz-live",
+                                options.seed,
+                                index,
+                                index,
+                                violation.check,
+                                &violation.detail,
+                                elapsed,
+                                &replay,
+                            );
+                            println!(
+                                "FAIL seed={} step={index}: {} — {}\nreplay: {replay_args} --until {index}\nscript:\n{}",
+                                options.seed,
+                                violation.check,
+                                violation.detail,
+                                crate::fuzz::Script(script).print()
+                            );
+                            set_outcome(&app_outcome, Outcome { failed: true });
+                            cleanup(&setup, true, cx).await;
+                            exit_failure();
+                        }
+                    }
+                })
+                .detach();
+            });
         })
         .detach();
         cx.activate(true);

@@ -1,6 +1,8 @@
+diff --git a/crates/gpui/src/window.rs b/crates/gpui/src/window.rs
+index 3b956a4a..f3218263 100644
 --- a/crates/gpui/src/window.rs
 +++ b/crates/gpui/src/window.rs
-@@ -2198,7 +2198,7 @@ impl Window {
+@@ -2575,7 +2575,7 @@ impl Window {
          platform_window.on_active_status_change(Box::new({
              let mut cx = cx.to_async();
              move |active| {
@@ -8,8 +10,8 @@
 +                let result = handle
                      .update(&mut cx, |_, window, cx| {
                          window.active.set(active);
-                         window.modifiers = window.platform_window.modifiers();
-@@ -2212,14 +2212,16 @@ impl Window {
+                         if active && let Some(tabs) = window.platform_window.tabbed_windows() {
+@@ -2592,14 +2592,16 @@ impl Window {
                          window.refresh();
  
                          SystemWindowTabController::update_last_active(cx, window.handle.id);

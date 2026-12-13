@@ -11,7 +11,9 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::SystemTime;
 
-use crow_macos::{ComboDrag, ContextMenuEntry, OpenWithApp, OpenWithApps, QuickLookKey, Sound, SpotlightHit};
+use crow_macos::{
+    ComboDrag, ContextMenuEntry, MountError, OpenWithApp, OpenWithApps, QuickLookKey, Sound, SpotlightHit,
+};
 use gpui::{App, Bounds, Global, Pixels, Window};
 
 /// One method per escaping effect. `Send + Sync` so background tasks (opening a
@@ -95,6 +97,10 @@ pub trait Effects: Send + Sync {
 
     /// Eject the volume at `path`.
     fn eject(&self, path: &Path) -> Result<(), String>;
+    /// Start mounting the server at `url`, which the system signs in to in its own
+    /// window. Returns at once; `done` gets the mount point on a background thread,
+    /// unless the returned cancel runs first.
+    fn mount_server(&self, url: &str, done: MountDone) -> Result<MountCancel, MountError>;
     /// Have Finder empty the Trash, for when Crow itself may not read it.
     /// Blocks; call off the main thread.
     fn finder_empty_trash(&self) -> Result<(), String>;
@@ -127,6 +133,11 @@ pub trait Effects: Send + Sync {
     #[cfg(any(test, feature = "fuzz"))]
     fn as_any(&self) -> &dyn std::any::Any;
 }
+
+/// What a finished mount reports to.
+pub type MountDone = Box<dyn FnOnce(Result<PathBuf, MountError>) + Send>;
+/// Stops waiting for a mount.
+pub type MountCancel = Box<dyn FnOnce() + Send>;
 
 /// A context menu waiting for its lines: call it with them and the choice callback.
 pub type HeldMenu = Box<dyn FnOnce(Vec<ContextMenuEntry>, Box<dyn FnOnce(Option<usize>)>) -> bool>;
@@ -300,6 +311,11 @@ impl Effects for SystemEffects {
         crow_macos::eject(path).map_err(|e| e.to_string())
     }
 
+    fn mount_server(&self, url: &str, done: MountDone) -> Result<MountCancel, MountError> {
+        let request = crow_macos::mount_url(url, done)?;
+        Ok(Box::new(move || request.cancel()))
+    }
+
     fn finder_empty_trash(&self) -> Result<(), String> {
         crow_macos::finder_empty_trash()
     }
@@ -425,6 +441,9 @@ pub enum Call {
     StartWindowMove,
     TitlebarDoubleClick,
     Eject(PathBuf),
+    /// Start mounting this URL.
+    MountServer(String),
+    CancelMount(String),
     Spotlight(String),
     SpotlightExpression(String),
     /// Recents under the home folder, with the name filter.
@@ -462,6 +481,8 @@ struct Script {
     open_with_apps: OpenWithApps,
     /// What `installed_apps` answers.
     installed_apps: Vec<OpenWithApp>,
+    /// Mounts started and not yet answered by `finish_mount`, oldest first.
+    mounts: Vec<MountDone>,
 }
 
 /// Records every effect and answers from [`Script`]. Installed by
@@ -569,6 +590,13 @@ impl RecordingEffects {
         let mut script = self.script.lock().expect("the effect script is not poisoned");
         script.open_with_apps = apps;
         script.installed_apps = installed;
+    }
+
+    /// Answer the newest unanswered mount; false when there is none. Nothing is
+    /// mounted by a test: `Ok` names a folder the test made.
+    pub fn finish_mount(&self, result: Result<PathBuf, MountError>) -> bool {
+        let done = self.script.lock().expect("the effect script is not poisoned").mounts.pop();
+        done.map(|done| done(result)).is_some()
     }
 
     /// Answer the next Spotlight calls with these batches, in order.
@@ -779,6 +807,13 @@ impl Effects for RecordingEffects {
     fn eject(&self, path: &Path) -> Result<(), String> {
         self.record(Call::Eject(path.to_path_buf()));
         Ok(())
+    }
+
+    fn mount_server(&self, url: &str, done: MountDone) -> Result<MountCancel, MountError> {
+        self.record(Call::MountServer(url.to_owned()));
+        self.script.lock().expect("the effect script is not poisoned").mounts.push(done);
+        let (calls, url) = (self.calls.clone(), url.to_owned());
+        Ok(Box::new(move || calls.lock().expect("the effect recorder is not poisoned").push(Call::CancelMount(url))))
     }
 
     fn finder_empty_trash(&self) -> Result<(), String> {

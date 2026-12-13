@@ -613,7 +613,10 @@ fn main() -> ExitCode {
     // Crow stays resident with no windows, like Finder: the Dock icon reopens it.
     app.on_reopen(move |cx| {
         if cx.windows().is_empty() {
-            window::open(window::launch_folder(cx), false, None, cx);
+            // A second click before the first window exists asks for nothing more.
+            if cx.default_global::<window::OpeningWindows>().0 == 0 {
+                window::open(window::launch_folder(cx), false, None, cx).detach();
+            }
         } else {
             let front =
                 cx.window_stack().and_then(|stack| stack.first().copied()).or_else(|| cx.windows().first().copied());
@@ -638,7 +641,7 @@ fn main() -> ExitCode {
             std::mem::take(&mut *pending)
         };
         if initial.is_empty() {
-            window::open(start.clone(), bench, bench_filter.clone(), cx);
+            window::open(start.clone(), bench, bench_filter.clone(), cx).detach();
         } else {
             open_paths(initial, cx);
         }

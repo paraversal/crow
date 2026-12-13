@@ -11,6 +11,7 @@ fn defaults() -> Vec<(&'static str, &'static str)> {
         ("sidebar.toml", crow_core::DEFAULT_SIDEBAR),
         ("exclude.toml", crow_core::DEFAULT_EXCLUDE),
         ("saved-queries.toml", crow_core::DEFAULT_SAVED_QUERIES),
+        ("servers.toml", crow_core::DEFAULT_SERVERS),
         ("keys.toml", crow_core::keymap_edit::DEFAULT_KEYS),
     ]
 }
