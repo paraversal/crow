@@ -25785,6 +25785,34 @@ fn paired_divider_resizes_and_drag_targets_the_other_folder(cx: &mut TestAppCont
 }
 
 #[gpui::test]
+fn paired_drag_back_keeps_the_unfocused_browsers_spring(cx: &mut TestAppContext) {
+    let root = fixture("paired-drag-back");
+    let (view, mut cx) = open_sized(cx, &root, 1280., 800.);
+    set_motion(&mut cx, "off");
+    navigate_to(&view, &mut cx, root.join("alpha"));
+    let left = pane(&view, &cx);
+    cx.simulate_keystrokes(r"cmd-\");
+    navigate_to(&view, &mut cx, root.join("beta"));
+    let right = pane(&view, &cx);
+    let left_dir = |cx: &VisualTestContext| left.read_with(cx, |pane, cx| pane.current_dir(cx));
+    let inner = cx.debug_bounds("row-inner").unwrap().center();
+    let back = cx.debug_bounds("back").unwrap().center();
+
+    cx.simulate_event(external_entered(inner, root.join("notes.txt"), Default::default()));
+    cx.simulate_event(external_pending(inner, Default::default()));
+    spring_delay(&mut cx, 601);
+    assert_eq!(left_dir(&cx), root.join("alpha/inner"));
+
+    cx.simulate_event(external_pending(back, Default::default()));
+    spring_delay(&mut cx, 599);
+    assert_eq!(left_dir(&cx), root.join("alpha/inner"));
+    spring_delay(&mut cx, 2);
+    assert_eq!(left_dir(&cx), root.join("alpha"));
+    assert_eq!(pane(&view, &cx), right);
+    assert_eq!(dir(&view, &cx), root.join("beta"));
+}
+
+#[gpui::test]
 fn paired_list_keeps_scroll_and_scroll_does_not_change_focus(cx: &mut TestAppContext) {
     let root = fixture("paired-scroll");
     for i in 0..100 {

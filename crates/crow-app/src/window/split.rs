@@ -99,11 +99,15 @@ impl CrowWindow {
     }
 
     pub(super) fn browser_at(&self, point: gpui::Point<Pixels>, cx: &App) -> &Entity<Pane> {
-        self.tabs
-            .active()
-            .other()
-            .filter(|other| self.search.is_none() && other.read(cx).contains_point(point))
-            .unwrap_or_else(|| self.pane())
+        let focused = self.pane();
+        if let Some(other) = self.tabs.active().other().filter(|_| self.search.is_none())
+            && (other.read(cx).contains_point(point)
+                // Shared chrome, including drag Back, continues the current spring chain.
+                || (self.drag_pane.as_ref() == Some(other) && !focused.read(cx).contains_point(point)))
+        {
+            return other;
+        }
+        focused
     }
 
     fn browser_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
