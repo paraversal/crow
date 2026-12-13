@@ -59,7 +59,10 @@ pub use spotlight::{
 };
 pub use system_colors::{SystemColorWatcher, accent_color, unfocused_selection_color, watch_system_colors};
 pub use titlebar_drag::TitlebarDrag;
-pub use volumes::{MountWatcher, Volume, eject, reduce_motion, reduce_transparency, volumes, watch_mounts};
+pub use volumes::{
+    Busy, EjectError, MountWatcher, Volume, eject, force_eject, reduce_motion, reduce_transparency, volumes,
+    watch_mounts,
+};
 
 use objc2::MainThreadMarker;
 use objc2::rc::Retained;

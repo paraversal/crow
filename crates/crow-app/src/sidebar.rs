@@ -47,6 +47,8 @@ pub enum SidebarEvent {
     ShowSpace(PathBuf),
     /// Files dropped on a row.
     Message(SharedString, bool),
+    /// An eject found the disk busy: ask whether to force it.
+    EjectBusy(crow_macos::Volume, crow_macos::Busy),
     /// The sidebar's saved-query context menu.
     EditSavedQuery(SavedQueryId),
     RemoveSavedQuery(SavedQueryId),
@@ -2049,16 +2051,41 @@ impl Sidebar {
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |_, cx| {
-                let message = match result {
-                    Ok(()) => (format!("Ejected “{}”", volume.name), false),
-                    Err(e) => (format!("Can't eject “{}”: {e}", volume.name), true),
-                };
-                cx.emit(SidebarEvent::Message(message.0.into(), message.1));
+                match result {
+                    Ok(()) => Self::report_eject(&volume, Ok(()), cx),
+                    Err(crow_macos::EjectError::Failed(error)) => Self::report_eject(&volume, Err(error), cx),
+                    Err(crow_macos::EjectError::Busy(busy)) => cx.emit(SidebarEvent::EjectBusy(volume, busy)),
+                }
                 ui::refresh_volumes(cx);
             })
             .ok();
         })
         .detach();
+    }
+
+    /// Eject a busy volume anyway: the sheet's answer.
+    pub(crate) fn force_eject(&mut self, volume: crow_macos::Volume, busy: crow_macos::Busy, cx: &mut Context<Self>) {
+        cx.emit(SidebarEvent::Message(format!("Ejecting “{}”…", volume.name).into(), false));
+        let path = volume.path.clone();
+        let effects = crate::effects::effects(cx);
+        let task = cx.background_spawn(async move { effects.force_eject(&path, &busy) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |_, cx| {
+                Self::report_eject(&volume, result, cx);
+                ui::refresh_volumes(cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn report_eject(volume: &crow_macos::Volume, result: Result<(), String>, cx: &mut Context<Self>) {
+        let (text, error) = match result {
+            Ok(()) => (format!("Ejected “{}”", volume.name), false),
+            Err(e) => (format!("Can't eject “{}”: {e}", volume.name), true),
+        };
+        cx.emit(SidebarEvent::Message(text.into(), error));
     }
 
     /// The slot after a group's last favorite.

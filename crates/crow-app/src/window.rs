@@ -3180,6 +3180,14 @@ enum Sheet {
         /// Cancel, then Move to Trash, in Tab order.
         buttons: Vec<FocusHandle>,
     },
+    /// An eject found the disk busy: force it, or leave it mounted.
+    EjectBusy {
+        volume: crow_macos::Volume,
+        busy: crow_macos::Busy,
+        focus: FocusHandle,
+        /// Cancel, then Force Eject, in Tab order.
+        buttons: Vec<FocusHandle>,
+    },
     /// Put Back found an original folder gone: recreate it, or leave the items.
     RecreateFolder {
         /// The outermost missing folder.
@@ -3199,6 +3207,7 @@ impl Sheet {
             | Sheet::ConfirmEmptyTrash { buttons, .. }
             | Sheet::StopOperation { buttons, .. }
             | Sheet::RecreateFolder { buttons, .. }
+            | Sheet::EjectBusy { buttons, .. }
             | Sheet::ChangeAll { buttons, .. }
             | Sheet::TrashLocked { buttons, .. } => Some(buttons),
             _ => None,
@@ -3212,6 +3221,7 @@ impl Sheet {
             | Sheet::ConfirmEmptyTrash { focus, .. }
             | Sheet::StopOperation { focus, .. }
             | Sheet::RecreateFolder { focus, .. }
+            | Sheet::EjectBusy { focus, .. }
             | Sheet::ChangeAll { focus, .. }
             | Sheet::TrashLocked { focus, .. }
             | Sheet::Onboarding { focus, .. } => focus,
@@ -3470,6 +3480,7 @@ impl CrowWindow {
                 operations::message(text.clone(), *error, cx);
                 cx.notify();
             }
+            SidebarEvent::EjectBusy(volume, busy) => self.ask_force_eject(volume.clone(), busy.clone(), window, cx),
         }
     }
 

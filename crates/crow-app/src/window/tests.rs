@@ -22032,6 +22032,58 @@ fn cmd_e_ejects_the_volume_under_the_sidebar_cursor(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn a_busy_eject_asks_before_forcing_it(cx: &mut TestAppContext) {
+    let root = fixture("eject-busy");
+    let (view, mut cx) = open(cx, &root);
+    cx.update(|_, cx| {
+        cx.global_mut::<Ui>().volumes = vec![crow_macos::Volume {
+            name: "Test HD".into(),
+            path: root.to_path_buf(),
+            total_bytes: 1_000_000,
+            free_bytes: 500_000,
+            ejectable: true,
+            read_only: false,
+        }];
+        crate::effects::recording(cx).unwrap().busy_ejects(vec!["Spotlight".into()]);
+        cx.refresh_windows();
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("tab");
+    settle(&view, &mut cx);
+    for _ in 0..12 {
+        if sidebar_looks(&view, &mut cx).iter().any(|look| look.ring && look.label == "Test HD") {
+            break;
+        }
+        cx.simulate_keystrokes("down");
+    }
+    effect_calls(&mut cx);
+
+    // Escape leaves the disk alone.
+    cx.simulate_keystrokes("cmd-e");
+    settle(&view, &mut cx);
+    assert!(sheet_open(&view, &cx), "a busy disk asks");
+    cx.simulate_keystrokes("escape");
+    settle(&view, &mut cx);
+    assert!(!sheet_open(&view, &cx));
+    let calls = effect_calls(&mut cx);
+    assert!(!calls.iter().any(|call| matches!(call, crate::effects::Call::ForceEject(_))), "{calls:?}");
+
+    // Tab to Force Eject and press it.
+    cx.simulate_keystrokes("tab");
+    settle(&view, &mut cx);
+    cx.simulate_keystrokes("cmd-e");
+    settle(&view, &mut cx);
+    cx.simulate_keystrokes("tab tab");
+    settle(&view, &mut cx);
+    assert_eq!(focused_sheet_button(&view, &mut cx, &["sheet-cancel", "sheet-confirm"]), Some("sheet-confirm"));
+    cx.simulate_keystrokes("enter");
+    settle(&view, &mut cx);
+    assert!(!sheet_open(&view, &cx));
+    let calls = effect_calls(&mut cx);
+    assert!(calls.contains(&crate::effects::Call::ForceEject(root.to_path_buf())), "{calls:?}");
+}
+
+#[gpui::test]
 fn vim_shift_j_and_shift_k_extend_the_selection(cx: &mut TestAppContext) {
     let root = fixture("key-vim-extend");
     let (view, mut cx) = open(cx, &root);

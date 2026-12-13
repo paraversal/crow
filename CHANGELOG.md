@@ -29,6 +29,7 @@ All notable changes to Crow are listed here. The format follows
 - **Show Package Contents** opens an application, `.rtfd` document or other package as a folder.
 - **Share…** sends the selection by AirDrop, Mail, Messages or any other service, from a popover
   beside the row, the File menu, the palette or a toolbar pin.
+- **Force Eject:** a disk that is in use names what is using it and offers to eject it anyway.
 - **Open With** in the right-click menu lists the default app first, then the other apps for the
   selected files; Other… and File > Open With… pick from every installed app by typing.
 
@@ -50,6 +51,7 @@ All notable changes to Crow are listed here. The format follows
 
 ### Fixed
 - Eject works on network shares.
+- The Settings search field no longer crowds the window buttons.
 
 ## [0.2.0] - 2026-12-10
 

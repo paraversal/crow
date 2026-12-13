@@ -541,6 +541,24 @@ impl CrowWindow {
         cx.notify();
     }
 
+    pub(crate) fn ask_force_eject(
+        &mut self,
+        volume: crow_macos::Volume,
+        busy: crow_macos::Busy,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.overlay_open() {
+            operations::message(eject_busy_question(&volume.name, &busy.users), true, cx);
+            return;
+        }
+        let focus = cx.focus_handle();
+        window.focus(&focus, cx);
+        let buttons = (0..2).map(|_| cx.focus_handle()).collect();
+        self.sheet = Some(Sheet::EjectBusy { volume, busy, focus, buttons });
+        cx.notify();
+    }
+
     /// Open with: the app's stored form is asked for off the main thread, then
     /// written like any other change, with Undo.
     pub(super) fn set_open_with(
@@ -640,6 +658,11 @@ impl CrowWindow {
                 let paths = paths.clone();
                 retire!(self, cx, sheet);
                 operations::enqueue(Request::TrashLocked { paths }, self.origin(window, cx), cx);
+            }
+            Some(Sheet::EjectBusy { volume, busy, .. }) => {
+                let (volume, busy) = (volume.clone(), busy.clone());
+                retire!(self, cx, sheet);
+                self.sidebar.update(cx, |sidebar, cx| sidebar.force_eject(volume, busy, cx));
             }
             Some(Sheet::RecreateFolder { items, .. }) => {
                 let items = items.clone();
@@ -776,6 +799,29 @@ impl CrowWindow {
                     .child(
                         button("sheet-confirm", "Move to Trash".into(), true, Some(&buttons[1]))
                             .on_click(cx.listener(|this, _, window, cx| this.confirm_sheet(window, cx))),
+                    )
+                    .into_any_element(),
+            ),
+            Sheet::EjectBusy { volume, busy, buttons, .. } => (
+                eject_busy_question(&volume.name, &busy.users),
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(div().text_color(color(muted)).child("Forcing it can lose unsaved changes on the disk."))
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                button("sheet-cancel", "Cancel".into(), false, Some(&buttons[0]))
+                                    .on_click(cx.listener(|this, _, window, cx| this.close_sheet(window, cx))),
+                            )
+                            .child(
+                                button("sheet-confirm", "Force Eject".into(), true, Some(&buttons[1]))
+                                    .on_click(cx.listener(|this, _, window, cx| this.confirm_sheet(window, cx))),
+                            ),
                     )
                     .into_any_element(),
             ),
@@ -1603,6 +1649,17 @@ impl HistoryLine {
 
 /// A job's label. It wraps rather than squeezing its names to nothing; very long
 /// names are cut in the middle.
+/// “Backup” is in use by Spotlight. Eject it anyway?
+fn eject_busy_question(name: &str, users: &[String]) -> String {
+    let who = match users {
+        [] => "another app".to_owned(),
+        [one] => one.clone(),
+        [first, second] => format!("{first} and {second}"),
+        [first, rest @ ..] => format!("{first} and {} others", rest.len()),
+    };
+    format!("“{}” is in use by {who}. Eject it anyway?", crate::style::display_text(name))
+}
+
 fn label_text(label: &str) -> gpui::Div {
     div().child(crow_core::activity::short_label(label))
 }

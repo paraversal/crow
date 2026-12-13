@@ -96,7 +96,9 @@ pub trait Effects: Send + Sync {
     fn titlebar_double_click(&self, window: &mut Window);
 
     /// Eject the volume at `path`.
-    fn eject(&self, path: &Path) -> Result<(), String>;
+    fn eject(&self, path: &Path) -> Result<(), crow_macos::EjectError>;
+    /// Eject a busy volume anyway, after the user said so.
+    fn force_eject(&self, path: &Path, busy: &crow_macos::Busy) -> Result<(), String>;
     /// Start mounting the server at `url`, which the system signs in to in its own
     /// window. Returns at once; `done` gets the mount point on a background thread,
     /// unless the returned cancel runs first.
@@ -307,8 +309,12 @@ impl Effects for SystemEffects {
         window.titlebar_double_click();
     }
 
-    fn eject(&self, path: &Path) -> Result<(), String> {
-        crow_macos::eject(path).map_err(|e| e.to_string())
+    fn eject(&self, path: &Path) -> Result<(), crow_macos::EjectError> {
+        crow_macos::eject(path)
+    }
+
+    fn force_eject(&self, path: &Path, busy: &crow_macos::Busy) -> Result<(), String> {
+        crow_macos::force_eject(path, busy)
     }
 
     fn mount_server(&self, url: &str, done: MountDone) -> Result<MountCancel, MountError> {
@@ -441,6 +447,7 @@ pub enum Call {
     StartWindowMove,
     TitlebarDoubleClick,
     Eject(PathBuf),
+    ForceEject(PathBuf),
     /// Start mounting this URL.
     MountServer(String),
     CancelMount(String),
@@ -467,6 +474,8 @@ struct Script {
     begin_drag: bool,
     /// Makes every native drop look like one that arrived with the button still down.
     premature_drop: bool,
+    /// Makes the scripted eject find the disk busy, held by these.
+    eject_busy: Option<Vec<String>>,
     /// Makes the scripted Finder Empty Trash fail with this message.
     finder_trash_error: Option<String>,
     /// The recorder's stand-in for the pasteboard's text.
@@ -563,6 +572,11 @@ impl RecordingEffects {
     /// The count `write_file_urls` reports; `None` keeps tests' own-clipboard semantics.
     pub fn set_write_change_count(&self, count: Option<isize>) {
         self.script.lock().expect("the effect script is not poisoned").write_change_count = count;
+    }
+
+    /// Make `eject` find the disk busy, held by `users`.
+    pub fn busy_ejects(&self, users: Vec<String>) {
+        self.script.lock().expect("the effect script is not poisoned").eject_busy = Some(users);
     }
 
     /// Make Finder's Empty Trash fail with `error`.
@@ -804,8 +818,16 @@ impl Effects for RecordingEffects {
         self.record(Call::TitlebarDoubleClick);
     }
 
-    fn eject(&self, path: &Path) -> Result<(), String> {
+    fn eject(&self, path: &Path) -> Result<(), crow_macos::EjectError> {
         self.record(Call::Eject(path.to_path_buf()));
+        match &self.script.lock().expect("the effect script is not poisoned").eject_busy {
+            Some(users) => Err(crow_macos::EjectError::Busy(crow_macos::Busy::scripted(users.clone()))),
+            None => Ok(()),
+        }
+    }
+
+    fn force_eject(&self, path: &Path, _busy: &crow_macos::Busy) -> Result<(), String> {
+        self.record(Call::ForceEject(path.to_path_buf()));
         Ok(())
     }
 

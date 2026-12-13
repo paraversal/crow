@@ -3373,7 +3373,8 @@ impl Render for SettingsWindow {
                     .bg(color(theme.role("bg-inset")))
                     .border_r_1()
                     .border_color(color(theme.role("border")))
-                    .child(drag_band("settings-sidebar-titlebar", cx))
+                    // Taller than the page's band: the search field clears the traffic lights.
+                    .child(drag_band("settings-sidebar-titlebar", cx).h(px(46.)))
                     .child(search_row)
                     .child(self.sidebar(&theme, window, cx)),
             )
@@ -4474,6 +4475,8 @@ mod tests {
         let search = vcx.debug_bounds("settings-search-row").expect("search row");
         let list = vcx.debug_bounds("settings-sidebar").expect("category list");
         assert_eq!(column.top(), px(0.));
+        // The traffic lights end 33 px down.
+        assert!(search.top() >= px(45.), "{search:?} crowds the window buttons");
         assert!(search.left() > column.left() && search.right() < column.right(), "{search:?} in {column:?}");
         assert!(list.top() >= search.bottom(), "{list:?} under {search:?}");
     }
