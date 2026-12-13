@@ -254,6 +254,7 @@ struct Exits {
 pub struct CrowWindow {
     tabs: Tabs<Panes<Entity<Pane>>>,
     split_drag: Option<split::Resize>,
+    split_motion: split::Motion,
     sidebar: Entity<Sidebar>,
     /// The right column's tab choice and Info target, shared by every tab.
     info: Entity<InfoPane>,
@@ -470,6 +471,7 @@ impl CrowWindow {
         ];
         Self {
             split_drag: None,
+            split_motion: Default::default(),
             tabs: Tabs::new(Panes::new(pane)),
             sidebar,
             info,
@@ -4529,6 +4531,7 @@ impl Render for CrowWindow {
         if !behind.is_empty() {
             window.request_animation_frame();
         }
+        self.advance_split_motion(window, cx);
         let center: gpui::AnyElement = match &self.search {
             Some(search) => div().flex_1().min_w_0().h_full().child(search.clone()).into_any_element(),
             None => {

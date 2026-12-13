@@ -25729,6 +25729,7 @@ fn paired_toolbar_and_close_at_narrow_width(cx: &mut TestAppContext) {
     let first = pane(&view, &cx);
     click_selector(&mut cx, "split-view");
     settle(&view, &mut cx);
+    finish_motion(&view, &mut cx);
     let second = pane(&view, &cx);
     assert_ne!(first, second);
     let left = cx.debug_bounds("left-pane").unwrap();
@@ -25748,6 +25749,7 @@ fn paired_divider_resizes_and_drag_targets_the_other_folder(cx: &mut TestAppCont
     let left = pane(&view, &cx);
     cx.simulate_keystrokes("shift-enter");
     settle(&view, &mut cx);
+    finish_motion(&view, &mut cx);
     let at = cx.debug_bounds("pane-divider").unwrap().center();
     let end = at + gpui::point(px(55.), px(0.));
     let modifiers = gpui::Modifiers::default();
@@ -25758,6 +25760,17 @@ fn paired_divider_resizes_and_drag_targets_the_other_folder(cx: &mut TestAppCont
     let moved = cx.debug_bounds("pane-divider").unwrap().center();
     assert!((moved.x - end.x).abs() <= px(1.));
     double_click(&mut cx, moved);
+    step_motion(&view, &mut cx, 40);
+    let mid = cx.debug_bounds("pane-divider").unwrap().center();
+    assert!(at.x < mid.x && mid.x < moved.x);
+    cx.simulate_mouse_down(mid, MouseButton::Left, modifiers);
+    step_motion(&view, &mut cx, 60);
+    assert!((cx.debug_bounds("pane-divider").unwrap().center().x - mid.x).abs() <= px(1.));
+    cx.simulate_mouse_move(end, Some(MouseButton::Left), modifiers);
+    cx.simulate_mouse_up(end, MouseButton::Left, modifiers);
+    assert!((cx.debug_bounds("pane-divider").unwrap().center().x - end.x).abs() <= px(1.));
+    double_click(&mut cx, end);
+    finish_motion(&view, &mut cx);
     settle(&view, &mut cx);
     assert_eq!(cx.debug_bounds("pane-divider").unwrap().center(), at);
     let from = cx.debug_bounds("row-notes.txt").unwrap().center();
@@ -25795,4 +25808,67 @@ fn paired_list_keeps_scroll_and_scroll_does_not_change_focus(cx: &mut TestAppCon
     assert_eq!(pane(&view, &cx), second);
     assert_ne!(first.read_with(&cx, |p, cx| p.split_top_row(cx)), Some(top));
     assert_eq!(second.read_with(&cx, |p, cx| p.split_top_row(cx)), Some(top));
+}
+
+#[gpui::test]
+fn paired_motion_tracks_actions_and_interruptions(cx: &mut TestAppContext) {
+    use crow_core::motion::Effective;
+    let root = fixture("paired-motion");
+    let (view, mut cx) = open_sized(cx, &root, 1280., 800.);
+    cx.update(|_, cx| cx.global_mut::<Ui>().feedback.mode = Effective::Full);
+    let first = pane(&view, &cx);
+    cx.simulate_keystrokes("shift-enter");
+    step_motion(&view, &mut cx, 40);
+    let start = cx.debug_bounds("pane-divider").unwrap().center();
+    assert_ne!(pane(&view, &cx), first);
+    finish_motion(&view, &mut cx);
+    let mid = cx.debug_bounds("pane-divider").unwrap().center();
+    assert!(start.x > mid.x);
+    let right = cx.debug_bounds("pane-accent").unwrap().left();
+    cx.simulate_keystrokes("alt-enter");
+    assert_eq!(pane(&view, &cx), first);
+    step_motion(&view, &mut cx, 40);
+    let moving = cx.debug_bounds("pane-accent").unwrap().left();
+    let left = cx.debug_bounds("left-pane").unwrap().left();
+    assert!(left < moving && moving < right);
+    cx.simulate_keystrokes("alt-enter");
+    assert_eq!(cx.debug_bounds("pane-accent").unwrap().left(), moving);
+    finish_motion(&view, &mut cx);
+    assert_eq!(cx.debug_bounds("pane-accent").unwrap().left(), right);
+    cx.simulate_keystrokes(r"cmd-shift-\");
+    step_motion(&view, &mut cx, 40);
+    let moving = cx.debug_bounds("pane-accent").unwrap().left();
+    assert!(left < moving && moving < right);
+    assert_eq!(cx.debug_bounds("pane-divider").unwrap().center(), mid);
+    cx.simulate_keystrokes("cmd-t cmd-w");
+    assert_eq!(cx.debug_bounds("pane-accent").unwrap().left(), left);
+    cx.simulate_keystrokes("cmd-w");
+    assert_eq!(pane(&view, &cx), first);
+    step_motion(&view, &mut cx, 40);
+    let survivor = cx.debug_bounds("remaining-pane").unwrap().left();
+    assert!(left < survivor && survivor < mid.x);
+    finish_motion(&view, &mut cx);
+    assert!(cx.debug_bounds("remaining-pane").is_none());
+}
+
+#[gpui::test]
+fn paired_reduced_motion_never_moves_the_divider(cx: &mut TestAppContext) {
+    use crow_core::motion::Effective;
+    let root = fixture("paired-reduced");
+    let (view, mut cx) = open_sized(cx, &root, 640., 540.);
+    for mode in [Effective::Low, Effective::Off] {
+        cx.update(|_, cx| cx.global_mut::<Ui>().feedback.mode = mode);
+        cx.simulate_keystrokes(r"cmd-\");
+        let at = cx.debug_bounds("pane-divider").unwrap().center();
+        let a = cx.debug_bounds("left-pane").unwrap().size.width;
+        let b = cx.debug_bounds("right-pane").unwrap().size.width;
+        assert!((a - b).abs() <= px(1.));
+        cx.simulate_keystrokes(r"alt-enter cmd-shift-\");
+        step_motion(&view, &mut cx, 40);
+        assert_eq!(cx.debug_bounds("pane-divider").unwrap().center(), at);
+        cx.simulate_keystrokes("cmd-w");
+        assert!(cx.debug_bounds("pane-divider").is_none());
+        assert_eq!(cx.debug_bounds("remaining-pane").is_some(), mode == Effective::Low);
+        finish_motion(&view, &mut cx);
+    }
 }
