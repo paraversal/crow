@@ -110,20 +110,151 @@ pub fn volumes() -> Vec<Volume> {
     })
 }
 
+/// Why an eject didn't happen.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EjectError {
+    /// Something holds the disk open; [`force_eject`] can take it anyway.
+    Busy(Busy),
+    /// What `diskutil` said.
+    Failed(String),
+}
+
+/// A disk that refused to unmount.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Busy {
+    /// The apps and system services holding files on it, by name. Empty when macOS
+    /// won't say (another user's processes are hidden from Crow).
+    pub users: Vec<String>,
+    /// The whole disk ("disk11"); `None` for a network share.
+    disk: Option<String>,
+    /// Where the disk was mounted when it refused, so a later force can tell that
+    /// the number still names the same disk.
+    mounts: Vec<PathBuf>,
+}
+
+impl Busy {
+    /// A refusal that didn't come from a real disk, for tests of what Crow does with one.
+    pub fn scripted(users: Vec<String>) -> Self {
+        Self { users, disk: None, mounts: Vec::new() }
+    }
+}
+
 /// Unmount and eject the volume at `path`. Blocks until done (seconds for a busy
-/// disk), so run it off the main thread. The error is what `diskutil` said.
-pub fn eject(path: &Path) -> Result<(), String> {
-    let output = Command::new("/usr/sbin/diskutil")
-        .arg(eject_verb(path))
-        .arg(path)
-        .output()
-        .map_err(|e| format!("diskutil: {e}"))?;
+/// disk), so run it off the main thread.
+pub fn eject(path: &Path) -> Result<(), EjectError> {
+    // Asked first: a refused eject can leave the volume itself unmounted.
+    let verb = eject_verb(path);
+    let table = mount_table();
+    let disk = if verb == "eject" { disk_of(&table, path) } else { None };
+    let mounts = mounts_on(&table, disk.as_deref(), path);
+    let Err(said) = diskutil(&[verb.as_ref(), path.as_os_str()]) else { return Ok(()) };
+    if !says_busy(&said) {
+        return Err(EjectError::Failed(said));
+    }
+    let users = users_of(&mounts);
+    Err(EjectError::Busy(Busy { users, disk, mounts }))
+}
+
+/// Eject a disk that refused, closing whatever is open on it. Unsaved writes to it
+/// can be lost, so only on the user's say-so. Blocks, as [`eject`] does.
+pub fn force_eject(path: &Path, busy: &Busy) -> Result<(), String> {
+    let Some(disk) = &busy.disk else {
+        return diskutil(&["unmount".as_ref(), "force".as_ref(), path.as_os_str()]);
+    };
+    let now = mounts_on(&mount_table(), Some(disk), path);
+    if !now.iter().any(|mount| busy.mounts.contains(mount)) {
+        return Err("The disk is no longer there".into());
+    }
+    diskutil(&["unmountDisk".as_ref(), "force".as_ref(), disk.as_ref()])?;
+    diskutil(&["eject".as_ref(), disk.as_ref()])
+}
+
+fn diskutil(args: &[&std::ffi::OsStr]) -> Result<(), String> {
+    let output = Command::new("/usr/sbin/diskutil").args(args).output().map_err(|e| format!("diskutil: {e}"))?;
     if output.status.success() {
         return Ok(());
     }
     let said = String::from_utf8_lossy(&output.stderr);
     let said = if said.trim().is_empty() { String::from_utf8_lossy(&output.stdout) } else { said };
     Err(said.trim().to_owned())
+}
+
+fn says_busy(said: &str) -> bool {
+    ["could not be unmounted", "Unmount failed", "Resource busy", "in use"].iter().any(|s| said.contains(s))
+}
+
+/// Every mount as (what is mounted, where).
+fn mount_table() -> Vec<(String, PathBuf)> {
+    use std::ffi::{CStr, OsStr};
+    use std::os::unix::ffi::OsStrExt;
+    // SAFETY: a null buffer asks only for the count.
+    let count = unsafe { libc::getfsstat(std::ptr::null_mut(), 0, libc::MNT_NOWAIT) };
+    let Ok(count) = usize::try_from(count) else { return Vec::new() };
+    // SAFETY: `statfs` is plain data, for which all zeroes is a value.
+    let mut table: Vec<libc::statfs> = vec![unsafe { std::mem::zeroed() }; count + 8];
+    let bytes = std::mem::size_of_val(table.as_slice()) as libc::c_int;
+    // SAFETY: the buffer is `bytes` long.
+    let filled = unsafe { libc::getfsstat(table.as_mut_ptr(), bytes, libc::MNT_NOWAIT) };
+    table.truncate(usize::try_from(filled).unwrap_or(0));
+    table
+        .iter()
+        .map(|info| {
+            // SAFETY: the kernel NUL-terminates both names.
+            let (from, on) =
+                unsafe { (CStr::from_ptr(info.f_mntfromname.as_ptr()), CStr::from_ptr(info.f_mntonname.as_ptr())) };
+            (from.to_string_lossy().into_owned(), PathBuf::from(OsStr::from_bytes(on.to_bytes())))
+        })
+        .collect()
+}
+
+/// The whole disk behind a mount source: "disk11" for "/dev/disk11s2" and for a
+/// snapshot of it, "name@/dev/disk11s2".
+fn whole_disk(from: &str) -> Option<&str> {
+    let device = from.rsplit('@').next()?.strip_prefix("/dev/")?;
+    let digits = device.strip_prefix("disk")?;
+    let end = digits.find(|c: char| !c.is_ascii_digit()).unwrap_or(digits.len());
+    (end > 0).then(|| &device[..4 + end])
+}
+
+fn disk_of(table: &[(String, PathBuf)], path: &Path) -> Option<String> {
+    let (from, _) = table.iter().find(|(_, on)| on == path)?;
+    whole_disk(from).map(str::to_owned)
+}
+
+/// Everything mounted from `disk`, hidden snapshots included; without a disk, `path`.
+fn mounts_on(table: &[(String, PathBuf)], disk: Option<&str>, path: &Path) -> Vec<PathBuf> {
+    match disk {
+        Some(disk) => {
+            table.iter().filter(|(from, _)| whole_disk(from) == Some(disk)).map(|(_, on)| on.clone()).collect()
+        }
+        None => vec![path.to_path_buf()],
+    }
+}
+
+/// Who has files open on these mounts, as far as `lsof` will tell this user.
+fn users_of(mounts: &[PathBuf]) -> Vec<String> {
+    if mounts.is_empty() {
+        return Vec::new();
+    }
+    // `lsof` exits 1 when any mount has nothing open, so only its output counts.
+    let Ok(output) = Command::new("/usr/sbin/lsof").args(["+c", "0", "-F", "c", "+f", "--"]).args(mounts).output()
+    else {
+        return Vec::new();
+    };
+    user_names(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// `lsof -F c` output as names to show, each once. Spotlight's helpers go by its name.
+fn user_names(output: &str) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for command in output.lines().filter_map(|line| line.strip_prefix('c')) {
+        let spotlight = ["mds", "mdworker", "mdwrite", "mdbulkimport"].iter().any(|p| command.starts_with(p));
+        let name = if spotlight { "Spotlight" } else { command };
+        if !names.iter().any(|known| known == name) {
+            names.push(name.to_owned());
+        }
+    }
+    names
 }
 
 /// `diskutil eject` needs a disk; a network share has none ("Failed to find disk"),
@@ -201,6 +332,31 @@ mod tests {
         assert!(!root.ejectable);
         assert!(root.total_bytes >= root.free_bytes && root.total_bytes > 0, "{root:?}");
         assert!(root.shows_free_space(), "the startup disk always shows its space: {root:?}");
+    }
+
+    #[test]
+    fn a_snapshot_counts_as_its_disk_and_a_similar_number_does_not() {
+        let table: Vec<(String, PathBuf)> = [
+            ("/dev/disk11s2", "/Volumes/Backup"),
+            ("com.apple.TimeMachine.2026@/dev/disk11s2", "/Volumes/.timemachine/x"),
+            ("/dev/disk1s1", "/other"),
+            ("//user@host/share", "/Volumes/share"),
+        ]
+        .map(|(from, on)| (from.to_owned(), PathBuf::from(on)))
+        .into();
+        let disk = disk_of(&table, Path::new("/Volumes/Backup"));
+        assert_eq!(disk.as_deref(), Some("disk11"));
+        let mounts = mounts_on(&table, disk.as_deref(), Path::new("/Volumes/Backup"));
+        assert_eq!(mounts, [PathBuf::from("/Volumes/Backup"), PathBuf::from("/Volumes/.timemachine/x")]);
+        assert_eq!(disk_of(&table, Path::new("/Volumes/share")), None);
+    }
+
+    #[test]
+    fn holders_are_named_once_and_spotlight_by_its_name() {
+        let output = "p1\ncmdwrite\np2\ncmds_stores\np3\ncPreview\np4\ncPreview\n";
+        assert_eq!(user_names(output), ["Spotlight", "Preview"]);
+        assert!(says_busy("Unmount of disk11 failed: at least one volume could not be unmounted"));
+        assert!(!says_busy("Failed to find disk"));
     }
 
     #[test]
