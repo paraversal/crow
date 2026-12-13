@@ -39,7 +39,7 @@ It’s native Rust on [GPUI](https://github.com/zed-industries/gpui), the GPU-ac
 ## Crow vs Finder
 
 **What works as in Finder**
-Sidebar, tabs, Quick Look, Recents, spring-loaded folders, iCloud status, and drag and drop. Trash by default, with Put Back. AirDrop and Share…, Open With, Compress to ZIP, Make Alias and Show Original. Apps and other packages open as single items, with Show Package Contents. Date Created and Date Last Opened columns. Finder tags: colour dots on rows and in the sidebar, the colour row in the right-click menu, and Tags… to add or remove any tag.
+Sidebar, tabs, Quick Look, Recents, spring-loaded folders, iCloud status, and drag and drop. Trash by default, with Put Back. Permissions, Locked and default apps editable in Info. Connect to Server for SMB, AFP, NFS and WebDAV shares. AirDrop and Share…, Open With, Compress to ZIP, Make Alias and Show Original. Apps and other packages open as single items, with Show Package Contents. Date Created and Date Last Opened columns. Finder tags: colour dots on rows and in the sidebar, the colour row in the right-click menu, and Tags… to add or remove any tag.
 
 **What Crow adds**
 - A ⌘K palette for folders, files and every command; `/` filters the folder you’re in.
@@ -55,7 +55,7 @@ Sidebar, tabs, Quick Look, Recents, spring-loaded folders, iCloud status, and dr
 - Plain-text config with live reload and your comments kept, and plugins for new columns, previews and sidebar sections.
 
 **What Finder does that Crow doesn’t (yet)**
-iCloud sharing, Quick Actions and Services, Get Info editing (permissions, default app), Spotlight smart folders, extracting archives inside Crow, Connect to Server, Time Machine, Finder extensions such as Dropbox badges, and a signed and notarized build. The full list is in [docs/features.md](docs/features.md).
+iCloud sharing, Quick Actions and Services, Spotlight smart folders, extracting archives inside Crow, Time Machine, Finder extensions such as Dropbox badges, and a signed and notarized build. The full list is in [docs/features.md](docs/features.md).
 
 ## Fast
 

@@ -7,6 +7,19 @@ All notable changes to Crow are listed here. The format follows
 ## [Unreleased]
 
 ### Added
+- **Finder tags:** Tags… adds and removes them with Finder's colours, the right-click menu has
+  Finder's row of colour dots, one Undo reverses the change, and rows and the sidebar show the
+  dots.
+- **The Trash as a place** in the sidebar and Go menu, showing every volume's Trash with Date
+  Trashed and Original Location; **Put Back** (Cmd-Delete there) returns items where they came
+  from. Reading the Trash needs Full Disk Access.
+- **Recents** (Shift-Cmd-F) lists the documents in your home folder you have opened, newest
+  first, and narrows by name as you type.
+- **Date Created** and **Date Last Opened** columns and sorts in List view.
+- **Editing in Info:** permissions (with Apply to Enclosed Items), Locked, Hide extension and
+  Open with, including Change All….
+- **Connect to Server…** mounts SMB, AFP, NFS and WebDAV shares through macOS, which signs you
+  in; favorite and recent servers are listed.
 - **Compress** the selection to a ZIP beside it, as Finder makes it ("a.txt.zip", "dir.zip",
   "Archive.zip" for several items), with tags and extended attributes kept. It runs in the copy
   queue, can be cancelled without leaving a partial archive, and Undo trashes the archive.
@@ -24,12 +37,17 @@ All notable changes to Crow are listed here. The format follows
   in the middle. A running or waiting job's buttons sit under its label.
 - The buttons that hide and show the two sidebars are panel icons with a bar on their side,
   instead of chevrons.
+- Locked items behave as in Finder: moving one to the Trash asks first, rename and move say it
+  is locked, Copy and Duplicate make a locked copy, and permanent delete names them.
 - Crow follows Finder's package rule: folders whose type macOS calls a package (applications,
   `.rtfd`, Logic and Xcode projects, sparse bundles…) open as single items instead of as folders.
 - **System** follows what mood-engine applied, not only the selection in
   `~/.local/state/themes/current.json`: a scheduled mood and a fade between a dark and a light
   theme never write that selection, so Crow stayed on the previous theme. It reads
   `~/.local/state/mood-engine/applied.json` now, and a theme picked in Crow still wins.
+
+### Fixed
+- Eject works on network shares.
 
 ## [0.2.0] - 2026-12-10
 
