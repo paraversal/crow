@@ -258,6 +258,7 @@ pub mod ms {
     pub const SHEET_IN: u64 = 140;
     pub const SHEET_OUT: u64 = 110;
     pub const SCRIM: u64 = 120;
+    pub const PANE_FOCUS: u64 = 140;
     pub const PANE_SLIDE: u64 = 180;
     pub const SECTION: u64 = 160;
     pub const TAB: u64 = 150;
@@ -302,6 +303,7 @@ pub mod ms {
         ("SHEET_IN", SHEET_IN),
         ("SHEET_OUT", SHEET_OUT),
         ("SCRIM", SCRIM),
+        ("PANE_FOCUS", PANE_FOCUS),
         ("PANE_SLIDE", PANE_SLIDE),
         ("SECTION", SECTION),
         ("TAB", TAB),
@@ -349,6 +351,31 @@ pub fn progress(mode: Effective, started: Instant, now: Instant, full_ms: u64, l
 /// Eased progress of an in-flight transition. Low uses the shorter fade time.
 pub fn navigation_progress(mode: Effective, started: Instant, now: Instant, full_ms: u64) -> Option<f32> {
     progress(mode, started, now, full_ms, ms::NAVIGATION_LOW)
+}
+
+/// A visual displacement from a pane's already committed position. Reversing
+/// a command starts from the current picture, even partway through a swap.
+#[derive(Clone, Copy, Default)]
+pub struct PaneOffset {
+    start: Option<Instant>,
+    distance: f32,
+    duration: u64,
+}
+
+impl PaneOffset {
+    pub fn new(start: Instant, distance: f32, duration: u64) -> Self {
+        Self { start: Some(start), distance, duration }
+    }
+
+    pub fn sample(self, mode: Effective, now: Instant) -> f32 {
+        self.start
+            .and_then(|start| navigation_progress(mode, start, now, self.duration))
+            .map_or(0., |t| (1. - t) * self.distance)
+    }
+
+    pub fn reverse(&mut self, mode: Effective, now: Instant, duration: u64) {
+        *self = Self::new(now, 1. - self.sample(mode, now), duration);
+    }
 }
 
 /// How row effect `fx` looks in phase `phase` at progress `t` (already eased per phase).
@@ -555,6 +582,19 @@ pub fn disclose_opacity(mode: Effective, k: usize, rows: usize, t: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reversing_a_pane_swap_keeps_its_position() {
+        let start = Instant::now();
+        let mid = start + Duration::from_millis(40);
+        let mut swap = PaneOffset::new(start, 1., ms::REORDER);
+        let before = 1. - swap.sample(Effective::Full, mid);
+        assert!(before > 0. && before < 1.);
+        swap.reverse(Effective::Full, mid, ms::REORDER);
+        assert_eq!(swap.sample(Effective::Full, mid), before);
+        assert_eq!(swap.sample(Effective::Off, mid), 0.);
+        assert_eq!(swap.sample(Effective::Low, mid + Duration::from_millis(ms::NAVIGATION_LOW)), 0.);
+    }
 
     #[test]
     fn the_sample_plays_each_sound_of_the_set_with_the_trash_last() {

@@ -59,6 +59,7 @@ Milliseconds, Full unless a surface says otherwise.
 | `SHEET_IN` | 140 |
 | `SHEET_OUT` | 110 |
 | `SCRIM` | 120 |
+| `PANE_FOCUS` | 140 |
 | `PANE_SLIDE` | 180 |
 | `SECTION` | 160 |
 | `TAB` | 150 |
@@ -87,6 +88,8 @@ Milliseconds, Full unless a surface says otherwise.
 | Palette highlight | Spring glide between rows; typing snaps it | Snaps |
 | Right sidebar (⇧⌘P, ⌥⌘P, ⌘I) and left sidebar (⌃⌘S) | Width eases (`PANE_SLIDE`), content fades after half | Width snaps, content fades |
 | Sidebar sections | Rows grow and fade in, closing rows fade while the gap shrinks, chevrons crossfade | Rows fade in; collapse is instant |
+| Paired panes | Split and close ease the divider and fade the changing pane. Double-click eases the divider back to centre (`PANE_SLIDE`). | Widths snap. Opening and closing panes fade. |
+| Pane focus and swap | The accent slides (`PANE_FOCUS`). On swap it follows the exchanging titles while the lists fade in (`REORDER`). | Accent crossfades, swapped lists fade in. |
 | Window tabs | New tab grows, closed tab shrinks away, active fill glides | New tab fades; close is instant |
 | Batch rename sheet | Tab ink slides, the rule slides sideways, changed rows stagger in | Nothing moves: the ink jumps, changed text fades |
 | Toolbar view switcher | Selected segment glides | Snaps |

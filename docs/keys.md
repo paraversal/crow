@@ -22,6 +22,7 @@ Movement keys (arrows, Return, Space and Esc in lists, the sidebar, search resul
 | New File | `⌥⌘N` |  | `new-file` |
 | Open Selected | `⌘↓` |  | `open` |
 | Rename | `F2` | `cw` | `rename` |
+| Open on Right | `⇧↩` |  | `open-on-right` |
 | Duplicate | `⌘D` |  | `duplicate` |
 | Make Alias | `⌃⌘A` |  | `make-alias` |
 | Show Original | `⌘R` |  | `show-original` |
@@ -43,6 +44,8 @@ Movement keys (arrows, Return, Space and Esc in lists, the sidebar, search resul
 | Paste | `⌘V` | `p` | `paste` |
 | Move Here | `⌥⌘V` |  | `paste-move` |
 | Copy Path | `⌥⌘C` |  | `copy-path` |
+| Copy to Other Pane | `⇧⌘C` |  | `copy-to-other-pane` |
+| Move to Other Pane | `⇧⌘M` |  | `move-to-other-pane` |
 | Select All | `⌘A` |  | `select-all` |
 | Extend Selection to Start | `⌥⇧↑` |  | `extend-selection-to-start` |
 | Extend Selection to End | `⌥⇧↓` |  | `extend-selection-to-end` |
@@ -89,9 +92,12 @@ Movement keys (arrows, Return, Space and Esc in lists, the sidebar, search resul
 
 | Command | Finder | Vim layer | Id |
 | --- | --- | --- | --- |
+| Toggle Split View | `⌘\` |  | `toggle-split` |
+| Focus Other Pane | `⌥↩` |  | `focus-other-pane` |
+| Swap Panes | `⇧⌘\` |  | `swap-panes` |
 | Previous Tab | `⌃⇧⇥` |  | `previous-tab` |
 | Next Tab | `⌃⇥` |  | `next-tab` |
-| Close Tab | `⌘W` |  | `close-tab` |
+| Close Pane or Tab | `⌘W` |  | `close-tab` |
 
 ## Palette only
 

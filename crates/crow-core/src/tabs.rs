@@ -53,6 +53,10 @@ impl<T> Tabs<T> {
         &self.tabs[self.active].1
     }
 
+    pub fn active_mut(&mut self) -> &mut T {
+        &mut self.tabs[self.active].1
+    }
+
     /// Open a tab right after the active one (Finder's placement) and activate it.
     pub fn open(&mut self, tab: T) -> TabId {
         let id = TabId(self.next_id);
@@ -86,6 +90,71 @@ impl<T> Tabs<T> {
     }
 }
 
+/// One tab's browser panes, in display order. Moving focus never reorders them.
+#[derive(Debug)]
+pub struct Panes<T> {
+    left: T,
+    right: Option<T>,
+    focus_right: bool,
+    left_share: f32,
+}
+
+impl<T> Panes<T> {
+    pub fn new(left: T) -> Self {
+        Self { left, right: None, focus_right: false, left_share: 0.5 }
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &T> {
+        std::iter::once(&self.left).chain(self.right.iter())
+    }
+
+    pub fn focused(&self) -> &T {
+        if self.focus_right { self.right.as_ref().expect("right pane focused") } else { &self.left }
+    }
+
+    pub fn other(&self) -> Option<&T> {
+        if self.focus_right { Some(&self.left) } else { self.right.as_ref() }
+    }
+
+    /// Reject a third pane so an existing browser cannot be silently discarded.
+    pub fn split(&mut self, right: T) -> Result<(), T> {
+        if self.right.is_some() {
+            return Err(right);
+        }
+        self.left_share = 0.5;
+        self.right = Some(right);
+        self.focus_right = true;
+        Ok(())
+    }
+
+    pub fn left_share(&self) -> f32 {
+        self.left_share
+    }
+
+    pub fn resize(&mut self, share: f32) {
+        self.left_share = share.clamp(0., 1.);
+    }
+
+    pub fn swap(&mut self) {
+        if let Some(right) = &mut self.right {
+            std::mem::swap(&mut self.left, right);
+            self.focus_right = !self.focus_right;
+        }
+    }
+
+    pub fn focus_other(&mut self) {
+        if self.right.is_some() {
+            self.focus_right = !self.focus_right;
+        }
+    }
+
+    /// Keep the focused browser and return the other for cleanup or detaching.
+    pub fn unsplit(&mut self) -> Option<T> {
+        let right = self.right.take()?;
+        Some(if std::mem::take(&mut self.focus_right) { std::mem::replace(&mut self.left, right) } else { right })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -109,6 +178,31 @@ mod tests {
         assert!(closed.opened.is_empty());
         assert_eq!(closed.closed.len(), 2);
         assert!(closed.closed.windows(2).all(|w| w[0].0 < w[1].0), "in bar order");
+    }
+
+    #[test]
+    fn each_tab_remembers_its_pair_and_focus() {
+        let mut tabs = Tabs::new(Panes::new("a"));
+        tabs.active_mut().split("b").unwrap();
+        assert_eq!(tabs.active_mut().split("c"), Err("c"));
+        tabs.open(Panes::new("c"));
+        tabs.active_mut().focus_other();
+        assert_eq!(tabs.active_mut().unsplit(), None);
+        tabs.cycle(-1);
+        assert_eq!(*tabs.active().focused(), "b");
+        assert_eq!(tabs.active().other(), Some(&"a"));
+        tabs.active_mut().swap();
+        assert_eq!(*tabs.active().focused(), "b");
+        assert_eq!(tabs.active().iter().copied().collect::<Vec<_>>(), ["b", "a"]);
+        tabs.active_mut().swap();
+        tabs.active_mut().focus_other();
+        assert_eq!(tabs.active().iter().copied().collect::<Vec<_>>(), ["a", "b"]);
+        assert_eq!(tabs.active_mut().unsplit(), Some("b"));
+        assert_eq!(*tabs.active().focused(), "a");
+        tabs.active_mut().split("d").unwrap();
+        assert_eq!(tabs.active_mut().unsplit(), Some("a"));
+        assert_eq!(*tabs.active().focused(), "d");
+        assert_eq!(tabs.active().other(), None);
     }
 
     fn names(t: &Tabs<&'static str>) -> Vec<&'static str> {

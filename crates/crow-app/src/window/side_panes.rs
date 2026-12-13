@@ -105,6 +105,7 @@ impl CrowWindow {
     }
 
     pub(super) fn finish_side_pane_resize(&mut self, cx: &mut Context<Self>) {
+        self.split_drag = None;
         let Some(drag) = self.side_panes.drag.take() else { return };
         if let Some(width) = drag.resized_left() {
             ui::set_setting(SettingChange::SidebarWidth(width), cx);

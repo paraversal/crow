@@ -407,6 +407,12 @@ mod tests {
         setup(cx);
         cx.update(|cx| {
             let expected: &[(CommandId, &str)] = &[
+                (CommandId::ToggleSplit, "⌘\\"),
+                (CommandId::FocusOtherPane, "⌥↩"),
+                (CommandId::SwapPanes, "⇧⌘\\"),
+                (CommandId::OpenOnRight, "⇧↩"),
+                (CommandId::CopyToOtherPane, "⇧⌘C"),
+                (CommandId::MoveToOtherPane, "⇧⌘M"),
                 (CommandId::NewTab, "⌘T"),
                 (CommandId::CloseTab, "⌘W"),
                 (CommandId::NextTab, "⌃⇥"),

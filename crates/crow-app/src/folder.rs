@@ -283,6 +283,7 @@ pub struct Folder {
     /// Items an operation produced: selected as soon as they appear in the listing.
     select_when_present: Vec<PathBuf>,
     select_survivors: bool,
+    split_top_row: Option<usize>,
     /// The mode their Arrive effect plays in.
     arrival_mode: Effective,
     /// Select the first item once loaded. Off for column-view children, which show
@@ -452,6 +453,7 @@ impl Folder {
             select_after_load: None,
             select_when_present: Vec::new(),
             select_survivors: false,
+            split_top_row: None,
             arrival_mode: Effective::Off,
             auto_select,
             type_select: TypeSelect::default(),
@@ -1310,10 +1312,18 @@ impl Folder {
     }
 
     pub fn select_survivors_after_load(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        self.initial_selection(paths, None);
+        self.reload(cx);
+    }
+
+    pub fn initial_selection(&mut self, paths: Vec<PathBuf>, top_row: Option<usize>) {
+        self.split_top_row = top_row;
+        if paths.is_empty() {
+            return;
+        }
         self.select_when_present = paths;
         self.select_survivors = true;
         self.arrival_mode = Effective::Off;
-        self.reload(cx);
     }
 
     // ----- feedback effects -----
@@ -2379,6 +2389,13 @@ impl Folder {
             self.select_next_after_removal(old_ix, old_path, cx);
         }
         self.settle_cursor_scrolling(!keep_view, cx);
+        // A duplicated list keeps its viewport even if the selection is off screen.
+        if !self.loading
+            && let Some(top) = self.split_top_row.take()
+            && self.row_count() > 0
+        {
+            self.scroll_strict(top.min(self.row_count() - 1));
+        }
         // The drag snapshot is keyed by the selection, not by the rows: a reorder
         // does not invalidate it, and a 100k select-all no longer rescans per apply.
         cx.emit(FolderEvent::Changed);
@@ -2931,7 +2948,7 @@ impl Folder {
         cx.emit(FolderEvent::TypeSelect);
     }
 
-    /// Bench helper: jump the view without touching the selection.
+    /// Jump the view without touching the selection.
     pub fn scroll_strict(&self, ix: usize) {
         self.scroll.scroll_to_item_strict(ix, ScrollStrategy::Top);
     }
