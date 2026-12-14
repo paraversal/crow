@@ -43,6 +43,7 @@ Sidebar, tabs, Quick Look, Recents, spring-loaded folders, iCloud status, and dr
 
 **What Crow adds**
 - A ⌘K palette for folders, files and every command; `/` filters the folder you’re in.
+- Two folders side by side in one tab (⌘\), with a key to copy or move across.
 - Content search with live results and visible skip rules (`node_modules` never slows you down).
 - Undo for every file operation, trash and batch rename included; a copy queue you can pause, with conflicts shown before it starts.
 - A Vim layer, and every key rebindable.
@@ -100,7 +101,7 @@ From source:
 
 ## Status
 
-Version 0.2.0. Crow is a daily driver for its author, but young: expect rough edges, and please [open an issue](https://github.com/paraversal/crow/issues) for any you find.
+Version 0.3.0. Crow is a daily driver for its author, but young: expect rough edges, and please [open an issue](https://github.com/paraversal/crow/issues) for any you find.
 
 ## Development
 
