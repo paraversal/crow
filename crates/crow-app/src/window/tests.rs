@@ -17341,6 +17341,18 @@ fn replay_with(
     replay_script(&script.0, tree, seed, &options, cx).err().into_iter().collect()
 }
 
+/// Space lists hidden items even when hidden files are off, and the listing
+/// invariant has to expect that (nightly fuzz, seed 1796930909889709000).
+#[gpui::test]
+fn fuzzed_space_lists_hidden_items(cx: &mut TestAppContext) {
+    use crate::fuzz::Step;
+    let edge = EdgeTree::parse("small").expect("edge tree");
+    let tree = fuzz_tree("fuzz-space-hidden", 20);
+    let script = crate::script![Step::Keys("cmd-shift-.".into()), Step::Keys("cmd-5".into())];
+    let found = replay_with(cx, &tree, 20, &edge, 1796930909889709000, false, script);
+    assert!(found.is_empty(), "{found:?}");
+}
+
 #[gpui::test]
 fn the_fuzz_jail_refuses_operations_outside_the_tree(cx: &mut TestAppContext) {
     let root = fixture("fuzz-jail");

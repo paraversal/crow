@@ -6,7 +6,16 @@ All notable changes to Crow are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-14
+
+Paired panes, Finder tags, the Trash and Recents, editable Info, Connect to Server, Compress,
+aliases and sharing.
+
 ### Added
+- **Paired panes:** ⌘\ splits a tab into two folders side by side. ⇧Return opens a folder or
+  reveals a file on the right, ⌥Return switches panes, ⇧⌘\ swaps their sides, and ⇧⌘C and ⇧⌘M
+  copy or move the selection to the right pane. Drag the divider to resize; ⌘W closes the
+  focused pane first.
 - **Finder tags:** Tags… adds and removes them with Finder's colours, the right-click menu has
   Finder's row of colour dots, one Undo reverses the change, and rows and the sidebar show the
   dots.
@@ -51,7 +60,10 @@ All notable changes to Crow are listed here. The format follows
 
 ### Fixed
 - Eject works on network shares.
-- The Settings search field no longer crowds the window buttons.
+- Edits to config files that are symlinks, as dotfile managers make them, reload live, and
+  Crow's own changes keep the link.
+- Tabs showing a volume that is ejected or unmounted go to your home folder instead of showing
+  an error.
 
 ## [0.2.0] - 2026-12-10
 
@@ -143,6 +155,7 @@ folders, keyboard-first, and themeable. Free software under the GPL-3.0-or-later
 - No AirDrop and no iCloud Drive sharing.
 - The Intel half of the universal build is compiled but has not been run on an Intel Mac.
 
-[Unreleased]: https://github.com/paraversal/crow/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/paraversal/crow/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/paraversal/crow/releases/tag/v0.3.0
 [0.2.0]: https://github.com/paraversal/crow/releases/tag/v0.2.0
 [0.1.0]: https://github.com/paraversal/crow/releases/tag/v0.1.0

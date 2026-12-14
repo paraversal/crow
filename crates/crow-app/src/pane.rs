@@ -7702,7 +7702,8 @@ impl Pane {
         cx: &gpui::App,
         root: Option<&std::path::Path>,
     ) -> Vec<(PathBuf, Vec<String>, bool)> {
-        let hidden = cx.global::<Ui>().settings.show_hidden_files;
+        // Space lists hidden items whatever the setting says: see `listing_shows_hidden`.
+        let hidden = cx.global::<Ui>().settings.show_hidden_files || self.space.is_some();
         let mut out = Vec::new();
         for folder in &self.folders {
             let folder = folder.read(cx);
