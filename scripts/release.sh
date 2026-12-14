@@ -77,8 +77,15 @@ mnt=$(mktemp -d)
 home=$(mktemp -d)
 cleanup() {
   [ -n "${pid:-}" ] && kill "$pid" 2>/dev/null || true
-  hdiutil detach -quiet "$mnt" 2>/dev/null || true
-  rm -rf "$stage" "$mnt" "$home"
+  # The volume can stay busy for a moment after the app quits: retry, then force.
+  # rmdir, not rm -rf, so a volume that is still mounted is never walked into.
+  for _ in 1 2 3 4 5; do
+    hdiutil detach -quiet "$mnt" 2>/dev/null && break
+    sleep 1
+  done
+  [ -d "$mnt/Crow.app" ] && hdiutil detach -quiet -force "$mnt" 2>/dev/null || true
+  rm -rf "$stage" "$home"
+  rmdir "$mnt" 2>/dev/null || true
 }
 trap cleanup EXIT
 hdiutil attach -quiet -nobrowse -readonly -mountpoint "$mnt" "$dmg"
