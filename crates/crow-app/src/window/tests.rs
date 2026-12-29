@@ -22044,6 +22044,79 @@ fn cmd_e_ejects_the_volume_under_the_sidebar_cursor(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn cmd_e_in_the_file_pane_ejects_the_volume_shown(cx: &mut TestAppContext) {
+    use crate::effects::Call;
+    let root = fixture("key-eject-pane");
+    let (view, mut cx) = open(cx, &root);
+    let volume = |name: &str, path: &std::path::Path, ejectable| crow_macos::Volume {
+        name: name.into(),
+        path: path.to_path_buf(),
+        total_bytes: 1_000_000,
+        free_bytes: 500_000,
+        ejectable,
+        read_only: false,
+    };
+    let ejects = |calls: Vec<Call>| calls.into_iter().filter(|c| matches!(c, Call::Eject(_))).collect::<Vec<_>>();
+    let set = |cx: &mut gpui::VisualTestContext, volumes: Vec<crow_macos::Volume>| {
+        cx.update(|_, cx| {
+            cx.global_mut::<Ui>().volumes = volumes;
+            cx.refresh_windows();
+        });
+        cx.run_until_parked();
+    };
+
+    // A folder on a disk that can't be ejected: nothing happens.
+    set(&mut cx, vec![volume("Boot", &root, false)]);
+    effect_calls(&mut cx);
+    cx.simulate_keystrokes("cmd-e");
+    settle(&view, &mut cx);
+    assert_eq!(ejects(effect_calls(&mut cx)), []);
+
+    // A rename field keeps the key to itself.
+    set(&mut cx, vec![volume("Test HD", &root, true)]);
+    cx.simulate_keystrokes("down enter");
+    settle(&view, &mut cx);
+    cx.simulate_keystrokes("cmd-e");
+    settle(&view, &mut cx);
+    assert_eq!(ejects(effect_calls(&mut cx)), []);
+    cx.simulate_keystrokes("escape");
+    settle(&view, &mut cx);
+
+    // The innermost volume holding the folder is the one ejected.
+    let outer = root.parent().unwrap();
+    set(&mut cx, vec![volume("Outer", outer, true), volume("Test HD", &root, true)]);
+    effect_calls(&mut cx);
+    cx.simulate_keystrokes("cmd-e");
+    settle(&view, &mut cx);
+    assert_eq!(ejects(effect_calls(&mut cx)), [Call::Eject(root.to_path_buf())]);
+}
+
+#[gpui::test]
+fn the_palette_ejects_the_volume_shown(cx: &mut TestAppContext) {
+    let root = fixture("palette-eject");
+    let (view, mut cx) = open(cx, &root);
+    cx.update(|_, cx| {
+        cx.global_mut::<Ui>().volumes = vec![crow_macos::Volume {
+            name: "Test HD".into(),
+            path: root.to_path_buf(),
+            total_bytes: 1_000_000,
+            free_bytes: 500_000,
+            ejectable: true,
+            read_only: false,
+        }];
+        cx.refresh_windows();
+    });
+    cx.run_until_parked();
+    effect_calls(&mut cx);
+    cx.simulate_keystrokes("cmd-k");
+    cx.simulate_input(">eject volume");
+    cx.simulate_keystrokes("enter");
+    settle(&view, &mut cx);
+    let calls = effect_calls(&mut cx);
+    assert!(calls.contains(&crate::effects::Call::Eject(root.to_path_buf())), "{calls:?}");
+}
+
+#[gpui::test]
 fn a_busy_eject_asks_before_forcing_it(cx: &mut TestAppContext) {
     let root = fixture("eject-busy");
     let (view, mut cx) = open(cx, &root);

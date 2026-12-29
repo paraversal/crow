@@ -2040,6 +2040,14 @@ impl Sidebar {
         self.menu_closed(chosen, window, cx);
     }
 
+    /// Eject the volume holding `dir`, the innermost one when volumes nest.
+    pub(crate) fn eject_holding(&mut self, dir: &Path, cx: &mut Context<Self>) {
+        let holding = cx.global::<Ui>().volumes.iter().filter(|v| dir.starts_with(&v.path));
+        if let Some(volume) = holding.max_by_key(|v| v.path.components().count()).cloned() {
+            self.eject(volume, cx);
+        }
+    }
+
     fn eject(&mut self, volume: crow_macos::Volume, cx: &mut Context<Self>) {
         if !volume.ejectable {
             return;

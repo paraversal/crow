@@ -357,6 +357,7 @@ pub fn finder_keymap() -> Vec<KeyBinding> {
         KeyBinding::new("left", NoAction {}, Some("Sheet")),
         KeyBinding::new("right", NoAction {}, Some("Sheet")),
         KeyBinding::new("cmd-shift-backspace", NoAction {}, Some("Sheet")),
+        KeyBinding::new("cmd-e", NoAction {}, Some("Sheet")),
         KeyBinding::new("ctrl-cmd-s", NoAction {}, Some("Sheet")),
         KeyBinding::new("left", MoveLeft, Some(COLUMNS)),
         KeyBinding::new("right", MoveRight, Some(COLUMNS)),
@@ -425,7 +426,9 @@ pub fn finder_keymap() -> Vec<KeyBinding> {
         KeyBinding::new("cmd-alt-down", MoveFavoriteDown, Some("Sidebar")),
         KeyBinding::new("alt-up", PreviousGroup, Some("Sidebar")),
         KeyBinding::new("alt-down", NextGroup, Some("Sidebar")),
-        KeyBinding::new("cmd-e", Eject, Some("Sidebar")),
+        // The sidebar ejects its cursor row; elsewhere, the volume shown. A field keeps the key.
+        KeyBinding::new("cmd-e", Eject, Some("Crow")),
+        KeyBinding::new("cmd-e", NoAction {}, Some("TextInput")),
         KeyBinding::new("cmd-alt-t", ShowThemePicker, Some("Crow")),
         KeyBinding::new("up", MoveUp, Some("ThemePicker")),
         KeyBinding::new("down", MoveDown, Some("ThemePicker")),
