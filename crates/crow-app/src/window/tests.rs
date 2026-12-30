@@ -18482,6 +18482,118 @@ fn a_delete_lost_after_a_rename_is_reconciled(cx: &mut TestAppContext) {
     );
 }
 
+/// Fuzz seeds 1798198157912807001 and 1798463081034605003: macOS sends no event when
+/// the last name of a once hard-linked file goes, so its row stayed until a reload.
+/// The real watcher runs here; the lost event is the system's, not simulated.
+#[gpui::test]
+fn deleting_every_hard_link_drops_both_rows(cx: &mut TestAppContext) {
+    let root = fixture("hard-links-deleted");
+    std::fs::write(root.join("hard-a"), "x").expect("write");
+    std::fs::hard_link(root.join("hard-a"), root.join("hard-b")).expect("link");
+    let (view, mut cx) = open(cx, &root);
+    let links = |cx: &VisualTestContext| {
+        rows(&view, cx).into_iter().map(|(name, _)| name).filter(|name| name.starts_with("hard-")).collect::<Vec<_>>()
+    };
+    assert_eq!(links(&cx), ["hard-a", "hard-b"]);
+    for (gone, left) in [("hard-a", vec!["hard-b"]), ("hard-b", vec![])] {
+        std::fs::remove_file(root.join(gone)).expect("remove");
+        wait_until(&mut cx, gone, |cx| {
+            cx.executor().advance_clock(Duration::from_millis(100));
+            cx.run_until_parked();
+            links(cx) == left
+        });
+    }
+}
+
+/// The same check with no watcher at all: the folder's own date is enough.
+#[gpui::test]
+fn a_delete_without_any_event_drops_the_row(cx: &mut TestAppContext) {
+    let root = fixture("silent-delete");
+    std::fs::write(root.join("silent.txt"), "x").expect("write");
+    let folder = cx.update(|cx| {
+        cx.new(|cx| crate::folder::Folder::new(root.to_path_buf(), false, crow_fs::Sort::default(), false, cx))
+    });
+    let listed = |cx: &mut TestAppContext| folder.read_with(cx, |f, _| f.names().contains(&"silent.txt".to_owned()));
+    wait_until(cx, "the listing", |cx| {
+        cx.run_until_parked();
+        listed(cx)
+    });
+    folder.update(cx, |f, _| f.stop_watcher_for_test());
+    std::fs::remove_file(root.join("silent.txt")).expect("remove");
+    wait_until(cx, "the row to go", |cx| {
+        cx.executor().advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
+        !listed(cx)
+    });
+}
+
+/// The silent-delete check can see a rename on disk before its event arrives. Taking the
+/// old name out alone would play the Trash effect on it and drop the row for a moment.
+#[gpui::test]
+fn a_rename_seen_before_its_event_is_not_a_silent_delete(cx: &mut TestAppContext) {
+    let root = fixture("silent-rename");
+    let (view, mut cx) = open(cx, &root);
+    let folder = pane(&view, &cx).read_with(&cx, |pane, _| pane.test_folder());
+    let (old, new) = (root.join("notes.txt"), root.join("renamed.txt"));
+    let state = |cx: &VisualTestContext| {
+        folder.read_with(cx, |f, _| {
+            let listed = |name: &str| f.names().iter().any(|n| n == name);
+            (listed("notes.txt"), listed("renamed.txt"), f.effects().len())
+        })
+    };
+    folder.update(&mut cx, |f, _| f.stop_watcher_for_test());
+    std::fs::rename(&old, &new).expect("rename");
+    folder.update(&mut cx, |f, cx| f.check_silent_deletes(cx));
+    cx.executor().advance_clock(Duration::from_millis(100));
+    cx.run_until_parked();
+    assert_eq!(state(&cx), (true, false, 0), "the check leaves the row to the event");
+    folder.update(&mut cx, |f, _| f.queue_changes(vec![old, new]));
+    wait_until(&mut cx, "the renamed row", |cx| {
+        cx.executor().advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
+        state(cx) == (false, true, 0)
+    });
+    let batches = folder.read_with(&cx, |f, _| f.apply_batches());
+    cx.executor().advance_clock(Duration::from_millis(400));
+    cx.run_until_parked();
+    assert_eq!(folder.read_with(&cx, |f, _| f.apply_batches()), batches, "the check has nothing left to apply");
+}
+
+/// A silent delete of the row under the cursor, in a folder made of two (the Trash): the
+/// next row takes the cursor, as after a reported delete, and the other folder's rows stay.
+#[gpui::test]
+fn a_silent_delete_in_a_merged_folder_moves_the_cursor_to_the_next_row(cx: &mut TestAppContext) {
+    let root = fixture("silent-merged");
+    let (_view, mut cx) = open(cx, &root);
+    let (main, extra) = (root.join("alpha"), root.join("beta"));
+    // Decomposed on purpose: names must match byte for byte, however they are spelled.
+    for path in [main.join("cafe\u{301}.txt"), main.join("x.txt"), extra.join("m.txt"), extra.join("n.txt")] {
+        std::fs::write(path, "x").expect("write");
+    }
+    let folder = cx.update(|_, cx| {
+        cx.new(|cx| {
+            crate::folder::Folder::merged(main, vec![extra.clone()], false, crow_fs::Sort::default(), false, cx)
+        })
+    });
+    let names = |cx: &mut VisualTestContext| {
+        folder.read_with(cx, |f, _| f.names().into_iter().filter(|name| name.ends_with(".txt")).collect::<Vec<_>>())
+    };
+    wait_until(&mut cx, "the merged listing", |cx| names(cx).len() == 4);
+    folder.update(&mut cx, |f, cx| {
+        f.stop_watcher_for_test();
+        let ix = f.names().iter().position(|name| name == "m.txt").expect("m.txt");
+        f.select_only(ix, cx);
+    });
+    std::fs::remove_file(extra.join("m.txt")).expect("remove");
+    wait_until(&mut cx, "m.txt to go", |cx| {
+        cx.executor().advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
+        names(cx) == ["cafe\u{301}.txt", "n.txt", "x.txt"]
+    });
+    let cursor = folder.read_with(&cx, |f, _| f.cursor_entry().map(|entry| entry.name.clone()));
+    assert_eq!(cursor.as_deref(), Some("n.txt"));
+}
+
 #[gpui::test]
 fn interactive_elements_have_roles_and_labels(cx: &mut TestAppContext) {
     let root = fixture("a11y-interactive");
