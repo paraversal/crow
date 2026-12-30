@@ -2779,7 +2779,9 @@ impl Folder {
     /// nothing in the listing or the stream marks those rows. The folder's own
     /// modification date does change: when it moved, compare the names, and hand
     /// the missing ones to the normal batch, which stats them. All off the main thread.
-    fn check_silent_deletes(&mut self, cx: &mut Context<Self>) {
+    /// Reported deletes and renames go first: a missing name waits `RECONCILE_DELAY` for its
+    /// event, because taking out a rename's old name alone looks like a delete.
+    pub(crate) fn check_silent_deletes(&mut self, cx: &mut Context<Self>) {
         // A batch or a load in flight may already carry the change; look again next time.
         if self.checking_deletes
             || self.applying
@@ -2807,6 +2809,25 @@ impl Folder {
                     Some((stamps, missing))
                 })
                 .await;
+            let changed = match changed {
+                Some((stamps, missing)) if !missing.is_empty() => {
+                    cx.background_executor().timer(RECONCILE_DELAY).await;
+                    let Ok(entries) = this.update(cx, |this, _| this.entries.clone()) else { return };
+                    let still_listed = cx
+                        .background_spawn(async move {
+                            let missing: HashSet<PathBuf> = missing.into_iter().collect();
+                            entries
+                                .iter()
+                                .map(|entry| &entry.path)
+                                .filter(|path| missing.contains(*path))
+                                .cloned()
+                                .collect()
+                        })
+                        .await;
+                    Some((stamps, still_listed))
+                }
+                other => other,
+            };
             this.update(cx, |this, cx| {
                 this.checking_deletes = false;
                 let Some((stamps, missing)) = changed else { return };

@@ -276,7 +276,7 @@ step pauses churn before the deep listing check and resumes after it, so the
 check compares a quiet disk. Churn makes replay nondeterministic: a failure
 prints whether its shrunk script still fails with churn off.
 
-A listing mismatch is retried for a little over a second before it counts. macOS sends
+A listing mismatch is retried for a second or two before it counts. macOS sends
 no FSEvents event at all when the last name of a once hard-linked file is deleted, so
 `Folder::check_silent_deletes` compares the folder's modification date once a second;
 `deleting_every_hard_link_drops_both_rows` covers it with the real watcher.
