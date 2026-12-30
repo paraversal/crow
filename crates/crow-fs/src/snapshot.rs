@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
 
 use crate::{Entry, Sort, compare, list_dir, sort_entries, stat_entry};
 
@@ -59,6 +59,27 @@ pub fn stat_changes(dir: &Path, changed: &[PathBuf], show_hidden: bool) -> Vec<(
             let entry = stat_entry(&path).ok().flatten().filter(|entry| show_hidden || !entry.hidden);
             Some((path, entry))
         })
+        .collect()
+}
+
+/// When `dir` last gained, lost or renamed an item; `None` when it can't be read.
+pub fn folder_stamp(dir: &Path) -> Option<SystemTime> {
+    std::fs::metadata(dir).and_then(|meta| meta.modified()).ok()
+}
+
+/// The entries listed in `dir` whose names the folder no longer has. One directory
+/// read, no stat per item. A folder that can't be read in full reports none: its own
+/// watcher event or the next load decides what happened to it.
+pub fn missing_entries(dir: &Path, entries: &[Entry]) -> Vec<PathBuf> {
+    let Ok(read) = std::fs::read_dir(dir) else { return Vec::new() };
+    let Ok(names) = read.map(|item| item.map(|item| item.file_name())).collect::<std::io::Result<HashSet<_>>>() else {
+        return Vec::new();
+    };
+    entries
+        .iter()
+        .map(|entry| &entry.path)
+        .filter(|path| path.parent() == Some(dir) && path.file_name().is_some_and(|name| !names.contains(name)))
+        .cloned()
         .collect()
 }
 
@@ -212,6 +233,23 @@ mod tests {
         assert_eq!(after[0].size, 5, "updated entries are re-read");
         let relisted = read_dir(&dir, false, &sort, &kind).unwrap().entries;
         assert_eq!(after, *relisted, "a diff gives the same result as a full listing");
+    }
+
+    #[test]
+    fn missing_entries_names_only_what_the_folder_lost() {
+        let dir = temp_dir("missing");
+        for name in ["kept.txt", "gone.txt", "line\nbreak.txt"] {
+            fs::write(dir.join(name), "").unwrap();
+        }
+        fs::create_dir(dir.join("folder")).unwrap();
+        let before = read_dir(&dir, false, &Sort::default(), &kind).unwrap().entries;
+        assert!(missing_entries(&dir, &before).is_empty());
+        fs::remove_file(dir.join("gone.txt")).unwrap();
+        fs::write(dir.join("new.txt"), "").unwrap();
+        assert_eq!(missing_entries(&dir, &before), [dir.join("gone.txt")]);
+        // Rows of another folder in a merged listing are not this folder's to judge.
+        assert!(missing_entries(&dir.join("folder"), &before).is_empty());
+        assert!(missing_entries(&dir.join("absent"), &before).is_empty(), "an unreadable folder reports none");
     }
 
     #[test]

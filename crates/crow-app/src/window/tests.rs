@@ -18482,6 +18482,51 @@ fn a_delete_lost_after_a_rename_is_reconciled(cx: &mut TestAppContext) {
     );
 }
 
+/// Fuzz seeds 1798198157912807001 and 1798463081034605003: macOS sends no event when
+/// the last name of a once hard-linked file goes, so its row stayed until a reload.
+/// The real watcher runs here; the lost event is the system's, not simulated.
+#[gpui::test]
+fn deleting_every_hard_link_drops_both_rows(cx: &mut TestAppContext) {
+    let root = fixture("hard-links-deleted");
+    std::fs::write(root.join("hard-a"), "x").expect("write");
+    std::fs::hard_link(root.join("hard-a"), root.join("hard-b")).expect("link");
+    let (view, mut cx) = open(cx, &root);
+    let links = |cx: &VisualTestContext| {
+        rows(&view, cx).into_iter().map(|(name, _)| name).filter(|name| name.starts_with("hard-")).collect::<Vec<_>>()
+    };
+    assert_eq!(links(&cx), ["hard-a", "hard-b"]);
+    for (gone, left) in [("hard-a", vec!["hard-b"]), ("hard-b", vec![])] {
+        std::fs::remove_file(root.join(gone)).expect("remove");
+        wait_until(&mut cx, gone, |cx| {
+            cx.executor().advance_clock(Duration::from_millis(100));
+            cx.run_until_parked();
+            links(cx) == left
+        });
+    }
+}
+
+/// The same check with no watcher at all: the folder's own date is enough.
+#[gpui::test]
+fn a_delete_without_any_event_drops_the_row(cx: &mut TestAppContext) {
+    let root = fixture("silent-delete");
+    std::fs::write(root.join("silent.txt"), "x").expect("write");
+    let folder = cx.update(|cx| {
+        cx.new(|cx| crate::folder::Folder::new(root.to_path_buf(), false, crow_fs::Sort::default(), false, cx))
+    });
+    let listed = |cx: &mut TestAppContext| folder.read_with(cx, |f, _| f.names().contains(&"silent.txt".to_owned()));
+    wait_until(cx, "the listing", |cx| {
+        cx.run_until_parked();
+        listed(cx)
+    });
+    folder.update(cx, |f, _| f.stop_watcher_for_test());
+    std::fs::remove_file(root.join("silent.txt")).expect("remove");
+    wait_until(cx, "the row to go", |cx| {
+        cx.executor().advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
+        !listed(cx)
+    });
+}
+
 #[gpui::test]
 fn interactive_elements_have_roles_and_labels(cx: &mut TestAppContext) {
     let root = fixture("a11y-interactive");

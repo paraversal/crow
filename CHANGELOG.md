@@ -6,6 +6,10 @@ All notable changes to Crow are listed here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+- Deleting every hard link to a file outside Crow removes the last one's row within about a
+  second. macOS sends no event for that delete, so the row stayed until the folder was reloaded.
+
 ## [0.3.0] - 2026-12-14
 
 Paired panes, Finder tags, the Trash and Recents, editable Info, Connect to Server, Compress,

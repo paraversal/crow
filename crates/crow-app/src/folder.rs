@@ -37,6 +37,8 @@ const MAX_DIFF: usize = 500;
 /// Wait this long for the watcher stream to go quiet, then re-stat the paths
 /// recent batches added (FSEvents can coalesce away a follow-up delete).
 const RECONCILE_DELAY: Duration = Duration::from_millis(300);
+/// Every this many watcher polls (1 s), look for deletes the watcher never reports.
+const SILENT_DELETE_POLLS: u32 = 10;
 
 pub enum FolderEvent {
     /// The cursor moved to another item (or to none).
@@ -237,7 +239,7 @@ impl FolderErrorKind {
 
 enum Load {
     Partial(Vec<Entry>),
-    Done(std::io::Result<(Vec<Entry>, f64)>),
+    Done(std::io::Result<(Vec<Entry>, f64, Vec<Option<SystemTime>>)>),
 }
 
 #[derive(Clone, Debug)]
@@ -399,6 +401,11 @@ pub struct Folder {
     reconcile_gen: u64,
     /// True while a reconcile timer or stat is in flight (Settle waits for it).
     reconciling: bool,
+    /// The folder's modification dates when its names were last known to match
+    /// the listing (see `check_silent_deletes`).
+    stamps: Vec<Option<SystemTime>>,
+    /// One silent-delete check at a time: a slow volume must not queue them up.
+    checking_deletes: bool,
     _poll: Task<()>,
 }
 
@@ -423,9 +430,17 @@ impl Folder {
         let test_tx = changes_tx.clone();
         // 100 ms between checks doubles as the debounce for bursts of file changes.
         let poll = cx.spawn(async move |this, cx| {
+            let mut polls = 0u32;
             loop {
                 cx.background_executor().timer(Duration::from_millis(100)).await;
-                if this.update(cx, |this, cx| this.apply_folder_changes(cx)).is_err() {
+                polls = polls.wrapping_add(1);
+                let polled = this.update(cx, |this, cx| {
+                    this.apply_folder_changes(cx);
+                    if polls.is_multiple_of(SILENT_DELETE_POLLS) {
+                        this.check_silent_deletes(cx);
+                    }
+                });
+                if polled.is_err() {
                     break;
                 }
             }
@@ -515,6 +530,8 @@ impl Folder {
             reconcile: Vec::new(),
             reconcile_gen: 0,
             reconciling: false,
+            stamps: Vec::new(),
+            checking_deletes: false,
             _poll: poll,
         };
         folder.load(cx);
@@ -1895,12 +1912,13 @@ impl Folder {
                     }
                     match update {
                         Load::Partial(entries) => this.apply_partial(entries, cx),
-                        Load::Done(Ok((entries, ms))) => {
+                        Load::Done(Ok((entries, ms, stamps))) => {
                             // `finish_apply` clears `loading` when the rows are in place.
                             this.load_done = true;
                             this.error = None;
                             this.error_kind = None;
                             this.load_ms = ms;
+                            this.stamps = stamps;
                             tracing::debug!(items = entries.len(), ms, dir = %this.dir.display(), "loaded");
                             this.replace_entries(entries, cx);
                             if this.wants_opened {
@@ -2755,6 +2773,58 @@ impl Folder {
         .detach();
     }
 
+    /// Drop rows whose delete the watcher never reported. macOS sends no event at
+    /// all when the last name of a file that ever had a hard link goes (`rm a; rm b`
+    /// for two links), even to a stream opened after the other links went, so
+    /// nothing in the listing or the stream marks those rows. The folder's own
+    /// modification date does change: when it moved, compare the names, and hand
+    /// the missing ones to the normal batch, which stats them. All off the main thread.
+    fn check_silent_deletes(&mut self, cx: &mut Context<Self>) {
+        // A batch or a load in flight may already carry the change; look again next time.
+        if self.checking_deletes
+            || self.applying
+            || self.loading
+            || self.error.is_some()
+            || !self.pending.is_empty()
+            || self.pending_rescan
+        {
+            return;
+        }
+        self.checking_deletes = true;
+        let (dir, extra_dirs, entries) = (self.dir.clone(), self.extra_dirs.clone(), self.entries.clone());
+        let (known, generation) = (self.stamps.clone(), self.generation);
+        cx.spawn(async move |this, cx| {
+            let changed = cx
+                .background_spawn(async move {
+                    let stamps = folder_stamps(&dir, &extra_dirs);
+                    if stamps == known {
+                        return None;
+                    }
+                    let mut missing = crow_fs::missing_entries(&dir, &entries);
+                    for extra in extra_dirs.iter() {
+                        missing.extend(crow_fs::missing_entries(extra, &entries));
+                    }
+                    Some((stamps, missing))
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                this.checking_deletes = false;
+                let Some((stamps, missing)) = changed else { return };
+                // A newer load brings its own stamps and names.
+                if this.generation != generation {
+                    return;
+                }
+                this.stamps = stamps;
+                if !missing.is_empty() {
+                    this.pending.extend(missing);
+                    this.apply_folder_changes(cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     // ----- selection -----
 
     fn set_cursor(&mut self, ix: usize, cx: &mut Context<Self>) {
@@ -3202,6 +3272,8 @@ fn list_in_stages(
     tx: &UnboundedSender<Load>,
     cancel: &AtomicBool,
 ) {
+    // Read before the names: a change during the listing is then checked again.
+    let stamps = folder_stamps(dir, extra_dirs);
     let mut all: Vec<Entry> = Vec::new();
     let mut last_partial = started;
     let result = crow_fs::list_dir_cached(dir, hidden, |batch| {
@@ -3255,9 +3327,14 @@ fn list_in_stages(
                 entry.resolve_package();
             }
         }
-        (all, started.elapsed().as_secs_f64() * 1000.0)
+        (all, started.elapsed().as_secs_f64() * 1000.0, stamps)
     });
     tx.unbounded_send(Load::Done(done)).ok();
+}
+
+/// When `dir` and each of `extra_dirs` last gained or lost an item (disk I/O: off the main thread).
+fn folder_stamps(dir: &Path, extra_dirs: &[PathBuf]) -> Vec<Option<SystemTime>> {
+    std::iter::once(dir).chain(extra_dirs.iter().map(PathBuf::as_path)).map(crow_fs::folder_stamp).collect()
 }
 
 /// Stat the changed paths that are children of `dir` or of one of `extra_dirs`.

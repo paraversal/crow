@@ -29,7 +29,9 @@ pub use listing::{
     list_sample, read_package_path, stat_entry,
 };
 pub use packages::{Package, install_package_types};
-pub use snapshot::{KindOf, Snapshot, apply_changes, apply_stats, read_dir, stat_changes};
+pub use snapshot::{
+    KindOf, Snapshot, apply_changes, apply_stats, folder_stamp, missing_entries, read_dir, stat_changes,
+};
 pub use sort::{Sort, SortKey, compare, natural_cmp, sort_entries};
 pub use watch::{FolderChange, FolderWatcher, watch_folder};
 

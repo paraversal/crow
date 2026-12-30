@@ -1198,9 +1198,11 @@ fn check_windows(tree: &Path, cx: &mut AsyncApp) -> Option<Violation> {
     None
 }
 
+/// A mismatch is retried for about 1.6 s: the folder looks for deletes macOS sends no
+/// event for once a second (`Folder::check_silent_deletes`).
 async fn deep_violation(cx: &mut AsyncApp, tree: &Path) -> Option<Violation> {
     let mut last = None;
-    for _ in 0..8 {
+    for _ in 0..40 {
         let mut snapshots = Vec::new();
         for handle in cx.update(|cx| cx.windows()) {
             let Some(handle) = handle.downcast::<CrowWindow>() else { continue };
