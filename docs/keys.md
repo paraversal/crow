@@ -98,6 +98,7 @@ Movement keys (arrows, Return, Space and Esc in lists, the sidebar, search resul
 | Previous Tab | `⌃⇧⇥` |  | `previous-tab` |
 | Next Tab | `⌃⇥` |  | `next-tab` |
 | Close Pane or Tab | `⌘W` |  | `close-tab` |
+| Reopen Closed Tab | `⇧⌘T` |  | `reopen-closed-tab` |
 
 ## Palette only
 

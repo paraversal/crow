@@ -66,6 +66,17 @@ impl<T> Tabs<T> {
         id
     }
 
+    /// Open a tab at `index` (clamped to the end) and activate it: a closed tab
+    /// comes back where it was.
+    pub fn open_at(&mut self, index: usize, tab: T) -> TabId {
+        let index = index.min(self.tabs.len());
+        let id = TabId(self.next_id);
+        self.next_id += 1;
+        self.tabs.insert(index, (id, tab));
+        self.active = index;
+        id
+    }
+
     /// Close the active tab and return it. Returns `None` when it is the last
     /// one, which stays open: the caller closes the window instead.
     pub fn close_active(&mut self) -> Option<T> {
@@ -178,6 +189,16 @@ mod tests {
         assert!(closed.opened.is_empty());
         assert_eq!(closed.closed.len(), 2);
         assert!(closed.closed.windows(2).all(|w| w[0].0 < w[1].0), "in bar order");
+    }
+
+    #[test]
+    fn a_tab_reopens_at_its_old_place_or_at_the_end() {
+        let mut t = Tabs::new("a");
+        t.open("b");
+        t.open_at(0, "c");
+        t.open_at(9, "d");
+        assert_eq!(t.iter().map(|(_, tab)| *tab).collect::<Vec<_>>(), ["c", "a", "b", "d"]);
+        assert_eq!(*t.active(), "d");
     }
 
     #[test]

@@ -442,7 +442,8 @@ mod tests {
                 "Swap Panes",
                 "Show Previous Tab",
                 "Show Next Tab",
-                "Close Pane or Tab"
+                "Close Pane or Tab",
+                "Reopen Closed Tab"
             ]
         );
         assert_eq!(by_name("Help"), ["Crow Keyboard Shortcuts", "Acknowledgements"]);
