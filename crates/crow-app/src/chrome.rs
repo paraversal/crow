@@ -251,61 +251,6 @@ pub fn with_action_tooltip<E: StatefulInteractiveElement>(
     tooltip(element, label, keys, spoken)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::actions::MoveUp;
-    use gpui::{TestAppContext, VisualTestContext, point, size};
-
-    #[test]
-    fn tooltip_labels_lose_control_characters() {
-        assert_eq!(tooltip_label("a\nb".into()), "a b");
-        assert_eq!(tooltip_label("plain".into()), "plain");
-    }
-
-    #[test]
-    fn tooltip_text_joins_label_and_key() {
-        assert_eq!(tooltip_text("Back to Desktop", Some("⌘[")), "Back to Desktop ⌘[");
-        assert_eq!(tooltip_text("Back", None), "Back");
-        assert_eq!(tooltip_text("Back", Some("")), "Back");
-    }
-
-    #[test]
-    fn keycap_splits_a_chord_into_keys() {
-        let binding = KeyBinding::new("cmd-shift-a", MoveUp, None);
-        let key = Keycap::from_binding(&binding, KeycapWeight::Key);
-        assert_eq!(key.caps, vec!["⇧", "⌘", "A"]);
-        let outline = Keycap::from_binding(&binding, KeycapWeight::Outline);
-        assert_eq!(outline.caps, vec!["⇧⌘A"]);
-        assert_eq!(Keycap::text("esc", KeycapWeight::Text).caps, vec!["esc"]);
-    }
-
-    struct Showcase;
-
-    impl Render for Showcase {
-        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-            div()
-        }
-    }
-
-    #[gpui::test]
-    fn keycaps_render_in_all_weights(cx: &mut TestAppContext) {
-        cx.update(crate::ui::init_for_tests);
-        let opening = cx.update(|cx| cx.open_window(Default::default(), |_, cx| cx.new(|_| Showcase)));
-        let window = crate::ui::finish(cx, opening).expect("open a test window");
-        let mut cx = VisualTestContext::from_window(window.into(), cx);
-        let binding = KeyBinding::new("cmd-shift-a", MoveUp, None);
-        cx.draw(point(px(0.), px(0.)), size(px(320.), px(80.)), |_, _| {
-            div()
-                .flex()
-                .gap(px(6.))
-                .child(Keycap::text("esc", KeycapWeight::Outline))
-                .child(Keycap::from_binding(&binding, KeycapWeight::Key))
-                .child(Keycap::text("esc", KeycapWeight::Text))
-        });
-    }
-}
-
 /// Width of a sheet panel, as the boards show them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SheetWidth {
@@ -443,5 +388,60 @@ pub fn sheet(
         root
     } else {
         root.occlude().on_mouse_down(gpui::MouseButton::Left, on_dismiss)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::actions::MoveUp;
+    use gpui::{TestAppContext, VisualTestContext, point, size};
+
+    #[test]
+    fn tooltip_labels_lose_control_characters() {
+        assert_eq!(tooltip_label("a\nb".into()), "a b");
+        assert_eq!(tooltip_label("plain".into()), "plain");
+    }
+
+    #[test]
+    fn tooltip_text_joins_label_and_key() {
+        assert_eq!(tooltip_text("Back to Desktop", Some("⌘[")), "Back to Desktop ⌘[");
+        assert_eq!(tooltip_text("Back", None), "Back");
+        assert_eq!(tooltip_text("Back", Some("")), "Back");
+    }
+
+    #[test]
+    fn keycap_splits_a_chord_into_keys() {
+        let binding = KeyBinding::new("cmd-shift-a", MoveUp, None);
+        let key = Keycap::from_binding(&binding, KeycapWeight::Key);
+        assert_eq!(key.caps, vec!["⇧", "⌘", "A"]);
+        let outline = Keycap::from_binding(&binding, KeycapWeight::Outline);
+        assert_eq!(outline.caps, vec!["⇧⌘A"]);
+        assert_eq!(Keycap::text("esc", KeycapWeight::Text).caps, vec!["esc"]);
+    }
+
+    struct Showcase;
+
+    impl Render for Showcase {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+        }
+    }
+
+    #[gpui::test]
+    fn keycaps_render_in_all_weights(cx: &mut TestAppContext) {
+        cx.update(crate::ui::init_for_tests);
+        let opening = cx.update(|cx| cx.open_window(Default::default(), |_, cx| cx.new(|_| Showcase)));
+        let window = crate::ui::finish(cx, opening).expect("open a test window");
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        let binding = KeyBinding::new("cmd-shift-a", MoveUp, None);
+        cx.draw(point(px(0.), px(0.)), size(px(320.), px(80.)), |_, _| {
+            div()
+                .flex()
+                .gap(px(6.))
+                .child(Keycap::text("esc", KeycapWeight::Outline))
+                .child(Keycap::from_binding(&binding, KeycapWeight::Key))
+                .child(Keycap::text("esc", KeycapWeight::Text))
+        });
     }
 }

@@ -19,7 +19,7 @@ use gpui::{
 
 use crate::actions::{
     AddToShelf, AddToSidebar, ApplyThemeEverywhere, CalculateFolderSizes, ClearShelf, CloseTab, ConnectToServer,
-    CopyShelfHere, CycleRightSidebar, EditPath, EditSavedSearch, EmptyTrash, GoBack, GoForward, GoToFolder,
+    CopyShelfHere, CycleRightSidebar, EditPath, EditSavedSearch, Eject, EmptyTrash, GoBack, GoForward, GoToFolder,
     GoToRecents, GoToTrash, IconCaptionLines, IconCaptionOff, IconSizeCompact, IconSizeLarge, IconSizeStandard,
     KeyboardShortcuts, Minimize, MoveDown, MoveShelfHere, MoveUp, NewTab, NewWindow, NextTab, OpenParent,
     PaletteOpenInTab, PathHover, PathUnhover, PluginCommand, PluginCommandResult, PreviousTab, RemoveSavedSearch,
@@ -3513,6 +3513,13 @@ impl CrowWindow {
     }
 
     /// Finder's File ▸ Add to Sidebar: the selected folders, or the folder/place shown.
+    /// ⌘E outside the sidebar, as in Finder: eject the disk the focused pane is on.
+    fn eject_shown(&mut self, _: &Eject, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(dir) = self.pane().read(cx).location().as_folder().map(Path::to_path_buf) {
+            self.sidebar.update(cx, |sidebar, cx| sidebar.eject_holding(&dir, cx));
+        }
+    }
+
     fn add_to_sidebar(&mut self, _: &AddToSidebar, _: &mut Window, cx: &mut Context<Self>) {
         let pane = self.pane().read(cx);
         let at = cx.global::<Ui>().favorites().first().map_or(0, |(_, f)| f.len());
@@ -4083,12 +4090,13 @@ impl CrowWindow {
             CommandId::HideActivityItems if self.activity_open(cx) => self.activity_close_row(cx),
             CommandId::RevealActivityItem if self.activity_open(cx) => self.activity_reveal(window, cx),
             CommandId::HideActivityItems | CommandId::RevealActivityItem => {}
-            CommandId::RemoveFromSidebar
-            | CommandId::MoveFavoriteUp
-            | CommandId::MoveFavoriteDown
-            | CommandId::Eject => {
+            CommandId::RemoveFromSidebar | CommandId::MoveFavoriteUp | CommandId::MoveFavoriteDown => {
                 self.sidebar.update(cx, |sidebar, cx| sidebar.run_command(command, window, cx));
             }
+            CommandId::Eject if self.sidebar.read(cx).focus_handle(cx).is_focused(window) => {
+                self.sidebar.update(cx, |sidebar, cx| sidebar.run_command(command, window, cx));
+            }
+            CommandId::Eject => self.eject_shown(&Eject, window, cx),
             CommandId::AddProjectRoot => self.add_project_root(&crate::actions::AddProjectRoot, window, cx),
             CommandId::RemoveProjectRoot => self.remove_project_root(&crate::actions::RemoveProjectRoot, window, cx),
             CommandId::RefreshProjects => self.refresh_projects(&crate::actions::RefreshProjects, window, cx),
@@ -4746,6 +4754,7 @@ impl Render for CrowWindow {
                 }
             }))
             .on_action(cx.listener(Self::add_to_sidebar))
+            .on_action(cx.listener(Self::eject_shown))
             .on_action(cx.listener(Self::use_view_as_defaults))
             .on_action(cx.listener(Self::reset_folder_view))
             .on_action(cx.listener(Self::show_theme_picker))

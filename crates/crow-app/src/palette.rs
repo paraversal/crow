@@ -530,7 +530,7 @@ pub const COMMANDS: &[Command] = &[
         id: CommandId::Eject,
         label: "Eject Volume",
         action: &Eject,
-        scope: KeyScope::Sidebar,
+        scope: KeyScope::Window,
         menu: Some(MenuSlot { menu: MenuName::File, section: 2, title: "Eject" }),
         palette: true,
     },
