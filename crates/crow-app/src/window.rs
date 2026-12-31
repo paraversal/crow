@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crow_core::drag::{DragMachine, Finish, Spring};
-use crow_core::{Location, Panes, SidebarEdit, Tabs, TipId, TipsMode, ViewMode, ZeroMatchStreak};
+use crow_core::{History, Location, Panes, SidebarEdit, Tabs, TipId, TipsMode, ViewMode, ZeroMatchStreak};
 use gpui::{
     App, Bounds, Context, CursorStyle, Entity, ExternalPaths, FocusHandle, Focusable, FontWeight, IntoElement,
     MouseButton, Render, Role, ScrollHandle, SharedString, Subscription, Task, TitlebarOptions, Toggled, Window,
@@ -23,8 +23,8 @@ use crate::actions::{
     GoToRecents, GoToTrash, IconCaptionLines, IconCaptionOff, IconSizeCompact, IconSizeLarge, IconSizeStandard,
     KeyboardShortcuts, Minimize, MoveDown, MoveShelfHere, MoveUp, NewTab, NewWindow, NextTab, OpenParent,
     PaletteOpenInTab, PathHover, PathUnhover, PluginCommand, PluginCommandResult, PreviousTab, RemoveSavedSearch,
-    ResetFolderView, SaveSearch, SearchEverything, SearchHome, ShowCommandPalette, ShowFolderMenu, ShowInfo,
-    ShowSearch, ShowSpaceUsed, ShowThemePicker, StopConnecting, StopScan, SwitchFocus, ToggleHiddenFiles,
+    ReopenClosedTab, ResetFolderView, SaveSearch, SearchEverything, SearchHome, ShowCommandPalette, ShowFolderMenu,
+    ShowInfo, ShowSearch, ShowSpaceUsed, ShowThemePicker, StopConnecting, StopScan, SwitchFocus, ToggleHiddenFiles,
     TogglePreview, ToggleSidebar, UseViewAsDefaults, ViewAsColumns, ViewAsGallery, ViewAsIcons, ViewAsList,
     ViewAsSpace, Zoom,
 };
@@ -197,6 +197,15 @@ macro_rules! retire {
 /// How far the title's name slides right when the folder icon shows.
 const TITLE_ICON_ROOM: f32 = 22.;
 
+/// How many closed tabs a window remembers.
+const CLOSED_TABS_KEPT: usize = 20;
+
+struct ClosedTab {
+    index: usize,
+    history: History<Location>,
+    mode: ViewMode,
+}
+
 /// A tab growing in or shrinking away.
 struct TabMotion {
     id: crow_core::TabId,
@@ -257,6 +266,8 @@ fn volume_paths(cx: &App) -> Vec<PathBuf> {
 
 pub struct CrowWindow {
     tabs: Tabs<Panes<Entity<Pane>>>,
+    /// Closed tabs, newest last, for Reopen Closed Tab.
+    closed_tabs: Vec<ClosedTab>,
     /// The mounted volumes last seen, to notice one going away.
     volume_paths: Vec<PathBuf>,
     split_drag: Option<split::Resize>,
@@ -480,6 +491,7 @@ impl CrowWindow {
             split_drag: None,
             split_motion: Default::default(),
             tabs: Tabs::new(Panes::new(pane)),
+            closed_tabs: Vec::new(),
             volume_paths: volume_paths(cx),
             sidebar,
             info,
@@ -735,9 +747,20 @@ impl CrowWindow {
     }
 
     fn make_browser(&mut self, dir: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Entity<Pane> {
-        let show_hidden = self.show_hidden;
         // A new tab keeps the window's view when views don't follow folders.
-        let start_mode = Some(self.pane().read(cx).mode());
+        let mode = self.pane().read(cx).mode();
+        self.make_browser_in(dir, mode, window, cx)
+    }
+
+    fn make_browser_in(
+        &mut self,
+        dir: PathBuf,
+        mode: ViewMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<Pane> {
+        let show_hidden = self.show_hidden;
+        let start_mode = Some(mode);
         let pane = cx.new(|cx| Pane::new(dir, show_hidden, start_mode, false, None, self.info.clone(), cx));
         self._subscriptions.push(cx.observe(&pane, |_, _, cx| cx.notify()));
         self._subscriptions
@@ -765,7 +788,13 @@ impl CrowWindow {
             self.keep_focused(window, cx);
             return;
         }
+        let index = self.tabs.active_index();
         if let Some(closed) = self.tabs.close_active() {
+            let pane = closed.focused().read(cx);
+            self.closed_tabs.push(ClosedTab { index, history: pane.history(), mode: pane.mode() });
+            if self.closed_tabs.len() > CLOSED_TABS_KEPT {
+                self.closed_tabs.remove(0);
+            }
             // Free the closed tab's 100k listing off the main thread.
             for pane in closed.iter() {
                 pane.update(cx, |pane, cx| pane.release_listings(cx));
@@ -783,6 +812,24 @@ impl CrowWindow {
             window.remove_window();
             return;
         }
+        self.sync_tab_activity(cx);
+        self.announce_active_scope(cx);
+        self.focus_center(window, cx);
+        cx.notify();
+    }
+
+    fn reopen_closed_tab(&mut self, _: &ReopenClosedTab, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(closed) = self.closed_tabs.pop() else { return };
+        self.pane().update(cx, |pane, cx| pane.cancel_marquee(cx));
+        if self.search.is_some() {
+            self.close_search(window, cx);
+        }
+        self.close_tip(cx);
+        let home = cx.global::<Ui>().home.clone();
+        let dir = closed.history.current().as_folder().map_or(home, Path::to_path_buf);
+        let pane = self.make_browser_in(dir, closed.mode, window, cx);
+        pane.update(cx, |pane, cx| pane.restore_history(closed.history, window, cx));
+        self.tabs.open_at(closed.index, Panes::new(pane));
         self.sync_tab_activity(cx);
         self.announce_active_scope(cx);
         self.focus_center(window, cx);
@@ -4024,6 +4071,7 @@ impl CrowWindow {
             CommandId::MoveToOtherPane => self.move_to_other_pane(&crate::actions::MoveToOtherPane, window, cx),
             CommandId::NewTab => self.new_tab(&NewTab, window, cx),
             CommandId::CloseTab => self.close_tab(&CloseTab, window, cx),
+            CommandId::ReopenClosedTab => self.reopen_closed_tab(&ReopenClosedTab, window, cx),
             CommandId::NextTab => self.next_tab(&NextTab, window, cx),
             CommandId::PreviousTab => self.previous_tab(&PreviousTab, window, cx),
             CommandId::NewWindow => {
@@ -4638,6 +4686,7 @@ impl Render for CrowWindow {
             .on_action(cx.listener(Self::clear_shelf))
             .on_action(cx.listener(Self::keyboard_shortcuts))
             .on_action(cx.listener(Self::close_tab))
+            .on_action(cx.listener(Self::reopen_closed_tab))
             .on_action(cx.listener(Self::next_tab))
             .on_action(cx.listener(Self::previous_tab))
             .on_action(cx.listener(Self::switch_focus))

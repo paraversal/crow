@@ -26264,3 +26264,39 @@ fn info_labels_keep_their_width_in_a_narrow_column(cx: &mut TestAppContext) {
     assert!(value.top() >= label.bottom(), "no room beside the label, so the mode goes under it: {value:?}");
     assert!(value.right() <= body.right(), "{value:?} {body:?}");
 }
+
+#[gpui::test]
+fn cmd_shift_t_reopens_a_closed_tab_where_it_was_with_its_history(cx: &mut TestAppContext) {
+    let root = fixture("key-reopen-tab");
+    let (view, mut cx) = open(cx, &root);
+    // Nothing closed yet: nothing happens.
+    cx.simulate_keystrokes("cmd-shift-t");
+    settle(&view, &mut cx);
+    assert_eq!(dir(&view, &cx), root.to_path_buf());
+
+    // A second tab that has been somewhere, then closed.
+    cx.simulate_keystrokes("cmd-t cmd-up");
+    settle(&view, &mut cx);
+    let parent = root.parent().unwrap().to_path_buf();
+    assert_eq!(dir(&view, &cx), parent);
+    cx.simulate_keystrokes("cmd-w");
+    settle(&view, &mut cx);
+    assert_eq!(dir(&view, &cx), root.to_path_buf());
+
+    cx.simulate_keystrokes("cmd-shift-t");
+    settle(&view, &mut cx);
+    assert_eq!(dir(&view, &cx), parent);
+    cx.simulate_keystrokes("cmd-[");
+    settle(&view, &mut cx);
+    assert_eq!(dir(&view, &cx), root.to_path_buf(), "Back came with the tab");
+
+    // It was the second tab, and the first is still there beside it.
+    cx.simulate_keystrokes("cmd-]");
+    settle(&view, &mut cx);
+    cx.simulate_keystrokes("cmd-shift-[");
+    settle(&view, &mut cx);
+    assert_eq!(dir(&view, &cx), root.to_path_buf());
+    cx.simulate_keystrokes("cmd-shift-]");
+    settle(&view, &mut cx);
+    assert_eq!(dir(&view, &cx), parent);
+}

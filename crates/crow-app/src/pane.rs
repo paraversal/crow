@@ -1395,6 +1395,17 @@ impl Pane {
         self.visit_location(Location::Folder(home.to_path_buf()), true, None, cx);
     }
 
+    /// What a closed tab needs to come back: where it was, and its Back and Forward.
+    pub fn history(&self) -> History<Location> {
+        self.history.clone()
+    }
+
+    /// Give a new pane a closed tab's history and show where it was.
+    pub fn restore_history(&mut self, history: History<Location>, window: &mut Window, cx: &mut Context<Self>) {
+        self.history = history;
+        self.apply_location(self.history.current().clone(), None, Some(window), cx);
+    }
+
     fn visit_location(
         &mut self,
         location: Location,
