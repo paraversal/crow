@@ -180,7 +180,7 @@ impl Disclosure {
         let started = self.started?;
         let elapsed = now.saturating_duration_since(started);
         let duration = self.duration();
-        (elapsed < duration).then(|| elapsed.as_secs_f32() / duration.as_secs_f32())
+        (elapsed < duration).then_some(elapsed.as_secs_f32() / duration.as_secs_f32())
     }
 
     fn running(&self, now: Instant) -> bool {

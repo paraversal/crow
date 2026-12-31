@@ -760,8 +760,8 @@ pub(super) fn render_row_body(
                             .child(lines.name),
                     )
                     .child(line(lines.was))
-                    .children(lines.now.map(&line))
-                    .children(lines.facts.map(&line))
+                    .children(lines.now.map(line))
+                    .children(lines.facts.map(line))
                     .children(slot),
             )
     });

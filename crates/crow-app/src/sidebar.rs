@@ -2980,7 +2980,7 @@ impl Render for Sidebar {
                 _ => item,
             };
             // Rows of a section that is opening grow and fade in (Low only fades).
-            let item = match current_section.as_deref().and_then(&section_progress) {
+            let item = match current_section.as_deref().and_then(section_progress) {
                 Some((motion, t)) if motion.opening => div()
                     .overflow_hidden()
                     .opacity(t)
