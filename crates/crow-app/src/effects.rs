@@ -6,9 +6,12 @@
 //! plays and the user's pasteboard and Trash are never touched.
 
 use std::collections::HashMap;
+use std::io;
 use std::path::{Path, PathBuf};
+use std::process::{Command, ExitStatus};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::thread::JoinHandle;
 use std::time::SystemTime;
 
 use crow_macos::{
@@ -144,16 +147,23 @@ pub type MountCancel = Box<dyn FnOnce() + Send>;
 /// A context menu waiting for its lines: call it with them and the choice callback.
 pub type HeldMenu = Box<dyn FnOnce(Vec<ContextMenuEntry>, Box<dyn FnOnce(Option<usize>)>) -> bool>;
 
+/// Start `command` without waiting for it here. A thread collects its exit status:
+/// a finished child nobody waits for stays a zombie until Crow quits.
+fn spawn_reaped(command: &mut Command) -> io::Result<JoinHandle<io::Result<ExitStatus>>> {
+    let mut child = command.spawn()?;
+    std::thread::Builder::new().name("crow-reap".into()).spawn(move || child.wait())
+}
+
 /// The real thing: AppKit, `open(1)`, `mdfind` and `diskutil`, exactly as before.
 pub struct SystemEffects;
 
 impl Effects for SystemEffects {
     fn open_path(&self, path: &Path) -> Result<(), String> {
-        std::process::Command::new("open").arg(path).spawn().map(|_| ()).map_err(|e| e.to_string())
+        spawn_reaped(Command::new("open").arg(path)).map(drop).map_err(|e| e.to_string())
     }
 
     fn open_text(&self, path: &Path) -> Result<(), String> {
-        std::process::Command::new("open").arg("-t").arg(path).spawn().map(|_| ()).map_err(|e| e.to_string())
+        spawn_reaped(Command::new("open").arg("-t").arg(path)).map(drop).map_err(|e| e.to_string())
     }
 
     fn open_config(&self, path: &Path) -> Result<(), String> {
@@ -209,7 +219,7 @@ impl Effects for SystemEffects {
     fn open_terminal(&self, app: &str, path: &Path) -> Result<(), String> {
         // Waits, unlike `open_path`: the status line names an app that is missing
         // or a folder the app refused. Callers run this off the main thread.
-        let output = std::process::Command::new("/usr/bin/open")
+        let output = Command::new("/usr/bin/open")
             .arg("-a")
             .arg(app)
             .arg(path)
@@ -929,5 +939,21 @@ fn recorded_menu(
             std::mem::forget(done);
             true
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_spawned_child_is_waited_for() {
+        let status = spawn_reaped(&mut Command::new("/usr/bin/false")).unwrap().join().unwrap().unwrap();
+        assert_eq!(status.code(), Some(1));
+    }
+
+    #[test]
+    fn a_missing_program_is_reported() {
+        assert!(spawn_reaped(&mut Command::new("/nonexistent/crow-test")).is_err());
     }
 }
