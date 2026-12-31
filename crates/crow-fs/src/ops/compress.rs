@@ -72,7 +72,12 @@ impl Archiver for Ditto {
                     }
                 }
             })
-            .map_err(|e| OpError::Io(source.to_path_buf(), Arc::new(e)))?;
+            .map_err(|e| {
+                // Nothing would read ditto's output or wait for it after this return.
+                let _ = child.kill();
+                let _ = child.wait();
+                OpError::Io(source.to_path_buf(), Arc::new(e))
+            })?;
 
         let mut done = 0u64;
         let mut first_error: Option<OpError> = None;
