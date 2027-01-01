@@ -2047,6 +2047,13 @@ impl SearchView {
         self.preview.as_ref().map(|loaded| (loaded.entry.clone(), Some(loaded.preview.clone())))
     }
 
+    /// The cursor row's file, when its preview has an audio player or is still being read.
+    pub fn shown_audio(&self) -> Option<(PathBuf, Option<Duration>)> {
+        let path = self.results.get(self.cursor)?.path.clone();
+        let loaded = self.preview.as_ref().filter(|loaded| loaded.entry.path == path);
+        preview::shown_audio(path, loaded.map(|loaded| &loaded.preview))
+    }
+
     /// What the Info tab shows for the results: the cursor result, or a summary of
     /// a multi-selection. Sizes for a multi-selection are read off the main thread.
     pub fn info_target(&self) -> (Option<InfoTarget>, Option<InfoKey>) {
@@ -2323,10 +2330,7 @@ impl SearchView {
 
     #[cfg(test)]
     pub fn preview_excerpt(&self) -> Option<(u64, String)> {
-        self.preview
-            .as_ref()
-            .and_then(|loaded| loaded.preview.excerpt.as_ref())
-            .map(|excerpt| (excerpt.hit, excerpt.text.clone()))
+        self.preview.as_ref()?.preview.code.as_ref()?.hit()
     }
 
     #[cfg(test)]
@@ -2641,7 +2645,7 @@ impl SearchView {
     fn quick_look_selected(&mut self, window: &Window, cx: &mut App) {
         if let Some(row) = self.results.get(self.cursor) {
             crate::pane::install_quick_look_keys(window, cx);
-            crate::effects::effects(cx).toggle_quick_look(&row.path);
+            crate::audio::toggle_quick_look(&row.path, cx);
         }
     }
 

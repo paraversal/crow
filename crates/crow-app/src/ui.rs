@@ -1082,6 +1082,7 @@ pub enum SettingChange {
     ShowPreview(bool),
     PaletteRecentCommands(bool),
     TranslucentSidebar(bool),
+    PreviewFitText(bool),
     ViewPerFolder(bool),
     WindowWidth(u32),
     WindowHeight(u32),
@@ -1115,6 +1116,7 @@ pub fn set_setting(change: SettingChange, cx: &mut App) {
             SettingChange::SearchIncludesHidden(value) => replace(&mut settings.search_includes_hidden, *value),
             SettingChange::SearchMatch(value) => replace(&mut settings.search_match, *value),
             SettingChange::ShowPreview(value) => replace(&mut settings.show_preview, *value),
+            SettingChange::PreviewFitText(value) => replace(&mut settings.preview_fit_text, *value),
             SettingChange::PaletteRecentCommands(value) => replace(&mut settings.palette_recent_commands, *value),
             SettingChange::TranslucentSidebar(value) => replace(&mut settings.translucent_sidebar, *value),
             SettingChange::ViewPerFolder(value) => replace(&mut settings.view_per_folder, *value),
@@ -1134,8 +1136,10 @@ pub fn set_setting(change: SettingChange, cx: &mut App) {
         SettingChange::Motion(_) | SettingChange::Sound(_) => refresh_feedback(cx),
         SettingChange::ShowHiddenFiles(show) => crate::window::apply_show_hidden(*show, cx),
         SettingChange::SearchIncludesHidden(include) => crate::window::apply_search_includes_hidden(*include, cx),
-        // The View menu's checkmarks read both.
-        SettingChange::ShowPreview(_) | SettingChange::FolderSizes(_) => crate::menus::refresh(cx),
+        // The View menu's titles and checkmarks read these.
+        SettingChange::ShowPreview(_) | SettingChange::PreviewFitText(_) | SettingChange::FolderSizes(_) => {
+            crate::menus::refresh(cx)
+        }
         SettingChange::TranslucentSidebar(_) => refresh_translucency(cx),
         _ => {}
     }
@@ -1231,6 +1235,13 @@ fn write_setting(change: SettingChange, cx: &mut App) {
         }
         SettingChange::ShowPreview(value) => {
             write_config(SETTINGS, move |config, _| crow_core::save_bool_setting(config, "show_preview", value), cx);
+        }
+        SettingChange::PreviewFitText(value) => {
+            write_config(
+                SETTINGS,
+                move |config, _| crow_core::save_bool_setting(config, "preview_fit_text", value),
+                cx,
+            );
         }
         SettingChange::TranslucentSidebar(value) => {
             write_config(

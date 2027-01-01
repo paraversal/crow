@@ -23,12 +23,14 @@
 #![cfg_attr(all(feature = "fuzz", not(test)), allow(dead_code))]
 
 mod actions;
+mod audio;
 mod bottom_bar;
 mod bundled_grant;
 mod chrome;
 mod clock;
 mod cloud_commands;
 mod cloud_status;
+mod code_view;
 #[cfg(any(test, feature = "component-shots"))]
 mod component_shot;
 mod context_menu;

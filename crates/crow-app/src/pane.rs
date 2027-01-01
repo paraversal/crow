@@ -468,6 +468,8 @@ pub struct Pane {
     resize: Option<ResizeDrag>,
     preview: Option<Preview>,
     preview_key: Option<(PathBuf, u64, u32)>,
+    /// Where the last text preview was scrolled to, for when its file changes on disk.
+    preview_tops: Option<(PathBuf, crate::code_view::Tops)>,
     preview_generation: u64,
     /// Plugin/views generations at the last preview load, so registration and
     /// `preview_providers` edits refresh an already visible preview.
@@ -687,6 +689,7 @@ impl Pane {
             resize: None,
             preview: None,
             preview_key: None,
+            preview_tops: None,
             preview_generation: 0,
             preview_plugin_generation: 0,
             preview_views_generation: 0,
@@ -1351,6 +1354,15 @@ impl Pane {
     pub fn preview(&self, cx: &gpui::App) -> Option<&Preview> {
         let cursor = self.focused_folder().read(cx).cursor_entry().map(|e| e.path.clone())?;
         self.preview.as_ref().filter(|p| p.path == cursor)
+    }
+
+    /// The files whose previews this pane shows: the cursor's in the right sidebar (when
+    /// `sidebar` says that is this pane's) or in Gallery, and the other one of a compared pair.
+    pub fn shown_audio(&self, sidebar: bool, cx: &gpui::App) -> Vec<(PathBuf, Option<Duration>)> {
+        let gallery = self.mode == ViewMode::Gallery;
+        let cursor = self.cursor_entry(cx).filter(|_| sidebar || gallery);
+        let cursor = cursor.and_then(|entry| preview::shown_audio(entry.path, self.preview(cx)));
+        cursor.into_iter().chain(gallery.then(|| self.gallery.second_audio()).flatten()).collect()
     }
 
     /// What the Info tab shows for this pane: the cursor item, the focused folder
@@ -2687,6 +2699,7 @@ impl Pane {
 
     fn clear_preview(&mut self, cx: &mut gpui::App) {
         if let Some(mut preview) = self.preview.take() {
+            self.preview_tops = preview.code.as_ref().map(|code| (preview.path.clone(), code.tops()));
             preview.release_image(cx);
         }
     }
@@ -2768,6 +2781,11 @@ impl Pane {
                         this.load_preview(cx);
                     } else {
                         this.clear_preview(cx);
+                        if let Some(code) = &fetched.code
+                            && let Some((_, tops)) = this.preview_tops.take_if(|(path, _)| *path == fetched.path)
+                        {
+                            code.resume(tops);
+                        }
                         this.preview = Some(fetched);
                     }
                     cx.notify();
@@ -3541,9 +3559,8 @@ impl Pane {
             return;
         }
         let Some(entry) = self.cursor_entry(cx) else { return };
-        let effects = crate::effects::effects(cx);
         install_quick_look_keys(window, cx);
-        effects.toggle_quick_look(&entry.path);
+        crate::audio::toggle_quick_look(&entry.path, cx);
     }
 
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {

@@ -117,6 +117,11 @@ search_match = "all"
 # Quick Look still works.
 show_preview = true
 
+# Text in the preview: true (default) shrinks it, down to 8 points, until its longest line
+# fits, and wraps what is still too long. false keeps it at 11 points and scrolls sideways.
+# View ▸ Fit Preview Text to Width toggles it.
+preview_fit_text = true
+
 # Cmd-K: list the commands you ran from the palette under "Recently used"
 # (kept in ~/.local/state/crow/palette-commands.json). false hides the list and stops recording.
 palette_recent_commands = true
@@ -439,6 +444,7 @@ pub struct Settings {
     pub search_includes_hidden: bool,
     pub search_match: SearchMatch,
     pub show_preview: bool,
+    pub preview_fit_text: bool,
     pub palette_recent_commands: bool,
     pub view_per_folder: bool,
     pub window: WindowDefaults,
@@ -469,6 +475,7 @@ impl Default for Settings {
             search_includes_hidden: true,
             search_match: SearchMatch::All,
             show_preview: true,
+            preview_fit_text: true,
             palette_recent_commands: true,
             view_per_folder: true,
             window: WindowDefaults::default(),

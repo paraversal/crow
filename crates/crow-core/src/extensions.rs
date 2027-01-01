@@ -525,7 +525,7 @@ pub trait Column: Send + Sync {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PreviewContent {
-    Text(String),
+    Text(Arc<str>),
     /// PNG bytes.
     Image(Arc<Vec<u8>>),
 }
@@ -770,12 +770,25 @@ pub const OPENED_COLUMN: &str = "opened";
 /// The Original Location column's id (Trash only).
 pub const ORIGIN_COLUMN: &str = "origin";
 
-/// Plain-text preview: the first 40 lines of files that are valid UTF-8 text.
+/// Whether a file of this name may be audio that macOS can decode. Only opening it tells
+/// for sure: some Ogg files, for one, play on newer systems only.
+pub fn is_audio_name(name: &str) -> bool {
+    const EXTENSIONS: &[&str] = &[
+        "mp3", "m4a", "m4b", "m4r", "aac", "wav", "wave", "aif", "aiff", "aifc", "flac", "caf", "ogg", "oga", "opus",
+        "mp2", "ac3", "amr", "au", "snd",
+    ];
+    Path::new(name)
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| EXTENSIONS.iter().any(|known| known.eq_ignore_ascii_case(extension)))
+}
+
+/// Plain-text preview: files that are valid UTF-8 text, up to `MAX_BYTES`.
 pub struct TextPreviewer;
 
 impl TextPreviewer {
-    const MAX_BYTES: usize = 8192;
-    const MAX_LINES: usize = 40;
+    /// Larger files are cut at the last full line before this.
+    pub const MAX_BYTES: usize = 1 << 20;
 }
 
 impl Previewer for TextPreviewer {
@@ -790,20 +803,35 @@ impl Previewer for TextPreviewer {
         if gate.check(&entry.path, ReadHint::for_path(&entry.path)) != ReadDecision::Readable {
             return None;
         }
-        let mut head = Vec::with_capacity(Self::MAX_BYTES);
-        open_regular(&entry.path)?.take(Self::MAX_BYTES as u64).read_to_end(&mut head).ok()?;
-        // Text, not binary: no NUL bytes. Cut at the last newline when the file was
-        // truncated, so a multi-byte character split by the cap never fails the check.
-        if head.contains(&0) {
+        let mut file = open_regular(&entry.path)?;
+        // Most binaries show themselves in the first block: don't read the rest of those.
+        let mut bytes = Vec::with_capacity(8192);
+        file.by_ref().take(8192).read_to_end(&mut bytes).ok()?;
+        if bytes.contains(&0) {
             return None;
         }
-        let end = if head.len() == Self::MAX_BYTES {
-            head.iter().rposition(|b| *b == b'\n').map_or(head.len(), |i| i + 1)
-        } else {
-            head.len()
-        };
-        let text = std::str::from_utf8(&head[..end]).ok()?;
-        Some(PreviewContent::Text(text.lines().take(Self::MAX_LINES).collect::<Vec<_>>().join("\n")))
+        file.take((Self::MAX_BYTES - bytes.len()) as u64).read_to_end(&mut bytes).ok()?;
+        text_prefix(&bytes, Self::MAX_BYTES).map(|text| PreviewContent::Text(text.into()))
+    }
+}
+
+/// `bytes` as text, or `None` for binary (a NUL byte or invalid UTF-8). When the read
+/// stopped at `cap`, the text ends at the last full line, or for one huge line at the
+/// last full character, so a character split by the cap never fails the check.
+fn text_prefix(bytes: &[u8], cap: usize) -> Option<&str> {
+    if bytes.contains(&0) {
+        return None;
+    }
+    if bytes.len() < cap {
+        return std::str::from_utf8(bytes).ok();
+    }
+    if let Some(newline) = bytes.iter().rposition(|byte| *byte == b'\n') {
+        return std::str::from_utf8(&bytes[..=newline]).ok();
+    }
+    match std::str::from_utf8(bytes) {
+        Ok(text) => Some(text),
+        Err(error) if error.error_len().is_none() => std::str::from_utf8(&bytes[..error.valid_up_to()]).ok(),
+        Err(_) => None,
     }
 }
 
@@ -844,15 +872,7 @@ pub fn text_excerpt(path: &Path, line: u64, before: usize, total: usize, gate: &
     }
     let mut bytes = Vec::with_capacity(8192);
     open_regular(path)?.take(MAX_BYTES as u64).read_to_end(&mut bytes).ok()?;
-    if bytes.contains(&0) {
-        return None;
-    }
-    let end = if bytes.len() == MAX_BYTES {
-        bytes.iter().rposition(|byte| *byte == b'\n').map_or(bytes.len(), |index| index + 1)
-    } else {
-        bytes.len()
-    };
-    let text = std::str::from_utf8(&bytes[..end]).ok()?;
+    let text = text_prefix(&bytes, MAX_BYTES)?;
     let lines: Vec<&str> = text.lines().collect();
     if line as usize > lines.len() {
         return None;
@@ -895,13 +915,28 @@ mod tests {
         let ext = Extensions::with_builtins();
         assert_eq!(
             ext.preview(&entry_for(&text), &AllowAll, 256),
-            Some(PreviewContent::Text("# Title\n\nbody".into()))
+            Some(PreviewContent::Text("# Title\n\nbody\n".into()))
         );
         assert_eq!(ext.preview(&entry_for(&binary), &AllowAll, 256), None);
         match ext.preview(&entry_for(&long), &AllowAll, 256) {
-            Some(PreviewContent::Text(t)) => assert_eq!(t.lines().count(), TextPreviewer::MAX_LINES),
+            Some(PreviewContent::Text(t)) => assert_eq!(t.lines().count(), 10_000, "the whole file"),
             other => panic!("long UTF-8 file should preview, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn audio_files_are_known_by_extension() {
+        assert!(is_audio_name("Song.MP3") && is_audio_name("a.b.flac"));
+        assert!(!is_audio_name("mp3") && !is_audio_name("film.mp4") && !is_audio_name("notes.txt"));
+    }
+
+    #[test]
+    fn a_capped_read_ends_on_a_full_line_or_character() {
+        assert_eq!(text_prefix("ab\ncd".as_bytes(), 100), Some("ab\ncd"), "under the cap: everything");
+        assert_eq!(text_prefix("ab\ncd".as_bytes(), 5), Some("ab\n"), "at the cap: the last full line");
+        assert_eq!(text_prefix(&"aaä".as_bytes()[..3], 3), Some("aa"), "one long line: the last full character");
+        assert_eq!(text_prefix(&"aaä".as_bytes()[..3], 100), None, "invalid UTF-8 is not text");
+        assert_eq!(text_prefix(b"a\0b", 100), None, "binary");
     }
 
     struct Refuse;

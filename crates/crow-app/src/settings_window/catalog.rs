@@ -120,6 +120,7 @@ const ICONS: (Category, &str) = (Category::Appearance, "Icons");
 const WINDOW: (Category, &str) = (Category::Appearance, "Window");
 const NEW_FOLDERS: (Category, &str) = (Category::Browsing, "New folders open as");
 const SHOW: (Category, &str) = (Category::Browsing, "Show");
+const PREVIEW_TEXT: (Category, &str) = (Category::Previews, "Text");
 const PREVIEW_SCOPE: (Category, &str) = (Category::Previews, "Applies to");
 const PREVIEWS: (Category, &str) = (Category::Previews, "Providers");
 const KEYS: (Category, &str) = (Category::Keyboard, "Keys");
@@ -308,6 +309,14 @@ pub(super) const UNITS: &[Unit] = &[
         &["preview", "show preview", "right column", "right sidebar", "preview pane", "info"],
         &["show_preview"],
         &[ControlId::ShowPreview],
+    ),
+    unit(
+        ControlId::PreviewFitText,
+        PREVIEW_TEXT,
+        "Fit text to the preview's width",
+        &["wrap", "word wrap", "long lines", "code", "shrink", "text size", "horizontal scroll"],
+        &["preview_fit_text"],
+        &[ControlId::PreviewFitText],
     ),
     unit(
         ControlId::PreviewScope,

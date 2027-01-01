@@ -4918,6 +4918,450 @@ fn preview_shows_numbered_syntax_lines(cx: &mut TestAppContext) {
     assert!(cx.debug_bounds("preview-code-line-2").is_some(), "every line of the file is numbered");
 }
 
+/// Run the palette command `label`, as typing its name after ⌘K does.
+fn run_from_palette(view: &Entity<CrowWindow>, cx: &mut VisualTestContext, label: &str) {
+    cx.simulate_keystrokes("cmd-k");
+    settle(view, cx);
+    cx.simulate_input(&format!(">{label}"));
+    settle(view, cx);
+    cx.simulate_keystrokes("enter");
+    settle(view, cx);
+}
+
+/// How far the selected file's text is scrolled down and sideways.
+fn code_offset(view: &Entity<CrowWindow>, cx: &VisualTestContext, place: crate::code_view::Place) -> (f32, f32) {
+    pane(view, cx).read_with(cx, |pane, cx| {
+        let code = pane.preview(cx).and_then(|preview| preview.code.clone()).expect("a text preview");
+        (code.offset(place).into(), code.sideways(place).into())
+    })
+}
+
+fn numbered_lines(count: usize) -> String {
+    (1..=count).map(|n| format!("let line_{n} = {n};\n")).collect()
+}
+
+#[gpui::test]
+fn the_preview_scrolls_the_whole_file_inside_its_box(cx: &mut TestAppContext) {
+    use crate::code_view::Place;
+    let root = fixture("preview-scroll");
+    std::fs::write(root.join("code.rs"), numbered_lines(300)).expect("create fixture");
+    // Short enough that the pane around the text scrolls too.
+    let (view, mut cx) = open_sized(cx, &root, 1200., 380.);
+    cx.simulate_keystrokes("down down");
+    settle(&view, &mut cx);
+    let box_ = cx.debug_bounds("preview-code").expect("the code box");
+    assert_eq!(box_.size.height, px(220.), "the text takes the space every other preview has");
+    assert!(cx.debug_bounds("preview-code-line-299").is_none(), "only the lines on screen are built");
+
+    scroll(&mut cx, "preview-code", 3.);
+    settle(&view, &mut cx);
+    assert!(code_offset(&view, &cx, Place::Pane).0 > 0., "the wheel scrolls the text");
+    assert_eq!(cx.debug_bounds("preview-code"), Some(box_), "and not the pane around it");
+
+    for _ in 0..40 {
+        scroll(&mut cx, "preview-code", 20.);
+        settle(&view, &mut cx);
+    }
+    assert!(cx.debug_bounds("preview-code-line-299").is_some(), "down to the last line");
+    let moved = cx.debug_bounds("preview-code").expect("the code box");
+    assert!(moved.top() < box_.top(), "at the end of the text the pane scrolls on");
+}
+
+#[gpui::test]
+fn a_file_that_changes_keeps_its_preview_where_it_was(cx: &mut TestAppContext) {
+    use crate::code_view::Place;
+    let root = fixture("preview-scroll-change");
+    std::fs::write(root.join("code.rs"), numbered_lines(300)).expect("create fixture");
+    let (view, mut cx) = open(cx, &root);
+    // Gallery is the view that reads a changed file again.
+    cx.simulate_keystrokes("down down cmd-4");
+    settle(&view, &mut cx);
+    wait_for_selector(&view, &mut cx, "preview-code-line-0");
+    run_from_palette(&view, &mut cx, "scroll preview down");
+    let before = code_offset(&view, &cx, Place::Gallery).0;
+    assert!(before > 0.);
+
+    std::fs::write(root.join("code.rs"), numbered_lines(310)).expect("change the file");
+    let folder = pane(&view, &cx).read_with(&cx, |pane, _| pane.test_folder());
+    folder.update(&mut cx, |folder, _| folder.queue_changes(vec![root.join("code.rs")]));
+    for _ in 0..400 {
+        settle(&view, &mut cx);
+        let lines = pane(&view, &cx).read_with(&cx, |pane, cx| {
+            pane.preview(cx).and_then(|preview| preview.code.as_ref()).map(|code| code.line_count())
+        });
+        if lines == Some(310) {
+            settle(&view, &mut cx);
+            let after = code_offset(&view, &cx, Place::Gallery).0;
+            assert!((after - before).abs() < 1., "{before} became {after}");
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    panic!("the change never showed");
+}
+
+#[gpui::test]
+fn the_palette_scrolls_the_preview_by_pages(cx: &mut TestAppContext) {
+    use crate::code_view::Place;
+    let root = fixture("preview-scroll-palette");
+    std::fs::write(root.join("code.rs"), numbered_lines(300)).expect("create fixture");
+    let (view, mut cx) = open(cx, &root);
+    cx.simulate_keystrokes("down down");
+    settle(&view, &mut cx);
+    for (keys, place) in [("cmd-2", Place::Pane), ("cmd-3", Place::Pane), ("cmd-4", Place::Gallery)] {
+        cx.simulate_keystrokes(keys);
+        settle(&view, &mut cx);
+        wait_for_selector(&view, &mut cx, "preview-code-line-0");
+        let start = code_offset(&view, &cx, place).0;
+        run_from_palette(&view, &mut cx, "scroll preview down");
+        let page = code_offset(&view, &cx, place).0 - start;
+        let code_box = if place == Place::Gallery { "gallery-code" } else { "preview-code" };
+        let height = f32::from(cx.debug_bounds(code_box).expect("the code box").size.height);
+        assert!(page > height / 2. && page < height, "{keys}: one page of {height} is {page}");
+        run_from_palette(&view, &mut cx, "scroll preview up");
+        assert_eq!(code_offset(&view, &cx, place).0, start, "{keys}: and back");
+        run_from_palette(&view, &mut cx, "scroll preview up");
+        assert_eq!(code_offset(&view, &cx, place).0, 0., "{keys}: the top is the top");
+    }
+    assert_eq!(selected(&view, &cx).as_deref(), Some("code.rs"), "the selection stays");
+}
+
+#[gpui::test]
+fn long_lines_wrap_until_the_setting_scrolls_them_sideways(cx: &mut TestAppContext) {
+    use crate::code_view::Place;
+    let root = fixture("preview-fit");
+    let long = format!("fn short() {{}}\n// {}\nfn end() {{}}\n", "word ".repeat(60));
+    std::fs::write(root.join("code.rs"), long).expect("create fixture");
+    let (view, mut cx) = open(cx, &root);
+    cx.simulate_keystrokes("down down");
+    settle(&view, &mut cx);
+    let height = |cx: &mut VisualTestContext, line: &'static str| cx.debug_bounds(line).expect("a line").size.height;
+    let wrapped = height(&mut cx, "preview-code-line-1");
+    assert!(wrapped > height(&mut cx, "preview-code-line-0") * 2., "a long line wraps: {wrapped}");
+
+    run_from_palette(&view, &mut cx, "fit preview text");
+    assert!(!cx.update(|_, cx| cx.global::<Ui>().settings.preview_fit_text));
+    let saved = std::fs::read_to_string(config_dir(&cx).join("settings.toml")).expect("settings.toml");
+    assert!(saved.contains("\npreview_fit_text = false\n"), "the choice is written: {saved}");
+    assert_eq!(height(&mut cx, "preview-code-line-1"), height(&mut cx, "preview-code-line-0"), "one row per line");
+    let bounds = cx.debug_bounds("preview-code").expect("the code box");
+    cx.simulate_event(gpui::ScrollEvent {
+        position: bounds.center(),
+        delta: gpui::ScrollDelta::Pixels(point(px(-60.), px(0.))),
+        touch_phase: gpui::TouchPhase::Moved,
+        ..Default::default()
+    });
+    settle(&view, &mut cx);
+    assert_eq!(code_offset(&view, &cx, Place::Pane), (0., 60.), "the text scrolls sideways");
+
+    write_config(&view, &mut cx, "settings.toml", "preview_fit_text = true\n");
+    assert_eq!(height(&mut cx, "preview-code-line-1"), wrapped, "an edit of the file applies at once");
+}
+
+#[gpui::test]
+fn a_long_line_shrinks_the_text_until_fitting_is_off(cx: &mut TestAppContext) {
+    let root = fixture("preview-shrink");
+    let text = format!("fn short() {{}}\n// {}\n", "word ".repeat(24));
+    std::fs::write(root.join("code.rs"), text).expect("create fixture");
+    let (view, mut cx) = open(cx, &root);
+    cx.simulate_keystrokes("down down");
+    wait_for_selector(&view, &mut cx, "preview-code-line-0");
+    let height = |cx: &mut VisualTestContext| cx.debug_bounds("preview-code-line-0").expect("a line").size.height;
+    let shrunk = height(&mut cx);
+    run_from_palette(&view, &mut cx, "fit preview text");
+    let full = height(&mut cx);
+    assert!(shrunk < full, "8 pt rows are lower than 11 pt rows: {shrunk} and {full}");
+}
+
+#[gpui::test]
+fn a_large_file_shows_before_all_its_colors(cx: &mut TestAppContext) {
+    let root = fixture("preview-large");
+    std::fs::write(root.join("code.rs"), numbered_lines(8_000)).expect("create fixture");
+    let (view, mut cx) = open(cx, &root);
+    cx.simulate_keystrokes("down down");
+    wait_for_selector(&view, &mut cx, "preview-code-line-0");
+    for _ in 0..400 {
+        cx.run_until_parked();
+        let code = pane(&view, &cx).read_with(&cx, |pane, cx| pane.preview(cx).and_then(|p| p.code.clone()));
+        if code.expect("a text preview").is_colored() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    panic!("the colours never finished");
+}
+
+/// `seconds` of silence as an 8 kHz, 16-bit mono WAV file.
+fn silent_wav(seconds: u32) -> Vec<u8> {
+    let size = 16_000 * seconds;
+    let words = |values: &[u32]| values.iter().flat_map(|value| value.to_le_bytes()).collect::<Vec<u8>>();
+    // Format 1 (PCM) and one channel share a word, as do 2 bytes a frame and 16 bits.
+    let format = words(&[16, 1 | 1 << 16, 8_000, 16_000, 2 | 16 << 16]);
+    let head = [&b"RIFF"[..], &words(&[36 + size]), b"WAVEfmt ", &format, b"data", &words(&[size])].concat();
+    [head, vec![0; size as usize]].concat()
+}
+
+/// A folder with `a.wav` (the cursor on it), `b.wav` and `c.txt`, a minute of silence each.
+fn open_audio(cx: &mut TestAppContext, name: &str) -> (TestRoot, Entity<CrowWindow>, VisualTestContext) {
+    let root = fixture(name);
+    for file in ["a.wav", "b.wav"] {
+        std::fs::write(root.join(file), silent_wav(60)).expect("create fixture");
+    }
+    let (view, mut cx) = open(cx, &root);
+    select_path(&view, &mut cx, &root.join("a.wav"));
+    wait_for_selector(&view, &mut cx, "preview-audio-play");
+    (root, view, cx)
+}
+
+fn select_path(view: &Entity<CrowWindow>, cx: &mut VisualTestContext, path: &Path) {
+    let name = path.file_name().expect("a name").to_string_lossy().into_owned();
+    for _ in 0..40 {
+        if selected(view, cx).as_deref() == Some(name.as_str()) {
+            return;
+        }
+        cx.simulate_keystrokes("down");
+        settle(view, cx);
+    }
+    panic!("{name} is not in the list");
+}
+
+fn audio_state(cx: &mut VisualTestContext, path: &Path) -> (bool, u64) {
+    let (playing, at) = cx.update(|_, cx| crate::audio::state(path, cx));
+    (playing, at.as_secs())
+}
+
+/// What was played (from which second) and stopped so far.
+fn audio_calls(cx: &mut VisualTestContext) -> Vec<Option<(String, u64)>> {
+    let calls = effect_calls(cx).into_iter().filter_map(|call| match call {
+        crate::effects::Call::PlayAudio(path, from) => {
+            Some(Some((path.file_name().expect("a name").to_string_lossy().into_owned(), from.as_secs())))
+        }
+        crate::effects::Call::StopAudio => Some(None),
+        _ => None,
+    });
+    calls.collect()
+}
+
+/// Let the recorded player report `status`, and the next look at it happen.
+fn audio_reports(view: &Entity<CrowWindow>, cx: &mut VisualTestContext, status: crow_macos::AudioStatus) {
+    cx.update(|_, cx| crate::effects::recording(cx).expect("the recorder").set_audio_status(status));
+    step_motion(view, cx, 110);
+}
+
+#[gpui::test]
+fn the_audio_player_plays_pauses_and_ends(cx: &mut TestAppContext) {
+    use crow_macos::AudioStatus::{Ended, Playing};
+    let (root, view, mut cx) = open_audio(cx, "audio-play");
+    let a = root.join("a.wav");
+    step_motion(&view, &mut cx, 1_000);
+    assert!(audio_calls(&mut cx).is_empty(), "nothing plays by itself");
+    let boxes = |cx: &mut VisualTestContext| {
+        ["preview-audio-player", "preview-audio-play", "preview-audio-position"].map(|name| cx.debug_bounds(name))
+    };
+    let before = boxes(&mut cx);
+
+    click_selector(&mut cx, "preview-audio-play");
+    settle(&view, &mut cx);
+    assert_eq!(audio_calls(&mut cx), [Some(("a.wav".to_owned(), 0))]);
+    audio_reports(&view, &mut cx, Playing(Duration::from_secs(12)));
+    assert_eq!(audio_state(&mut cx, &a), (true, 12));
+    assert_eq!(boxes(&mut cx), before, "playing moves nothing");
+
+    click_selector(&mut cx, "preview-audio-play");
+    settle(&view, &mut cx);
+    assert_eq!(audio_calls(&mut cx).last(), Some(&None));
+    audio_reports(&view, &mut cx, Playing(Duration::from_secs(40)));
+    assert_eq!(audio_state(&mut cx, &a), (false, 12), "a paused player asks for nothing");
+
+    click_selector(&mut cx, "preview-audio-play");
+    settle(&view, &mut cx);
+    assert_eq!(audio_calls(&mut cx).last(), Some(&Some(("a.wav".to_owned(), 12))), "it goes on where it was");
+    audio_reports(&view, &mut cx, Ended);
+    assert_eq!(audio_state(&mut cx, &a), (false, 0), "at the end it is ready to play again");
+}
+
+#[gpui::test]
+fn the_audio_bar_seeks_by_click_and_drag(cx: &mut TestAppContext) {
+    let (root, view, mut cx) = open_audio(cx, "audio-seek");
+    let a = root.join("a.wav");
+    let bar = cx.debug_bounds("preview-audio-position").expect("the bar");
+    let at = |fraction: f32| point(bar.left() + bar.size.width * fraction, bar.center().y);
+
+    cx.simulate_click(at(0.5), gpui::Modifiers::default());
+    settle(&view, &mut cx);
+    assert_eq!(audio_state(&mut cx, &a), (false, 30), "seeking starts nothing");
+    assert!(audio_calls(&mut cx).is_empty());
+
+    click_selector(&mut cx, "preview-audio-play");
+    settle(&view, &mut cx);
+    cx.simulate_mouse_down(at(0.5), MouseButton::Left, gpui::Modifiers::default());
+    cx.simulate_mouse_move(at(0.25), MouseButton::Left, gpui::Modifiers::default());
+    settle(&view, &mut cx);
+    audio_reports(&view, &mut cx, crow_macos::AudioStatus::Playing(Duration::from_secs(31)));
+    assert_eq!(audio_state(&mut cx, &a), (true, 15), "the bar follows the drag, not the sound");
+    // Far above the bar: the drag still holds it.
+    let away = point(at(0.75).x, bar.top() - px(80.));
+    cx.simulate_mouse_move(away, MouseButton::Left, gpui::Modifiers::default());
+    cx.simulate_mouse_up(away, MouseButton::Left, gpui::Modifiers::default());
+    settle(&view, &mut cx);
+    let plays = audio_calls(&mut cx);
+    assert_eq!(plays, [30, 45].map(|from| Some(("a.wav".to_owned(), from))), "the release plays from there");
+}
+
+#[gpui::test]
+fn audio_stops_whenever_its_preview_goes_away(cx: &mut TestAppContext) {
+    let (root, view, mut cx) = open_audio(cx, "audio-stop");
+    let a = root.join("a.wav");
+    let cases: &[(&str, &str, &str)] = &[
+        ("the selection moves", "down", "up"),
+        ("the sidebar hides", "cmd-shift-p", "cmd-shift-p"),
+        ("the Info tab shows", "cmd-i", "cmd-shift-p cmd-shift-p"),
+        ("the view changes", "cmd-3", "cmd-2"),
+        ("a new tab opens", "cmd-t", "cmd-w"),
+        ("search opens", "cmd-f", "escape escape"),
+        ("the folder is left", "cmd-up", "cmd-["),
+    ];
+    for (what, keys, back) in cases {
+        select_path(&view, &mut cx, &a);
+        wait_for_selector(&view, &mut cx, "preview-audio-play");
+        cx.simulate_keystrokes("cmd-2");
+        settle(&view, &mut cx);
+        click_selector(&mut cx, "preview-audio-play");
+        settle(&view, &mut cx);
+        assert!(audio_state(&mut cx, &a).0, "{what}: it plays first");
+        cx.simulate_keystrokes(keys);
+        settle(&view, &mut cx);
+        assert_eq!(audio_calls(&mut cx).last(), Some(&None), "stopped when {what}");
+        assert_eq!(audio_state(&mut cx, &a), (false, 0), "and forgotten when {what}");
+        cx.simulate_keystrokes(back);
+        settle(&view, &mut cx);
+        finish_motion(&view, &mut cx);
+        assert!(!audio_state(&mut cx, &a).0, "coming back after {what} plays nothing");
+    }
+
+    // A file that goes away while it plays.
+    select_path(&view, &mut cx, &a);
+    wait_for_selector(&view, &mut cx, "preview-audio-play");
+    for (what, change) in [
+        ("renamed", Box::new(|| std::fs::rename(&a, root.join("z.wav"))) as Box<dyn Fn() -> std::io::Result<()>>),
+        ("deleted", Box::new(|| std::fs::remove_file(root.join("z.wav")))),
+    ] {
+        click_selector(&mut cx, "preview-audio-play");
+        settle(&view, &mut cx);
+        assert!(matches!(audio_calls(&mut cx).last(), Some(Some(_))), "{what}: it plays first");
+        change().expect("change the file");
+        let folder = pane(&view, &cx).read_with(&cx, |pane, _| pane.test_folder());
+        folder.update(&mut cx, |folder, _| folder.queue_changes(vec![root.join("a.wav"), root.join("z.wav")]));
+        wait_until(&mut cx, "the sound to stop", |cx| {
+            cx.executor().advance_clock(Duration::from_millis(20));
+            audio_calls(cx).last() == Some(&None)
+        });
+        settle(&view, &mut cx);
+        if what == "renamed" {
+            select_path(&view, &mut cx, &root.join("z.wav"));
+            wait_for_selector(&view, &mut cx, "preview-audio-play");
+        }
+    }
+}
+
+#[gpui::test]
+fn audio_stops_with_its_window_only(app: &mut TestAppContext) {
+    let (root, view, mut cx) = open_audio(app, "audio-window");
+    let (other, mut other_cx) = second_window(&mut cx, &root);
+    settle(&other, &mut other_cx);
+    click_selector(&mut cx, "preview-audio-play");
+    settle(&view, &mut cx);
+    other_cx.update(|window, _| window.remove_window());
+    drop(other);
+    cx.run_until_parked();
+    assert!(audio_state(&mut cx, &root.join("a.wav")).0, "another window's end changes nothing");
+
+    let effects = cx.update(|_, cx| crate::effects::effects(cx));
+    cx.update(|window, _| window.remove_window());
+    drop(view);
+    // Releasing the view waits for the end of an update, which the test's handle outlived.
+    app.update(|_| {});
+    let recorder = effects.as_any().downcast_ref::<crate::effects::RecordingEffects>().expect("the recorder");
+    assert_eq!(recorder.calls().last(), Some(&crate::effects::Call::StopAudio));
+}
+
+#[gpui::test]
+fn the_audio_player_works_in_every_view_and_from_the_palette_and_menu(cx: &mut TestAppContext) {
+    let (root, view, mut cx) = open_audio(cx, "audio-views");
+    cx.update(|_, cx| crate::menus::init_for_tests(cx));
+    let a = root.join("a.wav");
+    for (keys, player) in [
+        ("cmd-1", "preview-audio-play"),
+        ("cmd-2", "preview-audio-play"),
+        ("cmd-3", "preview-audio-play"),
+        ("cmd-4", "gallery-audio-play"),
+    ] {
+        cx.simulate_keystrokes(keys);
+        settle(&view, &mut cx);
+        select_path(&view, &mut cx, &a);
+        finish_motion(&view, &mut cx);
+        wait_for_selector(&view, &mut cx, player);
+        click_selector(&mut cx, player);
+        settle(&view, &mut cx);
+        assert_eq!(audio_state(&mut cx, &a), (true, 0), "{keys}");
+        step_motion(&view, &mut cx, 300);
+        assert!(audio_state(&mut cx, &a).0, "{keys}: it keeps playing");
+        run_from_palette(&view, &mut cx, "skip preview forward");
+        assert_eq!(audio_calls(&mut cx).last(), Some(&Some(("a.wav".to_owned(), 10))), "{keys}");
+        run_from_palette(&view, &mut cx, "play/pause preview");
+        assert_eq!(audio_state(&mut cx, &a), (false, 10), "{keys}");
+        run_from_palette(&view, &mut cx, "skip preview back");
+        assert_eq!(audio_state(&mut cx, &a), (false, 0), "{keys}");
+        dispatch_menu("View", "Play/Pause Preview", &mut cx);
+        settle(&view, &mut cx);
+        assert!(audio_state(&mut cx, &a).0, "{keys}: the menu plays");
+    }
+
+    cx.simulate_keystrokes("cmd-2 cmd-f");
+    cx.simulate_input("wav");
+    wait_for_search(&view, &mut cx);
+    assert_eq!(audio_calls(&mut cx).last(), Some(&None));
+    let first = view.read_with(&cx, |w, cx| w.search.as_ref().unwrap().read(cx).preview_path());
+    let first = first.unwrap_or_else(|| a.clone());
+    wait_for_preview(&view, &mut cx, &first);
+    wait_for_selector(&view, &mut cx, "preview-audio-play");
+    click_selector(&mut cx, "preview-audio-play");
+    settle(&view, &mut cx);
+    assert!(audio_state(&mut cx, &first).0, "a search result plays");
+    cx.simulate_input("zzz");
+    wait_for_search(&view, &mut cx);
+    settle(&view, &mut cx);
+    assert_eq!(audio_calls(&mut cx).last(), Some(&None), "results that change stop it");
+}
+
+#[gpui::test]
+fn quick_look_pauses_the_audio_player(cx: &mut TestAppContext) {
+    let (root, view, mut cx) = open_audio(cx, "audio-quick-look");
+    click_selector(&mut cx, "preview-audio-play");
+    settle(&view, &mut cx);
+    audio_reports(&view, &mut cx, crow_macos::AudioStatus::Playing(Duration::from_secs(5)));
+    cx.simulate_keystrokes("space");
+    settle(&view, &mut cx);
+    let calls = effect_calls(&mut cx);
+    let stopped = calls.iter().position(|call| *call == crate::effects::Call::StopAudio).expect("it stops");
+    let opened = calls.iter().position(|call| matches!(call, crate::effects::Call::ToggleQuickLook(_)));
+    assert!(opened.is_some_and(|opened| stopped < opened), "{calls:?}");
+    assert_eq!(audio_state(&mut cx, &root.join("a.wav")), (false, 5), "paused, not forgotten");
+}
+
+#[gpui::test]
+fn a_file_that_is_not_really_audio_keeps_its_usual_preview(cx: &mut TestAppContext) {
+    let root = fixture("audio-broken");
+    std::fs::write(root.join("broken.mp3"), [0u8, 1, 2, 3]).expect("create fixture");
+    let (view, mut cx) = open(cx, &root);
+    select_path(&view, &mut cx, &root.join("broken.mp3"));
+    wait_until(&mut cx, "the preview", |cx| pane(&view, cx).read_with(cx, |pane, cx| pane.preview(cx).is_some()));
+    settle(&view, &mut cx);
+    assert!(cx.debug_bounds("preview-audio-player").is_none());
+    run_from_palette(&view, &mut cx, "play/pause preview");
+    assert!(audio_calls(&mut cx).is_empty());
+}
+
 #[gpui::test]
 fn open_terminal_opens_the_selected_folder_or_its_parent(cx: &mut TestAppContext) {
     use crate::effects::Call;
@@ -6267,6 +6711,22 @@ fn search_preview_shows_the_hit_line(cx: &mut TestAppContext) {
     let (hit, text) = search.read_with(&cx, |search, _| search.preview_excerpt()).expect("an excerpt");
     assert_eq!(hit, 80);
     assert!(text.lines().any(|line| line == "needle on line 80"), "{text}");
+}
+
+#[gpui::test]
+fn a_search_hit_between_wrapped_lines_is_on_screen(cx: &mut TestAppContext) {
+    let root = fixture("search-preview-wrapped-hit");
+    let filler = format!("{}\n", "filler ".repeat(40));
+    std::fs::write(root.join("deep.txt"), format!("{0}{0}{0}{0}{0}needle\n{0}{0}{0}", filler)).expect("create fixture");
+    let (view, mut cx) = open(cx, &root);
+    cx.simulate_keystrokes("cmd-f");
+    cx.simulate_input("needle");
+    wait_for_search(&view, &mut cx);
+    wait_for_preview(&view, &mut cx, &root.join("deep.txt"));
+    settle(&view, &mut cx);
+    let box_ = cx.debug_bounds("preview-code").expect("the code box");
+    let hit = cx.debug_bounds("preview-code-line-5").expect("the hit's line is built");
+    assert!(hit.top() >= box_.top() && hit.bottom() <= box_.bottom(), "{hit:?} in {box_:?}");
 }
 
 #[gpui::test]

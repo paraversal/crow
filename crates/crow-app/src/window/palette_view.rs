@@ -624,6 +624,7 @@ impl CrowWindow {
             palette::CommandId::ToggleHiddenFiles => Some(self.show_hidden),
             palette::CommandId::ToggleActivity => Some(self.activity_open(cx)),
             palette::CommandId::TogglePreview => Some(cx.global::<Ui>().settings.show_preview),
+            palette::CommandId::ToggleFitPreviewText => Some(cx.global::<Ui>().settings.preview_fit_text),
             palette::CommandId::ToggleSidebar => Some(!cx.global::<Ui>().sidebar_hidden),
             _ => None,
         }

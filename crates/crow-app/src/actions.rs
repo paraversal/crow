@@ -255,6 +255,16 @@ actions!(
         SwitchFocus,
         ToggleHiddenFiles,
         TogglePreview,
+        /// View ▸ Fit Preview Text to Width: shrink and wrap long lines, or scroll sideways.
+        ToggleFitPreviewText,
+        /// Scroll the text preview by a page.
+        ScrollPreviewDown,
+        ScrollPreviewUp,
+        /// View ▸ Play/Pause Preview: the previewed audio file.
+        PlayPausePreview,
+        /// Move ten seconds through the previewed audio file.
+        SkipPreviewForward,
+        SkipPreviewBack,
         /// View ▸ Hide/Show Left Sidebar (⌃⌘S): collapse the left column to give the folder the width.
         ToggleSidebar,
         /// ⌘I: open the right sidebar on its Info tab (and leave it there when Info already shows).
