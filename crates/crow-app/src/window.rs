@@ -2418,6 +2418,9 @@ impl CrowWindow {
                 .try_global::<crate::folder_sizes::SizeService>()
                 .and_then(|service| service.0.read(cx).sizing())
                 .filter(|_| ui.settings.folder_sizes == crow_core::FolderSizesMode::Visible),
+            sizing_paused: cx
+                .try_global::<crate::folder_sizes::SizeService>()
+                .is_some_and(|service| service.0.read(cx).sizing_paused()),
             downloading: crate::cloud_commands::downloading(cx),
             scan: self.pane().read(cx).space_scan_activity(),
             connecting: self.connecting_label(),

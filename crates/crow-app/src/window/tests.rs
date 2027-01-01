@@ -23042,6 +23042,8 @@ fn the_bar_shares_one_slot_between_a_scan_a_download_and_sizing(cx: &mut TestApp
     let sizing = activity(&state).expect("sizing");
     assert_eq!((sizing.id, sizing.fraction, sizing.stop), ("bar-sizing", Some(0.3), None));
     assert_eq!(sizing.spoken.as_ref(), "Sizing 12 of 40 folders");
+    state.sizing_paused = true;
+    assert_eq!(activity(&state).expect("paused").spoken.as_ref(), "Sizing paused, Mac is busy");
     state.downloading = Some(3);
     assert_eq!(activity(&state).expect("download").id, "bar-downloading");
     state.scan = Some(("Scanning x · 5 items".to_owned(), None));

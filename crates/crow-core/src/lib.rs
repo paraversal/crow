@@ -11,6 +11,7 @@ mod grid;
 mod history;
 pub mod icon_pack;
 pub mod keymap_edit;
+pub mod load;
 mod location;
 pub mod motion;
 mod onboarding;
