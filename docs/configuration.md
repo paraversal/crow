@@ -120,6 +120,11 @@ search_match = "all"
 # Quick Look still works.
 show_preview = true
 
+# Text in the preview: true (default) shrinks it, down to 8 points, until its longest line
+# fits, and wraps what is still too long. false keeps it at 11 points and scrolls sideways.
+# View ▸ Fit Preview Text to Width toggles it.
+preview_fit_text = true
+
 # Cmd-K: list the commands you ran from the palette under "Recently used"
 # (kept in ~/.local/state/crow/palette-commands.json). false hides the list and stops recording.
 palette_recent_commands = true

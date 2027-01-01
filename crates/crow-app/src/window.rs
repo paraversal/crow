@@ -196,6 +196,8 @@ macro_rules! retire {
 
 /// How far the title's name slides right when the folder icon shows.
 const TITLE_ICON_ROOM: f32 = 22.;
+/// In a window narrower than this, a search hides the right sidebar unless it was asked for.
+const NARROW_SEARCH: gpui::Pixels = px(900.);
 
 /// How many closed tabs a window remembers.
 const CLOSED_TABS_KEPT: usize = 20;
@@ -432,6 +434,7 @@ impl CrowWindow {
         let release_sidebar = sidebar.clone();
         let release_info = info.clone();
         let owner = cx.entity_id();
+        let window_id = window.window_handle().window_id();
         // The red button and Cmd-W ask the coordinator before a last window closes
         // over pending work; GPUI calls this before tearing anything down.
         let close_owner = cx.entity().downgrade();
@@ -477,6 +480,7 @@ impl CrowWindow {
             }),
             // A closed window must not keep the app-wide tip on screen.
             cx.on_release(move |_, cx| crate::tips::closed(owner, cx)),
+            cx.on_release(move |_, cx| crate::audio::window_closed(window_id, cx)),
             // Window teardown drops every view-owned coordinator binding: Info,
             // the sidebar and any tab that was not active when the window closed.
             cx.on_release(move |_, cx| {
@@ -976,6 +980,100 @@ impl CrowWindow {
         });
         self.begin_pane_slide(was_visible, cx);
         cx.notify();
+    }
+
+    /// View ▸ Fit Preview Text to Width: the choice holds for every window and the next launch.
+    fn toggle_fit_preview_text(
+        &mut self,
+        _: &crate::actions::ToggleFitPreviewText,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let fit = !cx.global::<Ui>().settings.preview_fit_text;
+        crate::ui::set_setting(crate::ui::SettingChange::PreviewFitText(fit), cx);
+    }
+
+    fn scroll_preview_down(&mut self, _: &crate::actions::ScrollPreviewDown, _: &mut Window, cx: &mut Context<Self>) {
+        self.scroll_preview(true, cx);
+    }
+
+    fn scroll_preview_up(&mut self, _: &crate::actions::ScrollPreviewUp, _: &mut Window, cx: &mut Context<Self>) {
+        self.scroll_preview(false, cx);
+    }
+
+    /// Scroll the text preview on screen by a page: Gallery's cell, or the Preview tab.
+    fn scroll_preview(&mut self, down: bool, cx: &mut Context<Self>) {
+        use crate::code_view::Place;
+        let pane_tab = {
+            let info = self.info.read(cx);
+            info.visible() && info.tab() == InfoTab::Preview
+        };
+        let (preview, place) = match self.active_search(cx) {
+            Some(search) => (search.read(cx).preview_parts().and_then(|(_, preview)| preview), Place::Pane),
+            None => {
+                let pane = self.pane().read(cx);
+                let place = if pane.mode() == ViewMode::Gallery { Place::Gallery } else { Place::Pane };
+                (pane.preview(cx).cloned(), place)
+            }
+        };
+        if let Some(code) = preview.and_then(|preview| preview.code).filter(|_| place == Place::Gallery || pane_tab) {
+            code.page(place, down);
+            // The box may belong to the pane's or the search's view.
+            cx.refresh_windows();
+        }
+    }
+
+    /// The audio files whose previews are on screen, the focused pane's first.
+    pub(crate) fn shown_audio(&self, window: &Window, cx: &App) -> Vec<crate::audio::Shown> {
+        let info = self.info.read(cx);
+        let sidebar = info.visible() && info.tab() == InfoTab::Preview;
+        let mut shown = Vec::new();
+        if let Some(search) = self.active_search(cx) {
+            // A narrow search hides the column unless it was asked for.
+            let column = sidebar && (info.explicit() || window.viewport_size().width >= NARROW_SEARCH);
+            let place = (search.entity_id(), None);
+            let audio = search.read(cx).shown_audio().filter(|_| column);
+            shown.extend(audio.map(|(path, duration)| crate::audio::Shown { place, path, duration }));
+            if self.search.is_some() {
+                return shown;
+            }
+        }
+        let panes = self.tabs.active();
+        for (pane, focused) in std::iter::once((panes.focused(), true)).chain(panes.other().map(|pane| (pane, false))) {
+            let place = pane.entity_id();
+            let pane = pane.read(cx);
+            if pane.saved_session().is_none() {
+                let audio = pane.shown_audio(sidebar && focused, cx).into_iter();
+                let place = (place, Some(pane.mode()));
+                shown.extend(audio.map(|(path, duration)| crate::audio::Shown { place, path, duration }));
+            }
+        }
+        shown
+    }
+
+    /// What the audio commands act on: the file the player holds, or else the previewed one.
+    fn audio_target(&self, window: &Window, cx: &App) -> Option<(PathBuf, Duration)> {
+        crate::audio::current(window, cx).or_else(|| {
+            let shown = self.shown_audio(window, cx);
+            shown.into_iter().find_map(|shown| Some((shown.path, shown.duration?)))
+        })
+    }
+
+    fn play_pause_preview(
+        &mut self,
+        _: &crate::actions::PlayPausePreview,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some((path, duration)) = self.audio_target(window, cx) {
+            crate::audio::toggle(&path, duration, window, cx);
+        }
+    }
+
+    fn skip_preview(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((path, duration)) = self.audio_target(window, cx) {
+            crate::audio::skip(&path, duration, forward, window, cx);
+        }
     }
 
     /// File ▸ Set Folder as Projects Root: the folder shown becomes the Projects root.
@@ -4085,6 +4183,14 @@ impl CrowWindow {
             CommandId::SwitchFocus => self.switch_focus(&SwitchFocus, window, cx),
             CommandId::ToggleHiddenFiles => self.toggle_hidden(&ToggleHiddenFiles, window, cx),
             CommandId::TogglePreview => self.toggle_preview(&TogglePreview, window, cx),
+            CommandId::ToggleFitPreviewText => {
+                self.toggle_fit_preview_text(&crate::actions::ToggleFitPreviewText, window, cx)
+            }
+            CommandId::ScrollPreviewDown => self.scroll_preview(true, cx),
+            CommandId::ScrollPreviewUp => self.scroll_preview(false, cx),
+            CommandId::PlayPausePreview => self.play_pause_preview(&crate::actions::PlayPausePreview, window, cx),
+            CommandId::SkipPreviewForward => self.skip_preview(true, window, cx),
+            CommandId::SkipPreviewBack => self.skip_preview(false, window, cx),
             CommandId::ToggleSidebar => self.toggle_sidebar(&ToggleSidebar, window, cx),
             CommandId::ShowInfo => self.show_info(&ShowInfo, window, cx),
             CommandId::CycleRightSidebar => self.cycle_right_sidebar(&CycleRightSidebar, window, cx),
@@ -4351,6 +4457,9 @@ impl Render for CrowWindow {
             }
         }
         self.sync_info_target(window, cx);
+        if crate::audio::current(window, cx).is_some() {
+            crate::audio::check(&self.shown_audio(window, cx), window, cx);
+        }
         let ui = cx.global::<Ui>();
         let theme = ui.theme.clone();
         let show_preview = self.info.read(cx).visible();
@@ -4501,7 +4610,7 @@ impl Render for CrowWindow {
             None => column.into_any_element(),
         });
         let search_preview = active_search.as_ref().and_then(|search| search.read(cx).preview_parts());
-        let narrow = window.viewport_size().width < px(900.);
+        let narrow = window.viewport_size().width < NARROW_SEARCH;
         // A narrow search hides the column by default; ⌘I or ⇧⌘P still opens it.
         let explicit = self.info.read(cx).explicit();
         let mode_now = cx.global::<Ui>().feedback.mode;
@@ -4695,6 +4804,18 @@ impl Render for CrowWindow {
             .on_action(cx.listener(Self::switch_focus))
             .on_action(cx.listener(Self::toggle_hidden))
             .on_action(cx.listener(Self::toggle_preview))
+            .on_action(cx.listener(Self::toggle_fit_preview_text))
+            .on_action(cx.listener(Self::scroll_preview_down))
+            .on_action(cx.listener(Self::scroll_preview_up))
+            .on_action(cx.listener(Self::play_pause_preview))
+            .on_action(cx.listener(|this, _: &crate::actions::SkipPreviewForward, window, cx| {
+                this.skip_preview(true, window, cx)
+            }))
+            .on_action(
+                cx.listener(|this, _: &crate::actions::SkipPreviewBack, window, cx| {
+                    this.skip_preview(false, window, cx)
+                }),
+            )
             .on_action(cx.listener(Self::cycle_right_sidebar))
             .on_action(cx.listener(Self::toggle_sidebar))
             .on_action(cx.listener(Self::show_info))

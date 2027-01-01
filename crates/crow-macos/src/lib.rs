@@ -5,6 +5,7 @@
 //! crashing: no icon, plain path names, no panel, no drag.
 
 mod alias;
+mod audio;
 mod cloud;
 mod context_menu;
 mod drag;
@@ -28,6 +29,7 @@ mod titlebar_drag;
 mod volumes;
 
 pub use alias::{AliasFiles, resolve_alias};
+pub use audio::{AudioStatus, audio_duration, audio_status, play_audio, stop_audio};
 pub use cloud::{
     SystemReadGate, evict as cloud_evict, is_pinned as cloud_is_pinned, set_pinned as cloud_set_pinned,
     start_download as cloud_start_download, status as cloud_status, status_batch as cloud_status_batch,

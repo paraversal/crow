@@ -34,6 +34,8 @@ def licence_files(p):
     names = []
     for pat in ("LICENSE*", "LICENCE*", "COPYING*", "UNLICENSE*", "NOTICE*"):
         names += glob.glob(os.path.join(d, pat))
+        # The C library that onig_sys builds.
+        names += glob.glob(os.path.join(d, "oniguruma", pat))
     # GPUI's workspace crates keep theirs in the repository root.
     if not names and os.path.join(root, "vendor") in d:
         names += glob.glob(os.path.join(root, "vendor", "gpui", "LICENSE-*"))
@@ -60,6 +62,12 @@ print("## Icons, themes and fonts\n")
 print("- **Lucide icons**: ISC licence (and MIT for the Feather portions). Full text in `Lucide-LICENSE.txt`. https://lucide.dev")
 print("- **Built-in theme palettes**: Catppuccin (MIT), Gruvbox (MIT), Solarized (MIT); Finder Light/Dark are Crow's own. Sources and licences are listed in `crates/crow-theme/themes/NOTICE.md`.")
 print("- **App icons**: Crow's own artwork, GPL-3.0-or-later with the rest of the project.\n")
+print("## Syntax highlighting grammars\n")
+syntaxes = os.path.join("crates", "crow-app", "assets", "syntaxes")
+print("The `just` grammar is trimmed from https://github.com/nk9/just_sublime:\n")
+print("```text\n" + open(os.path.join(syntaxes, "Just-LICENSE.txt"), encoding="utf-8").read().strip() + "\n```\n")
+print("The others are bundled by the `two-face` crate. These ask to be acknowledged:\n")
+print(open(os.path.join(syntaxes, "two-face-LICENSES.md"), encoding="utf-8").read().strip() + "\n")
 print("## Rust crates\n")
 print(f"{sum(len(c) for _, c in groups.values())} licence files across {len(pkgs)} crates. Crates that share a licence text are grouped.\n")
 for text, crates in sorted(groups.values(), key=lambda g: -len(g[1])):

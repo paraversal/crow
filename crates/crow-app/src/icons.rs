@@ -72,6 +72,8 @@ pub enum Glyph {
     Keyboard,
     Puzzle,
     FileCode,
+    Play,
+    Pause,
 }
 
 impl Glyph {
@@ -128,6 +130,8 @@ impl Glyph {
         Glyph::Keyboard,
         Glyph::Puzzle,
         Glyph::FileCode,
+        Glyph::Play,
+        Glyph::Pause,
     ];
 
     pub fn path(self) -> &'static str {
@@ -182,6 +186,8 @@ impl Glyph {
             Glyph::Keyboard => "icons/keyboard.svg",
             Glyph::Puzzle => "icons/puzzle.svg",
             Glyph::FileCode => "icons/file-code.svg",
+            Glyph::Play => "icons/play.svg",
+            Glyph::Pause => "icons/pause.svg",
         }
     }
 }
@@ -319,6 +325,8 @@ const FILES: &[(&str, &[u8])] = &[
     ("icons/keyboard.svg", include_bytes!("../assets/icons/keyboard.svg")),
     ("icons/puzzle.svg", include_bytes!("../assets/icons/puzzle.svg")),
     ("icons/file-code.svg", include_bytes!("../assets/icons/file-code.svg")),
+    ("icons/play.svg", include_bytes!("../assets/icons/play.svg")),
+    ("icons/pause.svg", include_bytes!("../assets/icons/pause.svg")),
     ("icons/space-bars.svg", include_bytes!("../assets/icons/space-bars.svg")),
     ("icons/LICENSE", include_bytes!("../assets/icons/LICENSE")),
 ];

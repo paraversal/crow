@@ -6,7 +6,16 @@ All notable changes to Crow are listed here. The format follows
 
 ## [Unreleased]
 
+### Added
+- **Text previews scroll through the whole file** and color far more languages, `just` included,
+  found by file name, extension or first line. Long lines shrink to fit the preview, then wrap;
+  View ▸ Fit Preview Text to Width turns that off and scrolls sideways.
+- **An audio player in the preview** of every format macOS can play: play and pause, a bar to click
+  or drag, the time and the length. It never starts by itself and stops when the preview goes away.
+
 ### Changed
+- **Search is faster.** Searching names takes about half as long, because only results have
+  their details read. Searching contents reads less too, and uses up to 12 threads instead of 8.
 - Crow starts no new folder-size walk while the Mac is busy or running hot, and says so in the
   bottom bar. Calculate Folder Sizes still measures.
 

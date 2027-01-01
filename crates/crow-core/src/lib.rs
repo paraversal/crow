@@ -45,7 +45,7 @@ pub use extensions::{
     Align, Column, ColumnCell, ColumnContext, CommandIntent, CommandTarget, ContributionValues, Descriptor,
     DescriptorSource, EntryData, EntryHandle, EntryValue, Excerpt, ExtensionId, ExtensionKind, Extensions, HookEvent,
     InfoRow, KnownSize, LocalId, OPENED_COLUMN, ORIGIN_COLUMN, PluginId, PluginPreview, PreviewContent, Previewer,
-    SidebarRow, Snapshot, StatusItem, TextPreviewer, Tint, text_excerpt,
+    SidebarRow, Snapshot, StatusItem, TextPreviewer, Tint, is_audio_name, text_excerpt,
 };
 pub use grid::{GridGeometry, GridMetrics, GridRect, IconSize};
 pub use history::History;

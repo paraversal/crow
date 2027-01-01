@@ -1,0 +1,602 @@
+%YAML 1.2
+---
+# Syntax for the just command runner, for syntect.
+#
+# Trimmed from nk9/just_sublime at 2dcc602 (MIT, see Just-LICENSE.txt), which is based on
+# the just.sublime-syntax file by @TonioGela and largely rewritten by @nk9 with examples
+# by @deathaxe. Crow's changes, because syntect reads the version 1 format:
+# - no multi-level pops and no pop-then-push, so conditionals, recipe headers and
+#   attributes are written with `set`;
+# - shebang recipes embed syntect's own Python and Bash, with just's interpolations on top;
+# - `import`, and `#` inside a recipe line only starts a comment after a space;
+# - the "invalid" markers are left out.
+name: Just
+scope: source.just
+file_extensions:
+  - just
+  - justfile
+  - .justfile
+
+variables:
+  valid_name: '[a-zA-Z_][a-zA-Z0-9_-]*'
+  built_in_functions: |-
+    (?x:
+      absolute_path
+    | append
+    | arch
+    | blake3
+    | blake3_file
+    | cache_dir
+    | cache_directory
+    | canonicalize
+    | capitalize
+    | choose
+    | clean
+    | config_dir
+    | config_directory
+    | config_local_dir
+    | config_local_directory
+    | data_dir
+    | data_directory
+    | data_local_dir
+    | data_local_directory
+    | datetime
+    | datetime_utc
+    | encode_uri_component
+    | env
+    | env_var
+    | env_var_or_default
+    | error
+    | executable_dir
+    | executable_directory
+    | extension
+    | file_name
+    | file_stem
+    | home_dir
+    | home_directory
+    | invocation_dir
+    | invocation_dir_native
+    | invocation_directory
+    | invocation_directory_native
+    | is_dependency
+    | join
+    | just_executable
+    | just_pid
+    | justfile
+    | justfile_dir
+    | justfile_directory
+    | kebabcase
+    | lowercamelcase
+    | lowercase
+    | module_dir
+    | module_directory
+    | module_file
+    | num_cpus
+    | os
+    | os_family
+    | parent_dir
+    | parent_directory
+    | path_exists
+    | prepend
+    | quote
+    | read
+    | replace
+    | replace_regex
+    | require
+    | semver_matches
+    | sha256
+    | sha256_file
+    | shell
+    | shoutykebabcase
+    | shoutysnakecase
+    | snakecase
+    | source_dir
+    | source_directory
+    | source_file
+    | style
+    | titlecase
+    | trim
+    | trim_end
+    | trim_end_match
+    | trim_end_matches
+    | trim_start
+    | trim_start_match
+    | trim_start_matches
+    | uppercamelcase
+    | uppercase
+    | uuid
+    | which
+    | without_extension
+    )
+
+contexts:
+  main:
+    - include: imports
+    - include: settings
+    - include: aliases
+    - include: comments
+    - include: assignment
+    - include: recipe-attributes
+    - include: recipe-definition
+    - include: recipe-generic-line
+
+  prototype:
+    - include: comments
+
+  comments:
+    - match: '#(?!!)'
+      scope: punctuation.definition.comment.begin.just
+      push: comment-line
+
+  comment-line:
+    - meta_include_prototype: false
+    - meta_scope: comment.line.number-sign.just
+    - match: $
+      pop: true
+
+  imports:
+    - match: ^(import|mod)\b(\??)
+      captures:
+        1: keyword.control.import.just
+        2: keyword.operator.assignment.just
+      push: import-path
+
+  import-path:
+    - include: quoted-strings
+    - include: eol-pop
+
+  aliases:
+    - match: ^(alias)\s+({{valid_name}})\s*(:=)\s*({{valid_name}})
+      captures:
+        1: keyword.declaration.alias.just
+        2: variable.other.just
+        3: keyword.operator.assignment.just
+        4: variable.function.just
+
+  just-expressions:
+    - include: groups
+    - include: operators
+    - include: function-calls
+    - include: if-statements
+    - include: all-strings
+    - match: \b{{valid_name}}\b
+      scope: variable.other.just
+
+  function-calls:
+    - match: '\b{{built_in_functions}}\s*(?=\()'
+      scope: support.function.builtin.just
+
+  groups:
+    - match: \(
+      scope: punctuation.section.group.begin.just
+      push: group-body
+
+  group-body:
+    - meta_scope: meta.group.just
+    - match: \)
+      scope: punctuation.section.group.end.just
+      pop: true
+    - include: just-expressions
+
+  if-statements:
+    - match: \bif\b
+      scope: keyword.control.conditional.if.just
+      push: if-statement-condition-body
+    - match: \belse\b
+      scope: keyword.control.conditional.else.just
+      push: else-statement-block
+
+  if-statement-condition-body:
+    - meta_scope: meta.statement.conditional.if.just
+    - match: \{
+      scope: punctuation.section.block.begin.just
+      set: if-else-block-body
+    - match: '!=|==|=~|!~'
+      scope: keyword.operator.comparison.just
+    - include: just-expressions
+    - include: else-pop
+
+  else-statement-block:
+    - meta_scope: meta.statement.conditional.else.just
+    - match: \{
+      scope: punctuation.section.block.begin.just
+      set: if-else-block-body
+    - include: else-pop
+
+  if-else-block-body:
+    - meta_scope: meta.block.just
+    - match: \}
+      scope: punctuation.section.block.end.just
+      pop: true
+    - include: just-expressions
+
+  operators:
+    - match: ','
+      scope: punctuation.separator.sequence.just
+    - match: \+|/|&&|\|\|
+      scope: keyword.operator.arithmetic.just
+
+  all-strings:
+    - include: format-strings
+    - include: quoted-strings
+    - include: backtick-strings
+
+  format-strings:
+    - include: format-single-quote-block-strings
+    - include: format-single-quote-strings
+    - include: format-double-quote-block-strings
+    - include: format-double-quote-strings
+
+  quoted-strings:
+    - include: single-quote-block-strings
+    - include: single-quote-strings
+    - include: double-quote-block-strings
+    - include: double-quote-strings
+
+  backtick-strings:
+    - include: backtick-quote-block-strings
+    - include: backtick-quote-strings
+
+  format-double-quote-block-strings:
+    - match: 'f"""'
+      scope: punctuation.definition.string.begin.just
+      push:
+        - meta_scope: meta.string.just string.quoted.double.block.just
+        - meta_include_prototype: false
+        - match: \\.
+          scope: constant.character.escape.just
+        - match: '"""'
+          scope: punctuation.definition.string.end.just
+          pop: true
+        - include: format-string-interpolations
+
+  format-double-quote-strings:
+    - match: 'f"'
+      scope: punctuation.definition.string.begin.just
+      push:
+        - meta_scope: meta.string.just string.quoted.double.just
+        - meta_include_prototype: false
+        - match: \\.
+          scope: constant.character.escape.just
+        - match: '"'
+          scope: punctuation.definition.string.end.just
+          pop: true
+        - include: format-string-interpolations
+
+  format-single-quote-block-strings:
+    - match: "f'''"
+      scope: punctuation.definition.string.begin.just
+      push:
+        - meta_scope: meta.string.just string.quoted.single.block.just
+        - meta_include_prototype: false
+        - match: "'''"
+          scope: punctuation.definition.string.end.just
+          pop: true
+        - include: format-string-interpolations
+
+  format-single-quote-strings:
+    - match: "f'"
+      scope: punctuation.definition.string.begin.just
+      push:
+        - meta_scope: meta.string.just string.quoted.single.just
+        - meta_include_prototype: false
+        - match: "'"
+          scope: punctuation.definition.string.end.just
+          pop: true
+        - include: format-string-interpolations
+
+  format-string-interpolations:
+    - match: \{\{\{\{
+      scope: constant.character.escape.just
+    - match: \{\{(?!\{)
+      scope: punctuation.section.interpolation.begin.just
+      push: format-string-interpolation-body
+
+  format-string-interpolation-body:
+    - clear_scopes: 1
+    - meta_scope: meta.interpolation.just
+    - match: \}\}
+      scope: punctuation.section.interpolation.end.just
+      pop: true
+    - include: just-expressions
+
+  backtick-quote-block-strings:
+    - match: '```'
+      scope: punctuation.section.interpolation.begin.just
+      push:
+        - meta_scope: string.interpolated.backtick.just
+        - meta_include_prototype: false
+        - match: '```'
+          scope: punctuation.section.interpolation.end.just
+          pop: true
+
+  backtick-quote-strings:
+    - match: '`'
+      scope: punctuation.section.interpolation.begin.just
+      push:
+        - meta_scope: string.interpolated.backtick.just
+        - meta_include_prototype: false
+        - match: '`'
+          scope: punctuation.section.interpolation.end.just
+          pop: true
+
+  double-quote-block-strings:
+    - match: '"""'
+      scope: punctuation.definition.string.begin.just
+      push:
+        - meta_scope: string.quoted.double.block.just
+        - meta_include_prototype: false
+        - match: \\.
+          scope: constant.character.escape.just
+        - match: '"""'
+          scope: punctuation.definition.string.end.just
+          pop: true
+
+  double-quote-strings:
+    - match: '"'
+      scope: punctuation.definition.string.begin.just
+      push:
+        - meta_scope: string.quoted.double.just
+        - meta_include_prototype: false
+        - match: \\.
+          scope: constant.character.escape.just
+        - match: '"'
+          scope: punctuation.definition.string.end.just
+          pop: true
+
+  single-quote-block-strings:
+    - match: "'''"
+      scope: punctuation.definition.string.begin.just
+      push:
+        - meta_scope: string.quoted.single.block.just
+        - meta_include_prototype: false
+        - match: "'''"
+          scope: punctuation.definition.string.end.just
+          pop: true
+
+  single-quote-strings:
+    - match: "'"
+      scope: punctuation.definition.string.begin.just
+      push:
+        - meta_scope: string.quoted.single.just
+        - meta_include_prototype: false
+        - match: "'"
+          scope: punctuation.definition.string.end.just
+          pop: true
+
+  assignment:
+    - match: ^(?:(export|unexport)\s+)?({{valid_name}})\s*(:=)
+      captures:
+        1: keyword.declaration.variable.just
+        2: variable.other.just
+        3: keyword.operator.assignment.just
+      push: assignment-value
+    - match: ^(unexport)\s+({{valid_name}})
+      captures:
+        1: keyword.declaration.variable.just
+        2: variable.other.just
+
+  assignment-value:
+    - include: eol-pop
+    - include: just-expressions
+
+  recipe-attributes:
+    - match: ^\[
+      scope: variable.annotation.just
+      push:
+        - recipe-attributes-body
+        - expect-recipe-attribute-name
+
+  recipe-attributes-body:
+    - meta_scope: meta.annotation.just
+    - match: \]
+      scope: variable.annotation.just
+      pop: true
+    - match: ','
+      scope: punctuation.separator.parameters.just
+      push: expect-recipe-attribute-name
+    - match: \(
+      scope: punctuation.definition.annotation.begin.just
+      push: recipe-attribute-arguments
+    - match: ':'
+      scope: keyword.operator.assignment.just
+    - include: quoted-strings
+    - include: eol-pop
+
+  expect-recipe-attribute-name:
+    - match: '[a-z][a-z-]*'
+      scope: variable.annotation.just
+      pop: true
+    - include: else-pop
+
+  recipe-attribute-arguments:
+    - match: \)
+      scope: punctuation.definition.annotation.end.just
+      pop: true
+    - match: ({{valid_name}})\s*(=)
+      captures:
+        1: variable.parameter.just
+        2: keyword.operator.assignment.just
+    - match: ','
+      scope: punctuation.separator.parameters.just
+    - include: quoted-strings
+
+  recipe-definition:
+    - match: ^(@?)({{valid_name}})
+      captures:
+        1: storage.modifier.quiet.just
+        2: entity.name.function.just
+      push:
+        - recipe-body
+        - recipe-header
+
+  recipe-header:
+    - match: ':'
+      scope: keyword.operator.assignment.just
+      set: recipe-dependencies
+    - match: '[+*](?=\s*\$?{{valid_name}})'
+      scope: keyword.operator.variadic.just
+    - match: \$(?=\s*{{valid_name}})
+      scope: keyword.operator.exported.just
+    - match: =\s*
+      scope: keyword.operator.assignment.just
+      push: recipe-parameter-default
+    - match: \b{{valid_name}}\b
+      scope: variable.parameter.just
+    - include: eol-pop
+
+  recipe-parameter-default:
+    - match: (?=[\s:]|$)
+      pop: true
+    - include: just-expressions
+
+  recipe-dependencies:
+    - match: (\()\s*({{valid_name}})
+      captures:
+        1: punctuation.section.group.begin.just
+        2: variable.function.just
+      push: group-body
+    - match: \b{{valid_name}}\b
+      scope: variable.function.just
+    - match: '&&'
+      scope: keyword.operator.logical.just
+    - include: eol-pop
+
+  recipe-body:
+    - meta_include_prototype: false
+    - match: ^\s+#!.*\bpython(?:\d(?:\.\d+)?)?\b.*$
+      scope: comment.line.shebang.just
+      set:
+        - shebang-end
+        - scope:source.python
+      with_prototype:
+        - match: ^(?=\S)
+          pop: true
+        - include: recipe-content-interpolations
+    - match: ^\s+#!.*\b(?:bash|zsh|sh)\b.*$
+      scope: comment.line.shebang.just
+      set:
+        - shebang-end
+        - scope:source.shell.bash
+      with_prototype:
+        - match: ^(?=\S)
+          pop: true
+        - include: recipe-content-interpolations
+    # The default shell: the lines are highlighted one at a time by `recipe-generic-line`.
+    - match: ^
+      pop: true
+
+  shebang-end:
+    - meta_include_prototype: false
+    - match: ^(?=\S)
+      pop: true
+
+  recipe-generic-line:
+    - match: ^(?=\s+\S)
+      push:
+        - recipe-generic-content
+        - recipe-content-modifiers
+
+  recipe-generic-content:
+    - meta_include_prototype: false
+    - match: (?<!\S)#
+      scope: punctuation.definition.comment.begin.just
+      push: comment-line
+    - include: recipe-content-interpolations
+    - include: recipe-content-strings
+    - match: \\$\n?
+      scope: punctuation.separator.continuation.line.just
+    - match: $\n
+      pop: true
+
+  recipe-content-modifiers:
+    - meta_include_prototype: false
+    - match: '[-?@]+'
+      scope: storage.modifier.recipe-line.just
+      pop: true
+    - include: else-pop
+
+  recipe-content-interpolations:
+    - match: \{\{\{\{
+    - match: \{\{(?!\{)
+      scope: punctuation.section.interpolation.begin.just
+      push: recipe-content-interpolation-body
+
+  recipe-content-interpolation-body:
+    - meta_scope: meta.interpolation.just
+    - match: \}\}
+      scope: punctuation.section.interpolation.end.just
+      pop: true
+    - include: just-expressions
+
+  recipe-content-strings:
+    - match: '"'
+      scope: punctuation.definition.string.begin.just
+      push:
+        - meta_scope: meta.string.just string.quoted.double.just
+        - meta_include_prototype: false
+        - match: \\.
+          scope: constant.character.escape.just
+        - match: '"'
+          scope: punctuation.definition.string.end.just
+          pop: true
+        - include: recipe-content-string-interpolations
+    - match: "'"
+      scope: punctuation.definition.string.begin.just
+      push:
+        - meta_scope: meta.string.just string.quoted.single.just
+        - meta_include_prototype: false
+        - match: "'"
+          scope: punctuation.definition.string.end.just
+          pop: true
+        - include: recipe-content-string-interpolations
+
+  recipe-content-string-interpolations:
+    - match: \{\{\{\{
+    - match: \{\{(?!\{)
+      scope: punctuation.section.interpolation.begin.just
+      push: recipe-content-string-interpolation-body
+
+  recipe-content-string-interpolation-body:
+    - clear_scopes: 1
+    - meta_scope: meta.interpolation.just
+    - include: recipe-content-interpolation-body
+
+  settings:
+    - match: ^set(?=\s)
+      scope: storage.modifier.definition.just
+      push: settings-name
+
+  settings-name:
+    - match: \b{{valid_name}}\b
+      scope: entity.name.definition.just
+      set: settings-value
+    - include: eol-pop
+
+  settings-value:
+    - match: :=
+      scope: keyword.operator.assignment.just
+    - match: \b(?:true|false)\b
+      scope: constant.language.boolean.just
+    - match: \[
+      scope: punctuation.section.brackets.begin.just
+      set: string-array-body
+    - include: just-expressions
+    - include: eol-pop
+
+  string-array-body:
+    - match: \]
+      scope: punctuation.section.brackets.end.just
+      pop: true
+    - match: ','
+      scope: punctuation.separator.parameters.just
+    - include: all-strings
+
+  # Leave a context when something it doesn't know comes up.
+  else-pop:
+    - match: (?=\S)
+      pop: true
+
+  eol-pop:
+    - match: $\n?
+      pop: true
