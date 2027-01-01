@@ -7,10 +7,10 @@
 //! the main thread through a channel; nothing here measures on the main thread.
 
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crow_core::{FolderSizesMode, KnownSize};
@@ -25,10 +25,17 @@ use crate::ui::Ui;
 /// FSEvents coalesces for a second; the app does not need faster.
 pub const FSEVENTS_LATENCY: Duration = Duration::from_secs(1);
 /// Wait this long after the last change before writing the cache.
-pub const SAVE_DEBOUNCE: Duration = Duration::from_secs(2);
+pub const SAVE_DEBOUNCE: Duration = Duration::from_secs(10);
 /// A steady stream of FSEvents (any activity on the boot volume signals a save)
-/// must not postpone the write forever: save at least this often.
-pub const SAVE_MAX_DELAY: Duration = Duration::from_secs(30);
+/// must not postpone the write forever: save at least this often. The whole file is
+/// rewritten each time, so often adds up to gigabytes a day. Quitting saves too.
+pub const SAVE_MAX_DELAY: Duration = Duration::from_secs(300);
+/// Queued FSEvents batches are merged into one pass of at most about this many events...
+const MERGE_LIMIT: usize = 4096;
+/// ...and the window gets this long to draw and take input before the next pass.
+const EVENT_PAUSE: Duration = Duration::from_millis(50);
+/// How often the system load is read, and how often a paused worker looks again.
+const LOAD_EVERY: Duration = Duration::from_secs(2);
 /// A pane that stops reporting (a closed window) stops keeping its rows alive.
 const SOURCE_TTL: Duration = Duration::from_secs(5);
 const WORKERS: usize = 2;
@@ -59,6 +66,8 @@ struct Request {
     path: PathBuf,
     cancel: Cancel,
     generation: u64,
+    /// Asked for by hand: walked even while the Mac is busy.
+    manual: bool,
 }
 
 struct Outcome {
@@ -87,6 +96,25 @@ impl Sizer for RealSizer {
     fn measure(&self, path: &Path, cancel: &Cancel) -> Option<Measured> {
         crow_fs::sizes::measure(path, cancel)
     }
+}
+
+/// Whether the Mac is too busy to start a walk. Asked from the workers and the main thread.
+type Busy = Arc<dyn Fn() -> bool + Send + Sync>;
+
+fn system_busy() -> Busy {
+    let last = Mutex::new((None::<Instant>, false));
+    Arc::new(move || {
+        let mut last = last.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if last.0.is_none_or(|at| at.elapsed() >= LOAD_EVERY) {
+            let load = crow_macos::system_load();
+            let busy = crow_core::load::busy(last.1, load.per_core, load.hot);
+            if busy != last.1 {
+                tracing::debug!(target: "crow::sizes", "walks {}: {load:?}", if busy { "paused" } else { "resumed" });
+            }
+            *last = (Some(Instant::now()), busy);
+        }
+        last.1
+    })
 }
 
 struct Source {
@@ -197,7 +225,7 @@ impl Scheduler {
         let generation = self.next_generation;
         self.cancels.insert(path.to_path_buf(), cancel.clone());
         self.inflight.insert(path.to_path_buf(), generation);
-        Some(Request { path: path.to_path_buf(), cancel, generation })
+        Some(Request { path: path.to_path_buf(), cancel, generation, manual })
     }
 
     /// A stale size measured recently keeps showing; it is walked again once
@@ -242,17 +270,24 @@ impl Scheduler {
         }
     }
 
-    /// The cache already marked the event's folder and ancestors; sync the views
-    /// and let the next `observe` re-request the visible stale rows.
-    /// One pass over the views for a whole batch of event paths, not one per event.
-    fn mark_stale(&mut self, events: &[(PathBuf, bool)], cache: &Cache) -> bool {
+    /// Copy the cache's staleness to the views a batch of changes reaches, and
+    /// only those: going over every view for every batch froze the window.
+    fn sync_stale(&mut self, changes: &[(PathBuf, bool)], cache: &Cache) -> bool {
         let mut changed = false;
-        for (entry_path, size) in &mut self.sizes {
-            if let Some(entry) = cache.get(entry_path) {
+        for path in cache.covered(changes) {
+            if let (Some(entry), Some(size)) = (cache.get(path), self.sizes.get_mut(path)) {
                 changed |= size.stale != entry.stale;
                 size.stale = entry.stale;
             }
         }
+        changed
+    }
+
+    /// The cache already marked what the events reach; sync the views and let
+    /// the next `observe` re-request the visible stale rows.
+    /// One pass for a whole batch of event paths, not one per event.
+    fn mark_stale(&mut self, events: &[(PathBuf, bool)], cache: &Cache) -> bool {
+        let mut changed = self.sync_stale(events, cache);
         let failed_before = self.failed.len();
         self.failed
             .retain(|failed| !events.iter().any(|(path, _)| failed.starts_with(path) || path.starts_with(failed)));
@@ -381,6 +416,9 @@ pub struct FolderSizes {
     manual: HashSet<PathBuf>,
     /// Since when visible rows have waited for a size (on the motion clock).
     busy_since: Option<Instant>,
+    busy: Busy,
+    /// Whether rows are waiting while the workers hold back, as last seen.
+    paused: bool,
     /// Tests measure synchronously on the main thread with this fake sizer.
     #[cfg(test)]
     test_sizer: Option<Arc<dyn Sizer>>,
@@ -404,7 +442,8 @@ pub fn init_at(cx: &mut App, cache_dir: PathBuf, watcher: bool) {
     let (results_tx, results_rx) = unbounded();
     let (events_tx, events_rx) = unbounded();
     let (save_tx, save_rx) = channel();
-    let workers = spawn_workers(cache.clone(), results_tx, Arc::new(RealSizer));
+    let busy = system_busy();
+    let workers = spawn_workers(cache.clone(), results_tx, Arc::new(RealSizer), busy.clone());
     spawn_saver(cache.clone(), cache_dir.join("folder-sizes.json"), save_rx);
     let entity = cx.new(|_| FolderSizes {
         scheduler: Scheduler::default(),
@@ -423,12 +462,22 @@ pub fn init_at(cx: &mut App, cache_dir: PathBuf, watcher: bool) {
         next_source: Cell::new(0),
         manual: HashSet::new(),
         busy_since: None,
+        busy,
+        paused: false,
         #[cfg(test)]
         test_sizer: None,
         #[cfg(test)]
         pending: Vec::new(),
     });
     entity.update(cx, |service, cx| service.start(cx));
+    // Saves are minutes apart, so quitting writes what is still only in memory.
+    let quitting = entity.clone();
+    cx.on_app_quit(move |cx| {
+        let service = quitting.read(cx);
+        let (cache, path) = (service.cache.clone(), service.cache_path.clone());
+        cx.background_spawn(async move { save(&cache, &path) })
+    })
+    .detach();
     cx.set_global(SizeService(entity));
 }
 
@@ -454,6 +503,8 @@ pub fn init_for_tests(cx: &mut App, sizer: Arc<dyn Sizer>) {
         next_source: Cell::new(0),
         manual: HashSet::new(),
         busy_since: None,
+        busy: Arc::new(|| false),
+        paused: false,
         test_sizer: Some(sizer),
         pending: Vec::new(),
     });
@@ -514,21 +565,44 @@ impl FolderSizes {
         (crate::clock::elapsed(since) >= SIZING_SHOWS_AFTER).then(|| self.scheduler.progress())
     }
 
+    /// Whether the rows `sizing` counts are waiting for the Mac to calm down.
+    pub fn sizing_paused(&self) -> bool {
+        self.paused
+    }
+
     /// Start or stop the "busy" clock behind `sizing`. When it starts, wake the
     /// panes once the delay has passed so the line can appear.
     fn track_busy(&mut self, cx: &mut Context<Self>) {
         let (waiting, _) = self.scheduler.waiting_and_total();
         if waiting == 0 {
+            self.paused = false;
             if self.busy_since.take().is_some() {
                 cx.notify();
             }
             return;
         }
         if self.busy_since.is_none() {
-            self.busy_since = Some(crate::clock::now());
+            let since = crate::clock::now();
+            self.busy_since = Some(since);
+            self.paused = (self.busy)();
             cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(SIZING_SHOWS_AFTER).await;
                 this.update(cx, |_, cx| cx.notify()).ok();
+                // While this wait lasts, say when the walks pause or resume.
+                loop {
+                    cx.background_executor().timer(LOAD_EVERY).await;
+                    let waiting = this.update(cx, |service, cx| {
+                        let paused = (service.busy)();
+                        if service.busy_since == Some(since) && std::mem::replace(&mut service.paused, paused) != paused
+                        {
+                            cx.notify();
+                        }
+                        service.busy_since == Some(since)
+                    });
+                    if !waiting.unwrap_or(false) {
+                        break;
+                    }
+                }
             })
             .detach();
         }
@@ -558,7 +632,15 @@ impl FolderSizes {
     pub fn measure_once(&mut self, paths: &[PathBuf], _cx: &mut Context<Self>) {
         let cache = self.cache.read().unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut requests = Vec::new();
+        let busy = (self.busy)();
         for path in paths {
+            // A walk held back by load is asked for again, by hand this time.
+            if busy
+                && self.scheduler.inflight.remove(path).is_some()
+                && let Some(cancel) = self.scheduler.cancels.remove(path)
+            {
+                cancel.cancel();
+            }
             self.manual.insert(path.clone());
             self.scheduler.failed.remove(path);
             if let Some(request) = self.scheduler.request(path, &cache, true) {
@@ -655,8 +737,17 @@ impl FolderSizes {
 
         let mut events = self.events.take().expect("started once");
         cx.spawn(async move |this, cx| {
-            while let Some(batch) = events.next().await {
+            while let Some(mut batch) = events.next().await {
+                // A backlog (a replay at launch, a busy disk) is handled in merged
+                // passes with a breath between them, not batch after batch.
+                while batch.len() < MERGE_LIMIT
+                    && let Ok(more) = events.try_recv()
+                {
+                    batch.extend(more);
+                }
+                let batch = merge_events(batch);
                 this.update(cx, |service, cx| service.on_events(batch, cx)).ok();
+                cx.background_executor().timer(EVENT_PAUSE).await;
             }
         })
         .detach();
@@ -757,6 +848,7 @@ impl FolderSizes {
                 // while it walked.
                 let mut cache = self.cache.write().unwrap_or_else(|poisoned| poisoned.into_inner());
                 cache.mark_stale(&path);
+                self.scheduler.sync_stale(&[(path.clone(), false)], &cache);
             }
             self.generation += 1;
             if let Some(save) = &self.save {
@@ -811,14 +903,12 @@ impl FolderSizes {
                 let subtree = event.flags.must_scan_subdirs();
                 if subtree {
                     tracing::debug!(target: "crow::sizes", "must-scan {}", event.path.display());
-                    visible |= cache.mark_subtree_stale(&event.path);
-                } else {
-                    visible |= cache.mark_stale(&event.path);
                 }
                 cache.set_last_event_id(event.id);
                 touched.push((event.path, subtree));
                 changed = true;
             }
+            visible |= cache.mark_changed(&touched);
             visible |= self.scheduler.mark_stale(&touched, &cache);
         }
         if restart {
@@ -836,10 +926,20 @@ impl FolderSizes {
     }
 }
 
+/// One event per changed folder and flag set, the latest kept, in order.
+fn merge_events(events: Vec<Event>) -> Vec<Event> {
+    let mut seen = HashSet::new();
+    let mut kept: Vec<Event> =
+        events.into_iter().rev().filter(|event| seen.insert((event.path.clone(), event.flags.0))).collect();
+    kept.reverse();
+    kept
+}
+
 fn spawn_workers(
     cache: Arc<RwLock<Cache>>,
     results: UnboundedSender<Outcome>,
     sizer: Arc<dyn Sizer>,
+    busy: Busy,
 ) -> [Sender<Request>; WORKERS] {
     let mut senders = Vec::with_capacity(WORKERS);
     for index in 0..WORKERS {
@@ -847,11 +947,12 @@ fn spawn_workers(
         let cache = cache.clone();
         let results = results.clone();
         let sizer = sizer.clone();
+        let busy = busy.clone();
         std::thread::Builder::new()
             .name(format!("crow-sizes-{index}"))
             .spawn(move || {
                 set_low_qos();
-                worker(rx, cache, results, sizer);
+                worker(rx, cache, results, sizer, busy);
             })
             .ok();
         senders.push(tx);
@@ -859,8 +960,37 @@ fn spawn_workers(
     [senders.remove(0), senders.remove(0)]
 }
 
-fn worker(rx: Receiver<Request>, cache: Arc<RwLock<Cache>>, results: UnboundedSender<Outcome>, sizer: Arc<dyn Sizer>) {
-    while let Ok(request) = rx.recv() {
+/// The next request to act on. While the Mac is busy only cancelled ones (answered
+/// without a walk) and those asked for by hand get through; the rest wait here.
+/// `None` once the service is gone.
+fn next_request(rx: &Receiver<Request>, queue: &mut VecDeque<Request>, busy: &Busy) -> Option<Request> {
+    loop {
+        if queue.is_empty() {
+            queue.push_back(rx.recv().ok()?);
+        }
+        queue.extend(rx.try_iter());
+        let paused = busy();
+        let ready = queue.iter().position(|request| !paused || request.manual || request.cancel.is_cancelled());
+        if let Some(ready) = ready {
+            return queue.remove(ready);
+        }
+        match rx.recv_timeout(LOAD_EVERY) {
+            Ok(request) => queue.push_back(request),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return None,
+        }
+    }
+}
+
+fn worker(
+    rx: Receiver<Request>,
+    cache: Arc<RwLock<Cache>>,
+    results: UnboundedSender<Outcome>,
+    sizer: Arc<dyn Sizer>,
+    busy: Busy,
+) {
+    let mut queue = VecDeque::new();
+    while let Some(request) = next_request(&rx, &mut queue, &busy) {
         if request.cancel.is_cancelled() {
             results
                 .unbounded_send(Outcome {
@@ -946,6 +1076,9 @@ fn wait_for_save_with(
 }
 
 fn save(cache: &RwLock<Cache>, path: &Path) {
+    // The saver thread and the quit hook share one temporary file.
+    static WRITING: Mutex<()> = Mutex::new(());
+    let _writing = WRITING.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let snapshot = cache.read().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
     snapshot.save(path).ok();
 }
@@ -977,7 +1110,7 @@ fn set_low_qos() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc;
 
     fn cache_with(path: &str, bytes: u64, stale: bool) -> Cache {
@@ -1139,9 +1272,10 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let worker_cache = cache.clone();
         let worker_fake = fake.clone();
-        std::thread::spawn(move || worker(rx, worker_cache, results_tx, worker_fake));
+        std::thread::spawn(move || worker(rx, worker_cache, results_tx, worker_fake, Arc::new(|| false)));
         for path in ["/a", "/b"] {
-            tx.send(Request { path: PathBuf::from(path), cancel: Cancel::new(), generation: 1 }).unwrap();
+            tx.send(Request { path: PathBuf::from(path), cancel: Cancel::new(), generation: 1, manual: false })
+                .unwrap();
         }
         let first = futures::executor::block_on(results_rx.recv()).unwrap();
         let second = futures::executor::block_on(results_rx.recv()).unwrap();
@@ -1159,13 +1293,46 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let worker_cache = cache.clone();
         let worker_fake = fake.clone();
-        std::thread::spawn(move || worker(rx, worker_cache, results_tx, worker_fake));
+        std::thread::spawn(move || worker(rx, worker_cache, results_tx, worker_fake, Arc::new(|| false)));
         let cancel = Cancel::new();
         cancel.cancel();
-        tx.send(Request { path: PathBuf::from("/a"), cancel, generation: 1 }).unwrap();
+        tx.send(Request { path: PathBuf::from("/a"), cancel, generation: 1, manual: false }).unwrap();
         let outcome = futures::executor::block_on(results_rx.recv()).unwrap();
         assert!(outcome.measured.is_none());
         assert!(fake.seen.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_busy_mac_holds_walks_back_except_those_asked_for_by_hand() {
+        let (results_tx, mut results_rx) = unbounded();
+        let fake = Arc::new(FakeSizer { seen: Mutex::new(Vec::new()), bytes: 7 });
+        let calm = Arc::new(AtomicBool::new(false));
+        let gate = calm.clone();
+        let (tx, rx) = mpsc::channel();
+        let sizer = fake.clone();
+        std::thread::spawn(move || {
+            worker(rx, Arc::default(), results_tx, sizer, Arc::new(move || !gate.load(Ordering::SeqCst)))
+        });
+        for (path, manual) in [("/auto", false), ("/by-hand", true)] {
+            tx.send(Request { path: PathBuf::from(path), cancel: Cancel::new(), generation: 1, manual }).unwrap();
+        }
+        let first = futures::executor::block_on(results_rx.recv()).unwrap();
+        assert_eq!(first.path, PathBuf::from("/by-hand"));
+        assert_eq!(*fake.seen.lock().unwrap(), paths(&["/by-hand"]));
+        calm.store(true, Ordering::SeqCst);
+        let second = futures::executor::block_on(results_rx.recv()).unwrap();
+        assert_eq!(second.path, PathBuf::from("/auto"));
+    }
+
+    #[test]
+    fn merged_events_keep_the_last_of_each_folder_and_flag() {
+        let event = |path: &str, flags: u32, id: u64| Event {
+            path: PathBuf::from(path),
+            flags: crow_macos::EventFlags(flags),
+            id,
+        };
+        let merged = merge_events(vec![event("/a", 0, 1), event("/b", 0, 2), event("/a", 1, 3), event("/a", 0, 4)]);
+        assert_eq!(merged, [event("/b", 0, 2), event("/a", 1, 3), event("/a", 0, 4)]);
     }
 
     #[test]

@@ -1,8 +1,9 @@
 //! The folder-size cache: versioned JSON, keyed by path, with the inode and the
 //! FSEvents id it was measured at. Losing it only costs a re-measure.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::io;
+use std::ops::Bound;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -131,27 +132,57 @@ impl Cache {
         self.mark_paths_stale(&replaced);
     }
 
-    /// Mark `path` and every ancestor that has an entry stale. Returns whether
-    /// any entry went from fresh to stale (the visible state changed).
-    pub fn mark_stale(&mut self, path: &Path) -> bool {
+    /// The entries a batch of changes reaches: each changed folder and its
+    /// ancestors and, where the flag asks for a subtree rescan, everything below
+    /// it. The cost follows the batch, not the size of the cache.
+    pub fn covered<'a>(&'a self, changes: &[(PathBuf, bool)]) -> Vec<&'a Path> {
+        let mut seen: HashSet<&Path> = HashSet::new();
+        let mut covered = Vec::new();
+        for (path, subtree) in changes {
+            for ancestor in path.ancestors() {
+                // Seen means its own ancestors were visited too.
+                if !seen.insert(ancestor) {
+                    break;
+                }
+                if let Some((key, _)) = self.entries.get_key_value(ancestor) {
+                    covered.push(key.as_path());
+                }
+            }
+            if *subtree {
+                // Paths order by component, so a subtree is one run of the map.
+                let below = (Bound::Excluded(path.as_path()), Bound::Unbounded);
+                covered.extend(
+                    self.entries
+                        .range::<Path, _>(below)
+                        .map(|(key, _)| key.as_path())
+                        .take_while(|key| key.starts_with(path)),
+                );
+            }
+        }
+        covered
+    }
+
+    /// Mark what a batch of changes reaches stale. Returns whether any entry went
+    /// from fresh to stale (the visible state changed).
+    pub fn mark_changed(&mut self, changes: &[(PathBuf, bool)]) -> bool {
+        let covered: Vec<PathBuf> = self.covered(changes).into_iter().map(Path::to_path_buf).collect();
         let mut changed = false;
-        for ancestor in path.ancestors() {
-            if let Some(entry) = self.entries.get_mut(ancestor) {
+        for path in &covered {
+            if let Some(entry) = self.entries.get_mut(path) {
                 changed |= !std::mem::replace(&mut entry.stale, true);
             }
         }
         changed
     }
 
+    /// Mark `path` and every ancestor that has an entry stale.
+    pub fn mark_stale(&mut self, path: &Path) -> bool {
+        self.mark_changed(&[(path.to_path_buf(), false)])
+    }
+
     /// `MustScanSubDirs`: mark everything below `path`, then its ancestors.
     pub fn mark_subtree_stale(&mut self, path: &Path) -> bool {
-        let mut changed = false;
-        for (key, entry) in &mut self.entries {
-            if key.starts_with(path) {
-                changed |= !std::mem::replace(&mut entry.stale, true);
-            }
-        }
-        self.mark_stale(path) | changed
+        self.mark_changed(&[(path.to_path_buf(), true)])
     }
 
     /// Every entry may be out of date (events were dropped), but the bytes are the
@@ -371,6 +402,19 @@ mod tests {
         assert!(!cache.get(Path::new("/a/d")).unwrap().stale);
         assert!(cache.get(Path::new("/a")).unwrap().stale, "the parent's size included the subtree");
         assert!(!cache.get(Path::new("/x")).unwrap().stale);
+    }
+
+    #[test]
+    fn a_batch_covers_each_entry_once_and_no_neighbor_of_a_subtree() {
+        let mut cache = Cache::default();
+        // "/a/b c" and "/a/bc" sort near "/a/b" as text but are not below it.
+        for path in ["/a", "/a/b", "/a/b/c", "/a/b c", "/a/bc", "/x"] {
+            cache.insert(Path::new(path), 1, &measured(1, 1, 0), 0, 1);
+        }
+        let changes = [(PathBuf::from("/a/b/"), true), (PathBuf::from("/a/b/new"), false)];
+        let mut covered = cache.covered(&changes);
+        covered.sort();
+        assert_eq!(covered, [Path::new("/a"), Path::new("/a/b"), Path::new("/a/b/c")]);
     }
 
     #[test]

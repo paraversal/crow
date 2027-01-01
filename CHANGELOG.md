@@ -6,7 +6,13 @@ All notable changes to Crow are listed here. The format follows
 
 ## [Unreleased]
 
+### Changed
+- Crow starts no new folder-size walk while the Mac is busy or running hot, and says so in the
+  bottom bar. Calculate Folder Sizes still measures.
+
 ### Fixed
+- The window no longer freezes while folder sizes are on and much is changing on disk.
+- The folder-size cache is written every few minutes instead of every few seconds.
 - Deleting every hard link to a file outside Crow removes the last one's row within about a
   second. macOS sends no event for that delete, so the row stayed until the folder was reloaded.
 

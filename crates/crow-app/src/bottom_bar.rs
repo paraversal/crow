@@ -120,6 +120,8 @@ pub struct BarState {
     /// Folder sizes still coming in: `(done, total)` visible folder rows, after the
     /// service's short delay.
     pub sizing: Option<(usize, usize)>,
+    /// Those folders are waiting because the Mac is busy.
+    pub sizing_paused: bool,
     /// Files still arriving from a folder's Download Now, after the same short delay.
     pub downloading: Option<usize>,
     /// A Space scan in this pane: the words, and the fraction done when the total is known.
@@ -135,6 +137,9 @@ pub struct BarState {
 pub fn sizing_label(done: usize, total: usize) -> SharedString {
     format!("Sizing {done} of {total} folders").into()
 }
+
+/// The same line while new walks are held back.
+pub const SIZING_PAUSED_LABEL: &str = "Sizing paused, Mac is busy";
 
 /// The bottom bar's line while a folder's iCloud download is still arriving.
 pub fn downloading_label(items: usize) -> SharedString {
@@ -203,7 +208,7 @@ pub fn activity(state: &BarState) -> Option<Activity> {
         return Some(Activity { id: "bar-downloading", spoken: label.clone(), label, fraction: None, stop: None });
     }
     state.sizing.map(|(done, total)| {
-        let label = sizing_label(done, total);
+        let label = if state.sizing_paused { SIZING_PAUSED_LABEL.into() } else { sizing_label(done, total) };
         Activity {
             id: "bar-sizing",
             spoken: label.clone(),
