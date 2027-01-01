@@ -458,12 +458,8 @@ pub fn search(root: &Path, query: &Query, mut sink: impl FnMut(Vec<Hit>), contro
                     scanned.fetch_add(1, Ordering::Relaxed);
                     let file_type = entry.file_type();
                     let is_dir = file_type.is_some_and(|kind| kind.is_dir());
-                    let metadata = entry.metadata().ok();
-                    let modified = metadata.as_ref().and_then(|meta| meta.modified().ok());
-                    let size = metadata.as_ref().map_or(0, |meta| meta.len());
                     let name = entry.file_name();
                     let name = name.to_string_lossy();
-                    let hidden = is_hidden(name.as_ref(), metadata.as_ref());
                     let path = entry.path();
                     let is_package = is_dir && crow_fs::read_package_path(path);
                     // These folders can match themselves, but a predicate miss
@@ -483,6 +479,10 @@ pub fn search(root: &Path, query: &Query, mut sink: impl FnMut(Vec<Hit>), contro
                     } else {
                         WalkState::Continue
                     };
+                    // A stat costs far more than matching a name, so read it only for
+                    // an age filter here and for results below.
+                    let early = predicates.modified_within.and_then(|_| entry.metadata().ok());
+                    let modified = early.as_ref().and_then(|meta| meta.modified().ok());
                     // Kind and age are cheap; tags are a metadata read, so only do
                     // it for candidates that already passed them.
                     let mut tags: Option<Vec<String>> = None;
@@ -509,6 +509,8 @@ pub fn search(root: &Path, query: &Query, mut sink: impl FnMut(Vec<Hit>), contro
                     }
                     if metadata_only {
                         metadata_matched.fetch_add(1, Ordering::Relaxed);
+                        let metadata = early.or_else(|| entry.metadata().ok());
+                        let (modified, size, hidden) = hit_metadata(name.as_ref(), metadata.as_ref());
                         let hit = Hit {
                             path: path.to_path_buf(),
                             is_dir,
@@ -527,11 +529,11 @@ pub fn search(root: &Path, query: &Query, mut sink: impl FnMut(Vec<Hit>), contro
                                 heap.pop();
                             }
                         }
-                    }
-                    if !metadata_only
-                        && let Some(fuzzy) = fuzzy.as_mut()
+                    } else if let Some(fuzzy) = fuzzy.as_mut()
                         && let Some((score, ranges)) = fuzzy.indices(name.as_ref())
                     {
+                        let metadata = early.or_else(|| entry.metadata().ok());
+                        let (modified, size, hidden) = hit_metadata(name.as_ref(), metadata.as_ref());
                         // Send the name hit before this file's contents are read: a large
                         // file must not delay its own name, or the results that follow it.
                         let _ = tx.send(vec![Hit {
@@ -557,8 +559,7 @@ pub fn search(root: &Path, query: &Query, mut sink: impl FnMut(Vec<Hit>), contro
                         && !control.contents_stopped()
                     {
                         let mut content_hits = Vec::new();
-                        match content.search(path, modified, size, hidden, &mut content_hits, &control, gate.as_deref())
-                        {
+                        match content.search(path, &mut content_hits, &control, gate.as_deref()) {
                             ContentOutcome::Matches(matches) => {
                                 if matches > 1
                                     && let Some(Hit { kind: HitKind::Content { more, .. }, .. }) =
@@ -633,6 +634,9 @@ pub fn search(root: &Path, query: &Query, mut sink: impl FnMut(Vec<Hit>), contro
     }
 }
 
+/// Content search gains up to here on an 18-core Mac; more threads add nothing.
+const MAX_WALK_THREADS: usize = 12;
+
 fn build_walker(
     root: &Path,
     visit_hidden: bool,
@@ -640,7 +644,7 @@ fn build_walker(
     skipped: Arc<Mutex<Vec<Skip>>>,
     control: Control,
 ) -> WalkParallel {
-    let threads = std::thread::available_parallelism().map_or(4, |n| n.get().min(8));
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get().min(MAX_WALK_THREADS));
     let mut builder = WalkBuilder::new(root);
     builder
         // When dot entries are visited, the visit closure decides whether to
@@ -704,7 +708,7 @@ impl Ord for MetadataEntry {
 pub const MAX_METADATA_RESULTS: usize = 20_000;
 
 /// The same "hidden" the list uses: a dot name, or the macOS Finder hidden
-/// flag (`UF_HIDDEN`) on the metadata the walk already read.
+/// flag (`UF_HIDDEN`) on the item's own metadata.
 fn is_hidden(name: &str, metadata: Option<&std::fs::Metadata>) -> bool {
     if name.starts_with('.') {
         return true;
@@ -738,6 +742,13 @@ fn error_text(error: &ignore::Error) -> String {
         Some(io_error) => io_error.to_string(),
         None => error.to_string(),
     }
+}
+
+/// The modification date, size and hidden state a hit carries, from the item's
+/// own (unfollowed) metadata.
+fn hit_metadata(name: &str, metadata: Option<&std::fs::Metadata>) -> (Option<SystemTime>, u64, bool) {
+    let modified = metadata.and_then(|meta| meta.modified().ok());
+    (modified, metadata.map_or(0, |meta| meta.len()), is_hidden(name, metadata))
 }
 
 #[derive(Clone, Debug)]
@@ -809,20 +820,18 @@ impl ContentSearch {
         Ok(ContentSearch { matcher, searcher })
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn search(
         &mut self,
         path: &Path,
-        modified: Option<SystemTime>,
-        size: u64,
-        hidden: bool,
         hits: &mut Vec<Hit>,
         control: &Control,
         gate: Option<&dyn ReadGate>,
     ) -> ContentOutcome {
         // Check afresh immediately before the open: a visible row's cached
         // status may be an entire scroll old, and an open can start a download.
-        let hint = ReadHint::for_path(path);
+        // The same read gives the hit its date, size and hidden state.
+        let metadata = std::fs::symlink_metadata(path).ok();
+        let hint = ReadHint::from_metadata(path, metadata.as_ref());
         let decision = match gate {
             Some(gate) => gate.check(path, hint),
             None => hint.cheap_decision(),
@@ -839,6 +848,8 @@ impl ContentSearch {
             return ContentOutcome::Matches(0);
         }
         let reader = ContentReader { inner: file, control };
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let (modified, size, hidden) = hit_metadata(&name, metadata.as_ref());
         let mut sink = ContentSink { matcher: &self.matcher, path, modified, size, hidden, hits, control, matches: 0 };
         let _ = self.searcher.search_reader(&self.matcher, reader, &mut sink);
         ContentOutcome::Matches(sink.matches)
@@ -1008,7 +1019,7 @@ mod tests {
         let path = root.join("next.txt");
         write(&root, "next.txt", b"needle\n");
         let control = Control::new();
-        assert_eq!(content.search(&path, None, 7, false, &mut hits, &control, None), ContentOutcome::Matches(1));
+        assert_eq!(content.search(&path, &mut hits, &control, None), ContentOutcome::Matches(1));
         assert_eq!(hits[0].path, path);
         fs::remove_dir_all(root).expect("remove fixture");
     }
@@ -1464,6 +1475,46 @@ mod tests {
         assert!(hit.hidden, "UF_HIDDEN marks it hidden");
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn name_and_content_hits_carry_the_files_metadata() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let root = root("hit-metadata");
+        write(&root, "plain.txt", b"needle\n");
+        let path = root.join("plain.txt");
+        let c_path = CString::new(path.as_os_str().as_bytes()).expect("no NUL in a temp path");
+        // SAFETY: `c_path` is a valid NUL-terminated path under `root`.
+        let flagged = unsafe { libc::chflags(c_path.as_ptr(), libc::UF_HIDDEN) };
+        assert_eq!(flagged, 0, "chflags: {}", io::Error::last_os_error());
+        let modified = fs::metadata(&path).and_then(|meta| meta.modified()).expect("mtime");
+        for (names, contents) in [(Some("plain"), None), (None, Some("needle"))] {
+            let (hits, _) = run(&root, names, contents, false, false);
+            assert_eq!(hits.len(), 1, "{names:?} {contents:?}");
+            assert_eq!((hits[0].size, hits[0].modified, hits[0].hidden), (7, Some(modified), true));
+        }
+        // Predicate-only hits, with the date read late (kind) or before the filter (age).
+        let kind = Predicates { kind: Some(Kind::Text), ..Predicates::default() };
+        let age = Predicates { modified_within: Some(Duration::from_secs(86_400)), ..Predicates::default() };
+        for predicates in [kind, age] {
+            let query = Query {
+                names: None,
+                contents: None,
+                enter_hidden_folders: true,
+                include_hidden: true,
+                rules: rules(),
+                everything: false,
+                read_gate: None,
+                predicates,
+                tag_reader: None,
+            };
+            let mut hits = Vec::new();
+            search(&root, &query, |batch| hits.extend(batch), &Control::new());
+            assert_eq!(hits.len(), 1, "{:?}", query.predicates);
+            assert_eq!((hits[0].size, hits[0].modified, hits[0].hidden), (7, Some(modified), true));
+        }
+    }
+
     #[test]
     fn names_are_fuzzy_and_scored() {
         let root = dev_tree("names");
@@ -1683,7 +1734,7 @@ mod tests {
             // had already accepted it as a regular file.
             let pattern = ContentPattern::new("needle").unwrap();
             let mut content = ContentSearch::new(&pattern).unwrap();
-            assert_eq!(content.search(&pipe, None, 0, false, &mut hits, &control, None), ContentOutcome::Matches(0));
+            assert_eq!(content.search(&pipe, &mut hits, &control, None), ContentOutcome::Matches(0));
             let summary = search(&search_root, &query, |batch| hits.extend(batch), &control);
             let _ = tx.send((hits, summary));
         });

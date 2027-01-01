@@ -6,6 +6,10 @@ All notable changes to Crow are listed here. The format follows
 
 ## [Unreleased]
 
+### Changed
+- **Search is faster.** Searching names takes about half as long, because only results have
+  their details read. Searching contents reads less too, and uses up to 12 threads instead of 8.
+
 ### Fixed
 - Deleting every hard link to a file outside Crow removes the last one's row within about a
   second. macOS sends no event for that delete, so the row stayed until the folder was reloaded.
