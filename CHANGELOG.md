@@ -13,6 +13,10 @@ All notable changes to Crow are listed here. The format follows
 - **An audio player in the preview** of every format macOS can play: play and pause, a bar to click
   or drag, the time and the length. It never starts by itself and stops when the preview goes away.
 
+### Changed
+- **Search is faster.** Searching names takes about half as long, because only results have
+  their details read. Searching contents reads less too, and uses up to 12 threads instead of 8.
+
 ### Fixed
 - Deleting every hard link to a file outside Crow removes the last one's row within about a
   second. macOS sends no event for that delete, so the row stayed until the folder was reloaded.
