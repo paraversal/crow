@@ -1493,6 +1493,26 @@ mod tests {
             assert_eq!(hits.len(), 1, "{names:?} {contents:?}");
             assert_eq!((hits[0].size, hits[0].modified, hits[0].hidden), (7, Some(modified), true));
         }
+        // Predicate-only hits, with the date read late (kind) or before the filter (age).
+        let kind = Predicates { kind: Some(Kind::Text), ..Predicates::default() };
+        let age = Predicates { modified_within: Some(Duration::from_secs(86_400)), ..Predicates::default() };
+        for predicates in [kind, age] {
+            let query = Query {
+                names: None,
+                contents: None,
+                enter_hidden_folders: true,
+                include_hidden: true,
+                rules: rules(),
+                everything: false,
+                read_gate: None,
+                predicates,
+                tag_reader: None,
+            };
+            let mut hits = Vec::new();
+            search(&root, &query, |batch| hits.extend(batch), &Control::new());
+            assert_eq!(hits.len(), 1, "{:?}", query.predicates);
+            assert_eq!((hits[0].size, hits[0].modified, hits[0].hidden), (7, Some(modified), true));
+        }
     }
 
     #[test]
