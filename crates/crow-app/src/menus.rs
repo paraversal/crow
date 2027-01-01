@@ -58,6 +58,7 @@ fn command_item(
     show_preview: bool,
     sidebar_visible: bool,
     folder_sizes_visible: bool,
+    fit_preview_text: bool,
 ) -> MenuItem {
     let title = menu_title(command, slot, show_preview, sidebar_visible);
     let os_action = match command.id {
@@ -73,7 +74,7 @@ fn command_item(
         name: title.into(),
         action: command.action.boxed_clone(),
         os_action,
-        checked: false,
+        checked: fit_preview_text && command.id == CommandId::ToggleFitPreviewText,
         // The setting already measures every visible folder; the one-off command
         // would duplicate that work.
         disabled: folder_sizes_visible && command.id == CommandId::CalculateFolderSizes,
@@ -85,6 +86,7 @@ pub fn app_menus(
     show_preview: bool,
     sidebar_visible: bool,
     folder_sizes_visible: bool,
+    fit_preview_text: bool,
     plugin_commands: &[MenuPluginCommand],
 ) -> Vec<Menu> {
     let mut menus = Vec::with_capacity(MenuName::ALL.len());
@@ -119,7 +121,14 @@ pub fn app_menus(
             if section.is_some_and(|previous| previous != slot.section) {
                 items.push(MenuItem::separator());
             }
-            items.push(command_item(command, slot, show_preview, sidebar_visible, folder_sizes_visible));
+            items.push(command_item(
+                command,
+                slot,
+                show_preview,
+                sidebar_visible,
+                folder_sizes_visible,
+                fit_preview_text,
+            ));
             section = Some(slot.section);
         }
 
@@ -159,12 +168,13 @@ pub fn init(cx: &mut App) {
 /// Rebuild the menu bar; View ▸ Show/Hide Preview follows the setting, and
 /// View ▸ Calculate Folder Sizes is disabled while the setting measures on its own.
 pub fn refresh(cx: &mut App) {
-    let (show_preview, folder_sizes_visible) = {
+    let (show_preview, folder_sizes_visible, fit_preview_text) = {
         let settings = &cx.global::<Ui>().settings;
-        (settings.show_preview, settings.folder_sizes == crow_core::FolderSizesMode::Visible)
+        (settings.show_preview, settings.folder_sizes == crow_core::FolderSizesMode::Visible, settings.preview_fit_text)
     };
     let sidebar_visible = !cx.global::<Ui>().sidebar_hidden;
-    cx.set_menus(app_menus(show_preview, sidebar_visible, folder_sizes_visible, &plugin_menu_commands(cx)));
+    let plugins = plugin_menu_commands(cx);
+    cx.set_menus(app_menus(show_preview, sidebar_visible, folder_sizes_visible, fit_preview_text, &plugins));
 }
 
 #[cfg(test)]
@@ -213,7 +223,7 @@ mod tests {
             MenuPluginCommand { extension: id("a"), generation: 1, title: "Copy".into() },
             MenuPluginCommand { extension: id("c"), generation: 3, title: "Only".into() },
         ];
-        let menus = app_menus(false, true, false, &commands);
+        let menus = app_menus(false, true, false, true, &commands);
         let file = menus.iter().find(|menu| menu.name.as_ref() == "File").expect("File menu");
         let MenuItem::Submenu(plugins) = file
             .items
@@ -235,7 +245,7 @@ mod tests {
 
     #[test]
     fn every_menu_command_is_in_the_menus() {
-        let menus = app_menus(true, true, false, &[]);
+        let menus = app_menus(true, true, false, true, &[]);
         for command in COMMANDS {
             let Some(slot) = command.menu else { continue };
             let menu = menus.iter().find(|menu| menu.name.as_ref() == slot.menu.title()).expect("menu exists");
@@ -276,7 +286,7 @@ mod tests {
     #[test]
     fn preview_menu_names_the_action() {
         let view_items = |show_preview: bool| {
-            let menus = app_menus(show_preview, true, false, &[]);
+            let menus = app_menus(show_preview, true, false, true, &[]);
             let view = menus.iter().find(|menu| menu.name.as_ref() == "View").expect("View menu");
             titles(&view.items).into_iter().map(str::to_owned).collect::<Vec<_>>()
         };
@@ -287,7 +297,7 @@ mod tests {
     #[test]
     fn calculate_folder_sizes_is_disabled_when_the_setting_is_visible() {
         let disabled = |folder_sizes_visible: bool| {
-            let menus = app_menus(false, true, folder_sizes_visible, &[]);
+            let menus = app_menus(false, true, folder_sizes_visible, true, &[]);
             let view = menus.iter().find(|menu| menu.name.as_ref() == "View").expect("View menu");
             view.items.iter().find_map(|item| match item {
                 MenuItem::Action { name, disabled, .. } if name.as_ref() == "Calculate Folder Sizes" => Some(*disabled),
@@ -299,8 +309,23 @@ mod tests {
     }
 
     #[test]
+    fn fit_preview_text_is_checked_while_it_is_on() {
+        let checked = |fit: bool| {
+            let menus = app_menus(true, true, false, fit, &[]);
+            let items = menus.into_iter().flat_map(|menu| menu.items);
+            let checked = items.filter_map(|item| match item {
+                MenuItem::Action { name, checked: true, .. } => Some(name.to_string()),
+                _ => None,
+            });
+            checked.collect::<Vec<_>>()
+        };
+        assert_eq!(checked(true), ["Fit Preview Text to Width"]);
+        assert!(checked(false).is_empty());
+    }
+
+    #[test]
     fn menus_are_in_bar_order() {
-        let menus = app_menus(true, true, false, &[]);
+        let menus = app_menus(true, true, false, true, &[]);
         let names: Vec<&str> = menus.iter().map(|menu| menu.name.as_ref()).collect();
         assert_eq!(names, ["Crow", "File", "Edit", "View", "Go", "Window", "Help"]);
 
@@ -397,6 +422,8 @@ mod tests {
                 "—",
                 "Show Hidden Files",
                 "Hide Right Sidebar",
+                "Fit Preview Text to Width",
+                "Play/Pause Preview",
                 "Hide Left Sidebar",
                 "Show Info",
                 "Cycle Right Sidebar",

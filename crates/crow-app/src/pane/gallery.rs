@@ -108,6 +108,11 @@ enum SampleFailure {
 }
 
 impl Gallery {
+    /// The second of a compared pair, when it is audio or still being read.
+    pub fn second_audio(&self) -> Option<(PathBuf, Option<std::time::Duration>)> {
+        preview::shown_audio(self.second.path.clone()?, self.second.preview.as_ref())
+    }
+
     pub fn new() -> Self {
         Self {
             scroll: UniformListScrollHandle::new(),

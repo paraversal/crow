@@ -578,7 +578,7 @@ impl CrowWindow {
 
     pub(super) fn quick_look_path(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
         crate::pane::install_quick_look_keys(window, cx);
-        crate::effects::effects(cx).toggle_quick_look(path);
+        crate::audio::toggle_quick_look(path, cx);
     }
 
     /// ⌘R: show the item's current copy in Crow (its folder, or the Trash), selected.

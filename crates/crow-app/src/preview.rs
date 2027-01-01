@@ -7,19 +7,16 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use crow_core::{EntryHandle, Excerpt, Extensions, KnownSize, PluginPreview, PreviewContent, text_excerpt};
+use crow_core::{EntryHandle, Extensions, KnownSize, PluginPreview, PreviewContent, TextPreviewer, text_excerpt};
 use crow_fs::{CloudStatus, Entry, ReadDecision, ReadGate, ReadHint};
 use crow_plugin::ExcerptInput;
 use crow_theme::Theme;
 use futures::lock::Mutex;
-use gpui::{
-    Div, FontWeight, HighlightStyle, Image, ImageFormat, ObjectFit, RenderImage, Rgba, Role, StyledText, SvgRenderer,
-    div, img, prelude::*, px,
-};
+use gpui::{Div, FontWeight, Image, ImageFormat, ObjectFit, RenderImage, Role, SvgRenderer, div, img, prelude::*, px};
 
+use crate::code_view::{Code, CodeView, FIRST_COLORS, Pending, Place};
 use crate::icons::{Glyph, glyph};
-use crate::style::{cloud_icon, color, color_alpha, display_text, format_time, kind};
-use crate::syntax::{self, Language};
+use crate::style::{cloud_icon, color, display_text, format_time, kind};
 
 pub enum ImageSize {
     Pane,
@@ -44,8 +41,11 @@ pub struct Preview {
     pub content: Option<PreviewContent>,
     pub image: Option<Arc<RenderImage>>,
     pub tags: Vec<String>,
-    /// The lines around a content hit, when the search asked for one.
-    pub excerpt: Option<Excerpt>,
+    /// The text on screen: the whole file, the lines around a content hit when the
+    /// search asked for one, or a plugin's text.
+    pub code: Option<CodeView>,
+    /// The length of an audio file macOS can play; it gets the player.
+    pub audio: Option<Duration>,
     /// The cached cloud status when this preview was requested; `None` means the
     /// caller had no status yet (ordinary local previews do not need one).
     pub cloud: Option<CloudStatus>,
@@ -166,8 +166,11 @@ pub async fn plugin_preview(
                     return None;
                 }
                 let path = entry.path.clone();
-                // io-ok: inside `background_spawn`.
-                let tags = cx.background_spawn(async move { crow_macos::tags(&path) }).await;
+                let text = preview.text.clone();
+                let (tags, code) = cx
+                    // io-ok: inside `background_spawn`.
+                    .background_spawn(async move { (crow_macos::tags(&path), text.map(|text| Code::plain(&text))) })
+                    .await;
                 if cancelled.load(Ordering::Relaxed) {
                     return None;
                 }
@@ -176,7 +179,8 @@ pub async fn plugin_preview(
                     content: None,
                     image: None,
                     tags,
-                    excerpt: None,
+                    code: code.map(CodeView::new),
+                    audio: None,
                     cloud,
                     blocked: false,
                     plugin: Some(PluginPreviewView { provider: candidate.package, preview }),
@@ -288,12 +292,62 @@ pub async fn load_with_plugins(
         ImageSize::Gallery(worker) => Some(worker.lock_owned().await),
     };
     let svg = cx.update(|cx| cx.svg_renderer());
-    cx.background_spawn(async move {
-        let _worker = worker;
-        (!cancelled.load(Ordering::Relaxed))
-            .then(|| fetch_at(&entry, &extensions, line, gate.as_ref(), cloud, image_points, svg))
+    let (sender, receiver) = futures::channel::oneshot::channel();
+    // One task reads and highlights: a grammar's state can't change threads.
+    let colored_later = cx.background_spawn(async move {
+        let worker = worker;
+        if cancelled.load(Ordering::Relaxed) {
+            return false;
+        }
+        let (fetched, pending) = fetch_at(&entry, &extensions, line, gate.as_ref(), cloud, image_points, svg);
+        // Most files are coloured before they show. A large one shows first and its
+        // colours follow, unless the preview has moved on by then.
+        let pending = pending.and_then(|mut pending| {
+            (!pending.run(Some(FIRST_COLORS), || cancelled.load(Ordering::Relaxed))).then_some(pending)
+        });
+        drop(worker);
+        if sender.send(fetched).is_err() {
+            return false;
+        }
+        pending.is_some_and(Pending::finish)
+    });
+    let fetched = receiver.await.ok()?;
+    cx.spawn(async move |cx| {
+        if colored_later.await {
+            cx.update(|cx| cx.refresh_windows());
+        }
     })
-    .await
+    .detach();
+    Some(fetched.into_preview())
+}
+
+/// What the background task read. The scroll positions of a `Preview` belong to the main
+/// thread, so `into_preview` adds them there.
+struct Fetched {
+    path: PathBuf,
+    content: Option<PreviewContent>,
+    image: Option<Arc<RenderImage>>,
+    tags: Vec<String>,
+    code: Option<Arc<Code>>,
+    audio: Option<Duration>,
+    cloud: Option<CloudStatus>,
+    blocked: bool,
+}
+
+impl Fetched {
+    fn into_preview(self) -> Preview {
+        Preview {
+            path: self.path,
+            content: self.content,
+            image: self.image,
+            tags: self.tags,
+            code: self.code.map(CodeView::new),
+            audio: self.audio,
+            cloud: self.cloud,
+            blocked: self.blocked,
+            plugin: None,
+        }
+    }
 }
 
 /// `fetch`, plus the lines around a content hit when the text previewer read it.
@@ -306,7 +360,7 @@ fn fetch_at(
     cloud: Option<CloudStatus>,
     image_points: u32,
     svg: SvgRenderer,
-) -> Preview {
+) -> (Fetched, Option<Pending>) {
     let _span = tracing::debug_span!("preview load").entered();
     let decision = gate.check(&entry.path, ReadHint::for_path(&entry.path));
     let blocked = decision != ReadDecision::Readable;
@@ -319,16 +373,61 @@ fn fetch_at(
         (Some(PreviewContent::Text(_)), Some(line)) => text_excerpt(&entry.path, line, 5, 12, gate),
         _ => None,
     };
-    Preview {
+    let code = match (&content, &excerpt) {
+        (_, Some(excerpt)) => Some(Code::excerpt(&entry.path, excerpt)),
+        (Some(PreviewContent::Text(text)), None) => {
+            let cut = entry.size > text.len() as u64 && entry.size >= TextPreviewer::MAX_BYTES as u64;
+            Some(Code::file(&entry.path, text.clone(), cut))
+        }
+        _ => None,
+    };
+    let (code, pending) = code.unzip();
+    let fetched = Fetched {
         path: entry.path.clone(),
         content,
         image,
         // io-ok: `fetch_at` runs on the preview loader's background task.
         tags: crow_macos::tags(&entry.path),
-        excerpt,
+        code,
+        audio: audio_duration(entry, gate),
         cloud,
         blocked,
-        plugin: None,
+    };
+    (fetched, pending.flatten())
+}
+
+/// The length of `entry` when it is an audio file that macOS can play and that may be read.
+fn audio_duration(entry: &Entry, gate: &dyn ReadGate) -> Option<Duration> {
+    if entry.is_dir
+        || !crow_core::is_audio_name(&entry.name)
+        || gate.check(&entry.path, ReadHint::for_path(&entry.path)) != ReadDecision::Readable
+    {
+        return None;
+    }
+    // io-ok: `fetch_at` runs on the preview loader's background task.
+    crow_macos::audio_duration(&entry.path)
+}
+
+/// `path` with its length when its preview has a player, without one while the preview is
+/// still being read, or `None` when the preview has no player.
+pub fn shown_audio(path: PathBuf, preview: Option<&Preview>) -> Option<(PathBuf, Option<Duration>)> {
+    match preview {
+        None => Some((path, None)),
+        Some(preview) if preview.blocked => None,
+        Some(preview) => preview.audio.map(|duration| (path, Some(duration))),
+    }
+}
+
+/// The player below the picture. Its room is kept while an audio file's preview is still
+/// being read, so nothing moves when it arrives.
+fn player(entry: &Entry, preview: Option<&Preview>, place: Place) -> Option<gpui::AnyElement> {
+    match preview {
+        Some(preview) => {
+            let controls = crate::audio::Controls::new(preview.path.clone(), preview.audio?, place);
+            Some(controls.into_any_element())
+        }
+        None => (!entry.is_dir && crow_core::is_audio_name(&entry.name))
+            .then(|| div().flex_none().h(px(crate::audio::HEIGHT)).into_any_element()),
     }
 }
 
@@ -390,61 +489,28 @@ pub(crate) fn cloud_note(cloud: CloudStatus, theme: &Theme) -> Div {
     cloud_placeholder(Some(cloud), theme, None)
 }
 
-/// How many lines of a text file the preview draws: the box clips the rest, so
-/// a large file costs a page, not the whole file.
-const PREVIEW_TEXT_LINES: usize = 80;
-
-/// One numbered line, its tokens in the syntax roles. A search hit's line gets
-/// the accent wash; the excerpt's numbers start where the file's line does.
-fn code_line(index: usize, number: u64, text: &str, hit: Option<u64>, language: Language, theme: &Theme) -> Div {
-    let runs = syntax::spans(text, language).into_iter().map(|(range, kind)| {
-        let color: gpui::Hsla = color(theme.role(kind.role())).into();
-        (range, HighlightStyle { color: Some(color), ..Default::default() })
-    });
-    div()
-        .debug_selector(move || format!("preview-code-line-{index}"))
-        .flex()
-        .gap_1()
-        .when(hit == Some(number), |row| row.bg(color_alpha(theme.role("accent"), 0x1a)))
-        .child(
-            div()
-                .w(px(32.))
-                .flex_none()
-                .text_right()
-                .text_color(color(theme.role("fg-subtle")))
-                .child(format!("{number}")),
-        )
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .child(StyledText::new(text.to_owned()).with_highlights(runs)),
-        )
-}
-
-fn plugin_contents(plugin: &PluginPreviewView, theme: &Theme, tall: bool) -> gpui::AnyElement {
+fn plugin_contents(
+    plugin: &PluginPreviewView,
+    code: Option<&CodeView>,
+    theme: &Theme,
+    place: Place,
+) -> gpui::AnyElement {
     let border = color(theme.role("border"));
     let muted = color(theme.role("fg-muted"));
     let provider = div().text_size(px(11.)).text_color(muted).child(format!("{} preview", plugin.provider));
+    let tall = place == Place::Gallery;
     let height = (!tall).then(|| px(220.));
-    if let Some(text) = &plugin.preview.text {
-        let lines = text
-            .lines()
-            .take(PREVIEW_TEXT_LINES)
-            .enumerate()
-            .map(|(i, line)| code_line(i, i as u64 + 1, line, None, Language::Plain, theme));
+    if let Some(code) = code {
         return div()
             .flex()
             .flex_col()
             .gap_1()
             .when(tall, |block| block.size_full().min_h_0())
             .child(provider)
-            .child(code_box(theme, border, height).children(lines))
+            .child(code.render(place, theme, height))
             .into_any_element();
     }
-    let table = plugin.preview.table.as_ref().expect("preview has text or table");
+    let table = plugin.preview.table.as_deref().unwrap_or_default();
     let label = table.iter().flatten().cloned().collect::<Vec<_>>().join(", ");
     div()
         .id("preview-plugin-table")
@@ -473,24 +539,6 @@ fn plugin_contents(plugin: &PluginPreviewView, theme: &Theme, tall: bool) -> gpu
                 })),
         )
         .into_any_element()
-}
-
-fn code_box(theme: &Theme, border: Rgba, height: Option<gpui::Pixels>) -> gpui::Stateful<Div> {
-    div()
-        .id("preview-code")
-        .debug_selector(|| "preview-code".into())
-        .when_some(height, |box_, height| box_.h(height))
-        .when(height.is_none(), |box_| box_.flex_1().min_h_0())
-        .p_2()
-        .rounded_md()
-        .border_1()
-        .border_color(border)
-        .bg(color(theme.role("bg-inset")))
-        .overflow_hidden()
-        .font_family("Menlo")
-        .text_size(px(11.))
-        .flex()
-        .flex_col()
 }
 
 /// A packed glyph, or Finder's icon when the source is native, the pack has no
@@ -573,44 +621,33 @@ pub fn contents(
     let size_stale = size.is_some_and(|size| size.stale);
     let kind = kind(entry);
     let tags = preview.map(|p| p.tags.join(", ")).filter(|t| !t.is_empty());
-    let excerpt = preview.and_then(|p| p.excerpt.as_ref());
-    let language = Language::from_path(&entry.path);
-    let picture: gpui::AnyElement = if preview.is_some_and(|p| p.plugin.is_some()) {
-        plugin_contents(preview.and_then(|p| p.plugin.as_ref()).expect("checked"), theme, false)
+    let code = preview.and_then(|p| p.code.as_ref());
+    let picture: gpui::AnyElement = if let Some(plugin) = preview.and_then(|p| p.plugin.as_ref()) {
+        plugin_contents(plugin, code, theme, Place::Pane)
     } else if preview.is_some_and(|p| p.blocked) {
         cloud_placeholder(preview.and_then(|p| p.cloud).or(cloud), theme, Some(px(220.))).into_any_element()
     } else {
-        match (preview.and_then(|p| p.image.clone()), preview.and_then(|p| p.content.clone())) {
+        // The player comes out of the picture's height, so what is below stays put.
+        let player = player(entry, preview, Place::Pane);
+        let height = px(if player.is_some() { 220. - crate::audio::HEIGHT } else { 220. });
+        let picture = match (preview.and_then(|p| p.image.clone()), code) {
             (Some(image), _) => div()
-                .h(px(220.))
+                .h(height)
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(img(image).max_w_full().max_h(px(220.)))
+                .child(img(image).max_w_full().max_h(height))
                 .into_any_element(),
-            (None, Some(PreviewContent::Text(_))) if excerpt.is_some() => {
-                let excerpt = excerpt.expect("checked");
-                let lines = excerpt.text.lines().take(PREVIEW_TEXT_LINES).enumerate().map(|(i, line)| {
-                    code_line(i, excerpt.first_line + i as u64, line, Some(excerpt.hit), language, theme)
-                });
-                code_box(theme, border, Some(px(220.))).children(lines).into_any_element()
-            }
-            (None, Some(PreviewContent::Text(text))) => {
-                let lines = text
-                    .lines()
-                    .take(PREVIEW_TEXT_LINES)
-                    .enumerate()
-                    .map(|(i, line)| code_line(i, i as u64 + 1, line, None, language, theme));
-                code_box(theme, border, Some(px(220.))).children(lines).into_any_element()
-            }
+            (None, Some(code)) => code.render(Place::Pane, theme, Some(px(220.))).into_any_element(),
             _ => div()
-                .h(px(220.))
+                .h(height)
                 .flex()
                 .items_center()
                 .justify_center()
                 .child(entry_icon(resolver, entry, cloud, theme, 128.))
                 .into_any_element(),
-        }
+        };
+        div().flex().flex_col().child(picture).children(player).into_any_element()
     };
     let info_row = |label: &str, value: String| {
         div()
@@ -661,28 +698,23 @@ pub(crate) fn gallery_content(
     cloud: Option<CloudStatus>,
     resolver: &crate::icon_packs::Resolver,
 ) -> gpui::AnyElement {
-    let border = color(theme.role("border"));
+    let code = preview.and_then(|preview| preview.code.as_ref());
     if let Some(plugin) = preview.and_then(|preview| preview.plugin.as_ref()) {
-        return plugin_contents(plugin, theme, true);
+        return plugin_contents(plugin, code, theme, Place::Gallery);
     }
     if preview.is_some_and(|preview| preview.blocked) {
         return cloud_placeholder(preview.and_then(|preview| preview.cloud).or(cloud), theme, None).into_any_element();
     }
-    match (preview.and_then(|preview| preview.image.clone()), preview.and_then(|preview| preview.content.clone())) {
+    let picture = match (preview.and_then(|preview| preview.image.clone()), code) {
         (Some(image), _) => div()
             .size_full()
             .relative()
             .debug_selector(|| "gallery-image-frame".into())
             .child(img(image).absolute().inset_0().size_full().aspect_square().object_fit(ObjectFit::Contain))
             .into_any_element(),
-        (None, Some(PreviewContent::Text(text))) => {
-            let language = Language::from_path(&entry.path);
-            let lines = text
-                .lines()
-                .take(PREVIEW_TEXT_LINES)
-                .enumerate()
-                .map(|(i, line)| code_line(i, i as u64 + 1, line, None, language, theme));
-            code_box(theme, border, None).children(lines).into_any_element()
+        // A column, so the box can take the cell's height.
+        (None, Some(code)) => {
+            div().size_full().flex().flex_col().child(code.render(Place::Gallery, theme, None)).into_any_element()
         }
         _ => div()
             .size_full()
@@ -691,7 +723,14 @@ pub(crate) fn gallery_content(
             .justify_center()
             .child(entry_icon(resolver, entry, cloud, theme, 160.))
             .into_any_element(),
-    }
+    };
+    div()
+        .size_full()
+        .flex()
+        .flex_col()
+        .child(div().flex_1().min_h_0().w_full().child(picture))
+        .children(player(entry, preview, Place::Gallery))
+        .into_any_element()
 }
 
 /// A folder's summary in the preview column.
@@ -821,16 +860,20 @@ mod tests {
             Some(CloudStatus::NotDownloaded),
             256,
             SvgRenderer::new(Arc::new(())),
-        );
+        )
+        .0
+        .into_preview();
         assert!(blocked.blocked);
         assert!(blocked.content.is_none());
         assert!(blocked.image.is_none());
-        assert!(blocked.excerpt.is_none());
+        assert!(blocked.code.is_none());
         assert_eq!(blocked.cloud, Some(CloudStatus::NotDownloaded));
 
         let gate = CountReads(Default::default());
         let mut ready =
-            fetch_at(&entry, &ext, None, &gate, Some(CloudStatus::Downloaded), 256, SvgRenderer::new(Arc::new(())));
+            fetch_at(&entry, &ext, None, &gate, Some(CloudStatus::Downloaded), 256, SvgRenderer::new(Arc::new(())))
+                .0
+                .into_preview();
         assert!(!ready.blocked);
         assert!(matches!(ready.content, Some(PreviewContent::Text(_))), "a downloaded file previews");
         assert!(gate.0.load(std::sync::atomic::Ordering::Relaxed) >= 1, "the gate is consulted");
@@ -838,6 +881,16 @@ mod tests {
         assert!(ready.blocked, "eviction replaces an already loaded preview with the placeholder");
         assert!(ready.update_cloud(CloudStatus::Downloaded));
         assert!(!ready.update_cloud(CloudStatus::Downloaded), "one transition schedules only one retry");
+    }
+
+    #[test]
+    fn an_undownloaded_audio_file_is_not_opened() {
+        let mut song = entry("song.aiff", false, 1);
+        song.path = PathBuf::from("/System/Library/Sounds/Tink.aiff");
+        assert!(audio_duration(&song, &crow_fs::AllowAll).is_some(), "a file macOS can play has a length");
+        assert_eq!(audio_duration(&song, &Refuse), None);
+        song.name = "song.txt".into();
+        assert_eq!(audio_duration(&song, &crow_fs::AllowAll), None, "other files are not tried");
     }
 
     #[test]
@@ -871,7 +924,8 @@ mod tests {
             content: None,
             image: None,
             tags: vec![],
-            excerpt: None,
+            code: None,
+            audio: None,
             cloud: None,
             blocked: false,
             plugin: Some(PluginPreviewView {

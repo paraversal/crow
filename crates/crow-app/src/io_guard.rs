@@ -24,6 +24,7 @@ const PATTERNS: &[&str] = &[
     "crow_macos::tags(",
     "crow_macos::tags_checked(",
     "crow_macos::thumbnail_png(",
+    "crow_macos::audio_duration(",
     "crow_macos::cloud_status(",
     "crow_macos::cloud_status_batch(",
     "crow_macos::icon_png(",

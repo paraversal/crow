@@ -205,6 +205,7 @@ enum ControlId {
     SavedQueryList,
     NewSavedQuery,
     ShowPreview,
+    PreviewFitText,
     ViewPerFolder,
     PaletteRecent,
     Motion,
@@ -246,7 +247,7 @@ enum ControlId {
 impl ControlId {
     /// Every control, used to build focus handles. Reading order comes from
     /// `catalog::units`, so a category can be reordered without touching this.
-    const ALL: [ControlId; 64] = [
+    const ALL: [ControlId; 65] = [
         ControlId::Theme,
         ControlId::TranslucentSidebar,
         ControlId::IconStyle,
@@ -273,6 +274,7 @@ impl ControlId {
         ControlId::DefaultSort,
         ControlId::DefaultDirection,
         ControlId::DefaultFoldersFirst,
+        ControlId::PreviewFitText,
         ControlId::PreviewScope,
         ControlId::PreviewCurrentFolder,
         ControlId::PreviewChooseFolder,
@@ -342,6 +344,7 @@ impl ControlId {
             ControlId::SavedQueryList => "settings-saved-query-list",
             ControlId::NewSavedQuery => "settings-new-saved-query",
             ControlId::ShowPreview => "settings-show-preview",
+            ControlId::PreviewFitText => "settings-preview-fit-text",
             ControlId::ViewPerFolder => "settings-view-per-folder",
             ControlId::PaletteRecent => "settings-palette-recent",
             ControlId::TranslucentSidebar => "settings-translucent-sidebar",
@@ -412,6 +415,7 @@ impl ControlId {
             | ControlId::ExcludeNames
             | ControlId::SearchMatch
             | ControlId::ShowPreview
+            | ControlId::PreviewFitText
             | ControlId::ViewPerFolder
             | ControlId::PaletteRecent
             | ControlId::TranslucentSidebar
@@ -460,6 +464,7 @@ impl ControlId {
             ControlId::SavedQueryList => "Saved queries",
             ControlId::NewSavedQuery => "New Saved Query…",
             ControlId::ShowPreview => "Open the right sidebar in list and column view",
+            ControlId::PreviewFitText => "Fit text to the preview's width",
             ControlId::ViewPerFolder => "Remember each folder's view",
             ControlId::PaletteRecent => "Recent commands in ⌘K",
             ControlId::TranslucentSidebar => "Translucent sidebar",
@@ -533,6 +538,7 @@ impl ControlId {
             | ControlId::ExcludeSystem
             | ControlId::ExcludeBackup
             | ControlId::ShowPreview
+            | ControlId::PreviewFitText
             | ControlId::ViewPerFolder
             | ControlId::PaletteRecent
             | ControlId::TranslucentSidebar
@@ -1718,6 +1724,7 @@ impl SettingsWindow {
             ControlId::ShowHidden
             | ControlId::SearchHidden
             | ControlId::ShowPreview
+            | ControlId::PreviewFitText
             | ControlId::ViewPerFolder
             | ControlId::PaletteRecent
             | ControlId::TranslucentSidebar
@@ -2120,6 +2127,7 @@ impl SettingsWindow {
             ControlId::ShowHidden => SettingChange::ShowHiddenFiles(!settings.show_hidden_files),
             ControlId::SearchHidden => SettingChange::SearchIncludesHidden(!settings.search_includes_hidden),
             ControlId::ShowPreview => SettingChange::ShowPreview(!settings.show_preview),
+            ControlId::PreviewFitText => SettingChange::PreviewFitText(!settings.preview_fit_text),
             ControlId::ViewPerFolder => SettingChange::ViewPerFolder(!settings.view_per_folder),
             ControlId::PaletteRecent => SettingChange::PaletteRecentCommands(!settings.palette_recent_commands),
             ControlId::TranslucentSidebar => SettingChange::TranslucentSidebar(!settings.translucent_sidebar),
@@ -2691,6 +2699,7 @@ impl SettingsWindow {
                     Some(cx.global::<Ui>().exclude.set(crow_core::SetName::BackupExcluded).enabled)
                 }
                 ControlId::ShowPreview => Some(settings.show_preview),
+                ControlId::PreviewFitText => Some(settings.preview_fit_text),
                 ControlId::ViewPerFolder => Some(settings.view_per_folder),
                 ControlId::PaletteRecent => Some(settings.palette_recent_commands),
                 ControlId::TranslucentSidebar => Some(settings.translucent_sidebar),
@@ -2976,6 +2985,8 @@ impl Render for SettingsWindow {
             None,
         );
         let show_preview = switch_row(self, ControlId::ShowPreview, settings.show_preview, window, &theme, cx);
+        let preview_fit_text =
+            switch_row(self, ControlId::PreviewFitText, settings.preview_fit_text, window, &theme, cx);
         let view_per_folder = switch_row(self, ControlId::ViewPerFolder, settings.view_per_folder, window, &theme, cx);
         let translucent =
             switch_row(self, ControlId::TranslucentSidebar, settings.translucent_sidebar, window, &theme, cx);
@@ -3209,6 +3220,7 @@ impl Render for SettingsWindow {
         rows.insert(ControlId::DefaultSort, sort_row.into_any_element());
         rows.insert(ControlId::DefaultFoldersFirst, folders_first_row.into_any_element());
         rows.insert(ControlId::ShowPreview, show_preview.into_any_element());
+        rows.insert(ControlId::PreviewFitText, preview_fit_text.into_any_element());
         rows.insert(ControlId::ViewPerFolder, view_per_folder.into_any_element());
         rows.insert(ControlId::SearchHidden, search_hidden.into_any_element());
         rows.insert(ControlId::ExcludeDev, exclude_dev.into_any_element());

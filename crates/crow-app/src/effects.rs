@@ -12,10 +12,10 @@ use std::process::{Command, ExitStatus};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::thread::JoinHandle;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use crow_macos::{
-    ComboDrag, ContextMenuEntry, MountError, OpenWithApp, OpenWithApps, QuickLookKey, Sound, SpotlightHit,
+    AudioStatus, ComboDrag, ContextMenuEntry, MountError, OpenWithApp, OpenWithApps, QuickLookKey, Sound, SpotlightHit,
 };
 use gpui::{App, Bounds, Global, Pixels, Window};
 
@@ -72,6 +72,11 @@ pub trait Effects: Send + Sync {
     fn stop_sound(&self, sound: &Sound);
     fn set_sound_volume(&self, sound: &Sound, volume: f32);
     fn beep(&self);
+
+    /// Play the previewed audio file from `from` on. Returns at once; `audio_status` tells how it goes.
+    fn play_audio(&self, path: &Path, from: Duration);
+    fn stop_audio(&self);
+    fn audio_status(&self) -> AudioStatus;
 
     /// Show a native context menu; `done` receives the chosen slot, or none.
     /// False when no menu opened (not on the main thread, or no window).
@@ -276,6 +281,18 @@ impl Effects for SystemEffects {
         crow_macos::beep();
     }
 
+    fn play_audio(&self, path: &Path, from: Duration) {
+        crow_macos::play_audio(path, from);
+    }
+
+    fn stop_audio(&self) {
+        crow_macos::stop_audio();
+    }
+
+    fn audio_status(&self) -> AudioStatus {
+        crow_macos::audio_status()
+    }
+
     fn show_context_menu(
         &self,
         window: &mut Window,
@@ -449,6 +466,8 @@ pub enum Call {
     StopSound(Sound),
     SetSoundVolume(Sound, f32),
     Beep,
+    PlayAudio(PathBuf, Duration),
+    StopAudio,
     ContextMenu(Vec<ContextMenuEntry>),
     AboutPanel,
     AppIcon(usize),
@@ -482,6 +501,8 @@ struct Script {
     write_change_count: Option<isize>,
     open_error: Option<String>,
     begin_drag: bool,
+    /// How the recorded audio is going; nothing plays, so tests move it along.
+    audio: AudioStatus,
     /// Makes every native drop look like one that arrived with the button still down.
     premature_drop: bool,
     /// Makes the scripted eject find the disk busy, held by these.
@@ -602,6 +623,11 @@ impl RecordingEffects {
     /// Whether a native drag should claim the drag (false lets GPUI's own run).
     pub fn set_begin_drag(&self, enabled: bool) {
         self.script.lock().expect("the effect script is not poisoned").begin_drag = enabled;
+    }
+
+    /// How far the audio a test "plays" is.
+    pub fn set_audio_status(&self, status: AudioStatus) {
+        self.script.lock().expect("the effect script is not poisoned").audio = status;
     }
 
     /// Whether native drops arrive while the button is still down.
@@ -784,6 +810,20 @@ impl Effects for RecordingEffects {
 
     fn beep(&self) {
         self.record(Call::Beep);
+    }
+
+    fn play_audio(&self, path: &Path, from: Duration) {
+        self.record(Call::PlayAudio(path.to_path_buf(), from));
+        self.set_audio_status(AudioStatus::Playing(from));
+    }
+
+    fn stop_audio(&self) {
+        self.record(Call::StopAudio);
+        self.set_audio_status(AudioStatus::Stopped);
+    }
+
+    fn audio_status(&self) -> AudioStatus {
+        self.script.lock().expect("the effect script is not poisoned").audio
     }
 
     fn show_context_menu(
