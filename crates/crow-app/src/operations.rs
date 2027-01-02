@@ -460,6 +460,10 @@ pub struct Operations {
     /// does not watch the disk) may legitimately show hits that have since changed.
     #[cfg(any(test, feature = "fuzz"))]
     pub disk_churn: bool,
+    /// Fuzz runs only: how often a step has deleted or replaced a folder. A search that
+    /// started before the latest one may still show the old hits.
+    #[cfg(any(test, feature = "fuzz"))]
+    pub disk_changes: u64,
     #[cfg(any(test, feature = "fuzz"))]
     pub refused: Vec<PathBuf>,
     /// Tests hold planning so a queue can be inspected deterministically.
@@ -637,6 +641,8 @@ pub fn init(cx: &mut App, trash: Arc<dyn Trash>) {
         jail: None,
         #[cfg(any(test, feature = "fuzz"))]
         disk_churn: false,
+        #[cfg(any(test, feature = "fuzz"))]
+        disk_changes: 0,
         #[cfg(any(test, feature = "fuzz"))]
         refused: Vec::new(),
         #[cfg(test)]

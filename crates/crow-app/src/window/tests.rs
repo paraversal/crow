@@ -384,6 +384,26 @@ fn search_oracle_checks_hits_against_the_disk(cx: &mut TestAppContext) {
     assert!(found.iter().any(|v| v.detail.contains("notes-three.txt") && v.detail.contains("omit")), "{found:?}");
 }
 
+/// Fuzz seed 1798719453440011000: the Cmd-F overlay does not watch the disk, so hits
+/// from before a folder was replaced are stale, not ghosts. A new scan is checked again.
+#[gpui::test]
+fn search_oracle_allows_old_hits_after_a_folder_is_replaced(cx: &mut TestAppContext) {
+    let root = fixture("search-oracle-replaced");
+    let (view, mut cx) = open(cx, &root);
+    cx.simulate_keystrokes("cmd-f");
+    cx.simulate_input("notes");
+    wait_for_search(&view, &mut cx);
+    let search = view.read_with(&cx, |w, _| w.search.clone()).expect("search opens");
+    let check = |cx: &mut VisualTestContext| search.read_with(cx, |search, cx| search.disk_violations(cx, true));
+    let replaced = crate::fuzz::Step::ReplaceShownFolder;
+    apply_step(&view, &replaced, &root, &mut cx).expect("replace the folder");
+    assert!(check(&mut cx).is_empty(), "{:?}", check(&mut cx));
+    search.update(&mut cx, |search, cx| search.refresh_now(cx));
+    wait_for_search(&view, &mut cx);
+    std::fs::write(root.join("notes-late.txt"), "x").expect("new match");
+    assert!(check(&mut cx).iter().any(|v| v.detail.contains("notes-late.txt")), "a new scan is checked");
+}
+
 #[gpui::test]
 fn back_closes_search_like_escape(cx: &mut TestAppContext) {
     let root = fixture("search-back");
@@ -17149,6 +17169,7 @@ fn apply_step(
             let dir = view.read_with(cx, |window, cx| window.pane().read(cx).current_dir(cx));
             if dir.starts_with(tree) {
                 let _ = std::fs::remove_dir_all(&dir);
+                cx.update(|_, cx| cx.global_mut::<crate::operations::Operations>().disk_changes += 1);
             }
         }
         Step::ReplaceShownFolder => {
@@ -17159,6 +17180,7 @@ fn apply_step(
                 for i in 0..3 {
                     let _ = std::fs::write(dir.join(format!("replaced-{i}.txt")), "replaced\n");
                 }
+                cx.update(|_, cx| cx.global_mut::<crate::operations::Operations>().disk_changes += 1);
             }
         }
     }));
@@ -19587,6 +19609,27 @@ fn saved_query_updates_externally_and_removal_shows_unavailable(cx: &mut TestApp
         pane(&view, &cx).read_with(&cx, |pane, cx| pane.saved_unavailable(cx)).is_some(),
         "a removed id shows an unavailable destination"
     );
+}
+
+#[gpui::test]
+fn a_removed_saved_search_placeholder_has_a_role_and_a_label(cx: &mut TestAppContext) {
+    let root = fixture("saved-query-removed-a11y");
+    let (view, mut cx) = open(cx, &root);
+    write_config(&view, &mut cx, "sidebar.toml", &saved_sidebar_toml(&root));
+    write_config(
+        &view,
+        &mut cx,
+        "saved-queries.toml",
+        &saved_queries_toml(&[("pdfs", "PDFs", &root.display().to_string(), Some("pdf"))]),
+    );
+    cx.simulate_keystrokes("tab down down enter");
+    wait_for_pane_search(&view, &mut cx);
+    write_config(&view, &mut cx, "saved-queries.toml", "# none\n");
+    settle(&view, &mut cx);
+
+    assert!(cx.debug_bounds("saved-query-unavailable").is_some(), "the placeholder is on screen");
+    let violations = cx.update(|window, _| crate::fuzz::a11y_violations(window, "a11y"));
+    assert!(violations.is_empty(), "{violations:?}");
 }
 
 #[gpui::test]
