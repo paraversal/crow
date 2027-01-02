@@ -4,18 +4,22 @@
 //! symlinks are not followed, other volumes are not crossed, and a package's
 //! contents count toward its parent's bytes while the package itself is one item.
 
-use std::collections::HashSet;
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use serde::{Deserialize, Serialize};
 
 mod cache;
+mod index;
+mod walk;
 pub use cache::{Cache, CachedSize, MAX_ENTRIES};
+pub use index::Index;
 
 /// What a walk found. `items` counts every entry below the root (files, symlinks
 /// and folders; a package counts once, not its contents); `folders` is the subset
 /// that are directories. `unreadable` counts folders that could not be listed.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Measured {
     pub bytes: u64,
     pub items: u64,
@@ -50,215 +54,37 @@ impl Cancel {
 /// be read; a subfolder that cannot be read is counted in `unreadable` and the
 /// rest of the tree is measured.
 pub fn measure(root: &Path, cancel: &Cancel) -> Option<Measured> {
-    measure_with(root, cancel, &mut |_| {})
+    walk::Walk::new(cancel).run(root)
 }
 
-fn measure_with(root: &Path, cancel: &Cancel, on_dir: &mut dyn FnMut(&Path)) -> Option<Measured> {
-    if cancel.is_cancelled() {
-        return None;
-    }
-    let meta = std::fs::symlink_metadata(root).ok()?;
-    if !meta.is_dir() {
-        return None;
-    }
-    let root_dev = device(&meta);
-    let mut walk = Walk::default();
-    let done = imp::walk_dir(root, root_dev, true, true, cancel, &mut walk, on_dir);
-    done.then_some(walk.measured)
+/// `measure` that takes the subfolders `index` already knows from it, and keeps there
+/// what it measures: only the folders that changed since are read again. The result is
+/// what `measure` would return. The caller reports every change to `index`.
+pub fn measure_indexed(root: &Path, cancel: &Cancel, index: &Mutex<Index>) -> Option<Measured> {
+    let Some(root) = index::tracked(root) else { return measure(root, cancel) };
+    walk::Walk::new(cancel).indexed(index).run(&root)
 }
 
-#[derive(Default)]
-struct Walk {
-    measured: Measured,
-    /// `(device, file id)` of every hard link already counted.
-    seen: HashSet<(u64, u64)>,
+/// The size `index` holds for `root`, if nothing below it changed: one `stat`, no walk.
+pub fn known(root: &Path, index: &Mutex<Index>) -> Option<Measured> {
+    let root = index::tracked(root)?;
+    let stamp = walk::Stamp::of(&std::fs::symlink_metadata(&root).ok()?);
+    let index = index.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    index.peek(root.to_str()?, stamp)
 }
 
-impl Walk {
-    fn file(&mut self, dev: u64, fileid: u64, nlink: u32, size: u64, count: bool) {
-        if count {
-            self.measured.items += 1;
-        }
-        if nlink > 1 && !self.seen.insert((dev, fileid)) {
-            self.measured.hardlinks += 1;
-            return;
-        }
-        self.measured.bytes += size;
-    }
-
-    fn symlink(&mut self, size: u64, count: bool) {
-        if count {
-            self.measured.items += 1;
-        }
-        self.measured.bytes += size;
-    }
-
-    fn dir(&mut self, count: bool) {
-        if count {
-            self.measured.folders += 1;
-            self.measured.items += 1;
-        }
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn device(meta: &std::fs::Metadata) -> u64 {
-    use std::os::unix::fs::MetadataExt;
-    meta.dev()
-}
-
-#[cfg(not(target_os = "macos"))]
-fn device(_: &std::fs::Metadata) -> u64 {
-    0
-}
-
-/// What one directory contributes: the subfolders still to visit with whether
-/// their contents count, or `None` to stop the whole walk.
-type Visit = Option<Vec<(std::path::PathBuf, bool)>>;
-
-/// Walk the tree under `dir` with a worklist on the heap, so a tree thousands of
-/// levels deep cannot overflow the worker's stack. Folders are visited in the
-/// same preorder a recursive walk would use. `false`: cancelled or unreadable root.
-fn walk_tree(
-    dir: &Path,
-    count: bool,
-    cancel: &Cancel,
-    on_dir: &mut dyn FnMut(&Path),
-    mut visit: impl FnMut(&Path, bool, bool) -> Visit,
-) -> bool {
-    let mut pending = vec![(dir.to_path_buf(), count, true)];
-    while let Some((dir, count, root)) = pending.pop() {
-        on_dir(&dir);
-        if cancel.is_cancelled() {
-            return false;
-        }
-        let Some(subdirs) = visit(&dir, count, root) else { return false };
-        pending.extend(subdirs.into_iter().rev().map(|(sub, count)| (sub, count, false)));
-    }
-    true
-}
-
-#[cfg(target_os = "macos")]
-mod imp {
-    use super::{Cancel, Visit, Walk, walk_tree};
-    use crate::listing::{is_unsupported, list_raw};
-    use crate::packages::Package;
-    use std::path::{Path, PathBuf};
-
-    pub(super) fn walk_dir(
-        dir: &Path,
-        root_dev: u64,
-        count: bool,
-        root: bool,
-        cancel: &Cancel,
-        walk: &mut Walk,
-        on_dir: &mut dyn FnMut(&Path),
-    ) -> bool {
-        debug_assert!(root, "a walk starts at its root");
-        walk_tree(dir, count, cancel, on_dir, |dir, count, root| visit(dir, root_dev, count, root, cancel, walk))
-    }
-
-    /// One folder. Volumes without `getattrlistbulk` (SMB, NFS, FUSE) are read
-    /// the portable way instead of counting every folder on them unreadable.
-    fn visit(dir: &Path, root_dev: u64, count: bool, root: bool, cancel: &Cancel, walk: &mut Walk) -> Visit {
-        let mut subdirs: Vec<(PathBuf, bool)> = Vec::new();
-        let mut stopped = false;
-        let result = list_raw(dir, false, &mut |batch| {
-            for entry in batch {
-                if cancel.is_cancelled() {
-                    stopped = true;
-                    return false;
-                }
-                if entry.dev != root_dev {
-                    continue;
-                }
-                if entry.is_symlink() {
-                    walk.symlink(entry.size, count);
-                } else if entry.is_dir() {
-                    let path = entry.path();
-                    let package = Package::resolve(&path, entry.finder_flags) != Package::Ordinary;
-                    walk.dir(count);
-                    subdirs.push((path, count && !package));
-                } else {
-                    walk.file(entry.dev, entry.fileid, entry.nlink, entry.size, count);
-                }
-            }
-            true
-        });
-        match result {
-            Err(e) if is_unsupported(&e) && !stopped && subdirs.is_empty() => {
-                super::portable::visit(dir, root_dev, count, root, cancel, walk)
-            }
-            // A subfolder that cannot be listed is partial, not fatal; the root
-            // itself has nothing to measure.
-            Err(_) => {
-                walk.measured.unreadable += 1;
-                (!root).then(Vec::new)
-            }
-            Ok(()) if stopped => None,
-            Ok(()) => Some(subdirs),
-        }
-    }
-}
-
-mod portable {
-    use super::{Cancel, Visit, Walk};
-    use crate::listing::read_package_path;
-    use std::os::unix::fs::MetadataExt;
-    use std::path::{Path, PathBuf};
-
-    #[cfg(test)]
-    pub(super) fn walk_dir(
-        dir: &Path,
-        root_dev: u64,
-        count: bool,
-        root: bool,
-        cancel: &Cancel,
-        walk: &mut Walk,
-        on_dir: &mut dyn FnMut(&Path),
-    ) -> bool {
-        debug_assert!(root, "a walk starts at its root");
-        super::walk_tree(dir, count, cancel, on_dir, |dir, count, root| visit(dir, root_dev, count, root, cancel, walk))
-    }
-
-    pub(super) fn visit(dir: &Path, root_dev: u64, count: bool, root: bool, cancel: &Cancel, walk: &mut Walk) -> Visit {
-        let Ok(read) = std::fs::read_dir(dir) else {
-            walk.measured.unreadable += 1;
-            return (!root).then(Vec::new);
-        };
-        let mut subdirs: Vec<(PathBuf, bool)> = Vec::new();
-        for entry in read {
-            if cancel.is_cancelled() {
-                return None;
-            }
-            let Ok(entry) = entry else {
-                walk.measured.unreadable += 1;
-                continue;
-            };
-            let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
-                walk.measured.unreadable += 1;
-                continue;
-            };
-            if meta.dev() != root_dev {
-                continue;
-            }
-            let kind = meta.file_type();
-            if kind.is_symlink() {
-                walk.symlink(meta.len(), count);
-            } else if kind.is_dir() {
-                let package = read_package_path(&entry.path());
-                walk.dir(count);
-                subdirs.push((entry.path(), count && !package));
-            } else {
-                walk.file(meta.dev(), meta.ino(), meta.nlink() as u32, meta.len(), count);
-            }
-        }
-        Some(subdirs)
+/// Run the current thread in the background class: walks give way to the apps in use.
+pub fn set_low_qos() {
+    #[cfg(target_os = "macos")]
+    // SAFETY: sets the current thread's QoS class; no pointers.
+    unsafe {
+        libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_UTILITY, 0);
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::walk::Walk;
     use super::*;
 
     fn temp_dir(name: &str) -> crate::test_support::CleanTree {
@@ -361,14 +187,16 @@ mod tests {
         write(&root.join("stop-here/b"), 1);
         write(&root.join("z"), 1);
         let cancel = Cancel::new();
-        let mut saw_stop = false;
-        let result = measure_with(&root, &cancel, &mut |dir| {
-            if dir.ends_with("stop-here") {
-                saw_stop = true;
-                cancel.cancel();
-            }
-        });
-        assert!(saw_stop, "the hook sees every folder");
+        let saw_stop = AtomicBool::new(false);
+        let result = Walk::new(&cancel)
+            .on_dir(&|dir| {
+                if dir.ends_with("stop-here") {
+                    saw_stop.store(true, Ordering::Relaxed);
+                    cancel.cancel();
+                }
+            })
+            .run(&root);
+        assert!(saw_stop.into_inner(), "the hook sees every folder");
         assert_eq!(result, None);
     }
 
@@ -388,9 +216,7 @@ mod tests {
         std::fs::create_dir(root.join("sub")).unwrap();
         write(&root.join("sub/b"), 20);
         let cancel = Cancel::new();
-        let mut walk = Walk::default();
-        assert!(portable::walk_dir(&root, u64::MAX, true, true, &cancel, &mut walk, &mut |_| {}));
-        assert_eq!(walk.measured, Measured::default());
+        assert_eq!(Walk::new(&cancel).portable().device(u64::MAX).run(&root), Some(Measured::default()));
     }
 
     #[cfg(target_os = "macos")]
@@ -403,10 +229,7 @@ mod tests {
         std::os::unix::fs::symlink("sub", root.join("sym")).unwrap();
         let cancel = Cancel::new();
         let bulk = measure(&root, &cancel).expect("bulk");
-        let mut walk = Walk::default();
-        let dev = device(&std::fs::metadata(&root).unwrap());
-        assert!(portable::walk_dir(&root, dev, true, true, &cancel, &mut walk, &mut |_| {}));
-        assert_eq!(bulk, walk.measured);
+        assert_eq!(Walk::new(&cancel).portable().run(&root), Some(bulk));
     }
 
     #[cfg(target_os = "macos")]
@@ -415,8 +238,6 @@ mod tests {
         let root = temp_dir("bulk-boundary");
         write(&root.join("a"), 10);
         let cancel = Cancel::new();
-        let mut walk = Walk::default();
-        assert!(imp::walk_dir(&root, u64::MAX, true, true, &cancel, &mut walk, &mut |_| {}));
-        assert_eq!(walk.measured, Measured::default());
+        assert_eq!(Walk::new(&cancel).device(u64::MAX).run(&root), Some(Measured::default()));
     }
 }

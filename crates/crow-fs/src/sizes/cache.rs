@@ -65,13 +65,7 @@ impl Cache {
 
     /// Write `path` atomically (temp file, then rename), creating its folder.
     pub fn save(&self, path: &Path) -> io::Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let text = serde_json::to_string(self).map_err(io::Error::other)?;
-        let temp = path.with_extension(format!("tmp-{}", std::process::id()));
-        std::fs::write(&temp, text)?;
-        std::fs::rename(&temp, path)
+        write_json(self, path)
     }
 
     pub fn get(&self, path: &Path) -> Option<&CachedSize> {
@@ -249,6 +243,17 @@ impl Cache {
         // one would reset the cache again on every launch.
         self.volume_uuid = None;
     }
+}
+
+/// Write `value` to `path` atomically (temp file, then rename), creating its folder.
+pub(super) fn write_json(value: &impl Serialize, path: &Path) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let text = serde_json::to_vec(value).map_err(io::Error::other)?;
+    let temp = path.with_extension(format!("tmp-{}", std::process::id()));
+    std::fs::write(&temp, text)?;
+    std::fs::rename(&temp, path)
 }
 
 #[cfg(unix)]

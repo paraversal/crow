@@ -1,5 +1,6 @@
 //! Lazy folder sizes: the visible-row scheduler, two low-QoS workers, the disk
-//! cache and the FSEvents history that keeps it honest.
+//! cache and the FSEvents history that keeps it honest. The cache holds what the
+//! rows show; the index beside it lets a walk read only the folders that changed.
 //!
 //! Panes report the folder rows their `uniform_list` shows; the scheduler keeps
 //! the union of every pane's ranges, cancels rows that scrolled away and asks for
@@ -9,13 +10,14 @@
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crow_core::{FolderSizesMode, KnownSize};
-use crow_fs::sizes::{Cache, Cancel, MAX_ENTRIES, Measured};
-use crow_macos::{Event, FsEvents};
+use crow_fs::sizes::{Cache, Cancel, Index, MAX_ENTRIES, Measured};
+use crow_macos::{Batch, DiskEvents, Event};
 use futures::StreamExt;
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use gpui::{App, AppContext as _, Context, Entity, Global};
@@ -30,6 +32,9 @@ pub const SAVE_DEBOUNCE: Duration = Duration::from_secs(10);
 /// must not postpone the write forever: save at least this often. The whole file is
 /// rewritten each time, so often adds up to gigabytes a day. Quitting saves too.
 pub const SAVE_MAX_DELAY: Duration = Duration::from_secs(300);
+/// The index is several times bigger and only saves work after a launch, so it is
+/// written this often at most (and when quitting).
+const SAVE_INDEX_EVERY: Duration = Duration::from_secs(1800);
 /// Queued FSEvents batches are merged into one pass of at most about this many events...
 const MERGE_LIMIT: usize = 4096;
 /// ...and the window gets this long to draw and take input before the next pass.
@@ -88,13 +93,48 @@ pub fn visible_size(path: &Path, cx: &gpui::App) -> Option<SizeView> {
 
 pub(crate) trait Sizer: Send + Sync {
     fn measure(&self, path: &Path, cancel: &Cancel) -> Option<Measured>;
+
+    /// Whether `measure` has the answer without a walk.
+    fn known(&self, _path: &Path) -> bool {
+        false
+    }
 }
 
-struct RealSizer;
+/// The index, and whether the disk is being watched: without the events it goes out of
+/// date unnoticed, so it must not answer.
+#[derive(Default)]
+struct Tracked {
+    index: Mutex<Index>,
+    watching: AtomicBool,
+}
+
+impl Tracked {
+    /// From the FSEvents queue, before the batch goes to the main thread.
+    fn apply(&self, batch: &Batch) {
+        let mut index = self.index.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if batch.events.iter().any(|event| event.flags.dropped()) {
+            index.clear();
+        }
+        let changes: Vec<(PathBuf, bool)> =
+            batch.events.iter().map(|event| (event.path.clone(), event.flags.must_scan_subdirs())).collect();
+        index.apply(&changes);
+        index.set_last_event_id(batch.resume);
+    }
+}
+
+struct RealSizer(Arc<Tracked>);
 
 impl Sizer for RealSizer {
     fn measure(&self, path: &Path, cancel: &Cancel) -> Option<Measured> {
-        crow_fs::sizes::measure(path, cancel)
+        if self.0.watching.load(Ordering::Relaxed) {
+            crow_fs::sizes::measure_indexed(path, cancel, &self.0.index)
+        } else {
+            crow_fs::sizes::measure(path, cancel)
+        }
+    }
+
+    fn known(&self, path: &Path) -> bool {
+        self.0.watching.load(Ordering::Relaxed) && crow_fs::sizes::known(path, &self.0.index).is_some()
     }
 }
 
@@ -402,9 +442,12 @@ pub struct FolderSizes {
     workers: Option<[Sender<Request>; WORKERS]>,
     next_worker: usize,
     results: Option<UnboundedReceiver<Outcome>>,
-    events: Option<UnboundedReceiver<Vec<Event>>>,
-    events_tx: Option<UnboundedSender<Vec<Event>>>,
-    fsevents: Option<FsEvents>,
+    events: Option<UnboundedReceiver<Batch>>,
+    events_tx: Option<UnboundedSender<Batch>>,
+    fsevents: Option<DiskEvents>,
+    tracked: Arc<Tracked>,
+    /// The newest event when the service started: a first watch covers every walk.
+    first_event: u64,
     save: Option<Sender<()>>,
     cache_path: PathBuf,
     watcher: bool,
@@ -443,8 +486,9 @@ pub fn init_at(cx: &mut App, cache_dir: PathBuf, watcher: bool) {
     let (events_tx, events_rx) = unbounded();
     let (save_tx, save_rx) = channel();
     let busy = system_busy();
-    let workers = spawn_workers(cache.clone(), results_tx, Arc::new(RealSizer), busy.clone());
-    spawn_saver(cache.clone(), cache_dir.join("folder-sizes.json"), save_rx);
+    let tracked = Arc::new(Tracked::default());
+    let workers = spawn_workers(cache.clone(), results_tx, Arc::new(RealSizer(tracked.clone())), busy.clone());
+    spawn_saver(cache.clone(), tracked.clone(), cache_dir.join("folder-sizes.json"), save_rx);
     let entity = cx.new(|_| FolderSizes {
         scheduler: Scheduler::default(),
         cache,
@@ -454,6 +498,8 @@ pub fn init_at(cx: &mut App, cache_dir: PathBuf, watcher: bool) {
         events: Some(events_rx),
         events_tx: Some(events_tx),
         fsevents: None,
+        tracked,
+        first_event: crow_macos::current_event_id(),
         save: Some(save_tx),
         cache_path: cache_dir.join("folder-sizes.json"),
         watcher,
@@ -474,8 +520,11 @@ pub fn init_at(cx: &mut App, cache_dir: PathBuf, watcher: bool) {
     let quitting = entity.clone();
     cx.on_app_quit(move |cx| {
         let service = quitting.read(cx);
-        let (cache, path) = (service.cache.clone(), service.cache_path.clone());
-        cx.background_spawn(async move { save(&cache, &path) })
+        let (cache, tracked, path) = (service.cache.clone(), service.tracked.clone(), service.cache_path.clone());
+        cx.background_spawn(async move {
+            save(&cache, &path);
+            save_index(&tracked, &path);
+        })
     })
     .detach();
     cx.set_global(SizeService(entity));
@@ -495,6 +544,8 @@ pub fn init_for_tests(cx: &mut App, sizer: Arc<dyn Sizer>) {
         events: None,
         events_tx: None,
         fsevents: None,
+        tracked: Arc::default(),
+        first_event: 0,
         save: None,
         cache_path: PathBuf::new(),
         watcher: false,
@@ -625,6 +676,7 @@ impl FolderSizes {
         // Off keeps no stream open: it watches `/` and wakes the process for every
         // change on the disk. `observe` starts it again when sizes come back.
         self.fsevents = None;
+        self.tracked.watching.store(false, Ordering::Relaxed);
     }
 
     /// View ▸ Calculate Folder Sizes: measure `paths` once, regardless of the
@@ -662,6 +714,10 @@ impl FolderSizes {
     /// never notifies, so it cannot make the render loop.
     pub fn observe(&mut self, source: SourceKey, paths: &[PathBuf], cx: &mut Context<Self>) {
         self.ensure_watcher(cx);
+        if !self.loaded {
+            // The rows are asked for again once the index is there to spare the walks.
+            return;
+        }
         let cache = self.cache.read().unwrap_or_else(|poisoned| poisoned.into_inner());
         let requests = self.scheduler.observe(source, paths, &cache);
         drop(cache);
@@ -740,12 +796,13 @@ impl FolderSizes {
             while let Some(mut batch) = events.next().await {
                 // A backlog (a replay at launch, a busy disk) is handled in merged
                 // passes with a breath between them, not batch after batch.
-                while batch.len() < MERGE_LIMIT
+                while batch.events.len() < MERGE_LIMIT
                     && let Ok(more) = events.try_recv()
                 {
-                    batch.extend(more);
+                    batch.events.extend(more.events);
+                    batch.resume = more.resume;
                 }
-                let batch = merge_events(batch);
+                let batch = Batch { events: merge_events(batch.events), ..batch };
                 this.update(cx, |service, cx| service.on_events(batch, cx)).ok();
                 cx.background_executor().timer(EVENT_PAUSE).await;
             }
@@ -768,9 +825,10 @@ impl FolderSizes {
             cache.absorb_loaded(loaded);
             self.scheduler.seed(&cache);
         }
+        let index_path = index_path(&self.cache_path);
         let snapshot = self.cache.read().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
         cx.spawn(async move |this, cx| {
-            let (replaced, uuid) = cx
+            let (replaced, uuid, index) = cx
                 .background_spawn(async move {
                     let started = Instant::now();
                     // io-ok: inside background_spawn; a recreated folder must not show the old inode's size.
@@ -784,7 +842,17 @@ impl FolderSizes {
                     );
                     // io-ok: inside background_spawn
                     let dev = std::fs::metadata("/").map(|meta| device(&meta)).unwrap_or(0);
-                    (replaced, (snapshot.volume_uuid().map(str::to_owned), crow_macos::volume_uuid(dev)))
+                    let current = crow_macos::volume_uuid(dev);
+                    let started = Instant::now();
+                    // io-ok: inside background_spawn
+                    let index = Index::load(&index_path);
+                    tracing::debug!(
+                        target: "crow::sizes",
+                        "index loaded: {} entries in {} ms",
+                        index.len(),
+                        started.elapsed().as_millis()
+                    );
+                    (replaced, (snapshot.volume_uuid().map(str::to_owned), current), index)
                 })
                 .await;
             let (stored, current) = uuid;
@@ -804,6 +872,13 @@ impl FolderSizes {
                     if cache.volume_uuid().is_none() {
                         cache.set_volume_uuid(current.clone());
                     }
+                }
+                {
+                    let mut live = service.tracked.index.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if index.volume_uuid() == current.as_deref() && index.last_event_id() != 0 {
+                        live.absorb_loaded(index);
+                    }
+                    live.set_volume_uuid(current);
                 }
                 service.loaded = true;
                 service.ensure_watcher(cx);
@@ -826,8 +901,10 @@ impl FolderSizes {
         }
         let since = {
             let cache = self.cache.read().unwrap_or_else(|poisoned| poisoned.into_inner());
-            let id = cache.last_event_id();
-            if id == 0 { crow_macos::current_event_id() } else { id }
+            let index = self.tracked.index.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            // The two files are written at different times: start from the older one.
+            let saved = [cache.last_event_id(), index.last_event_id()];
+            saved.into_iter().filter(|id| *id != 0).min().unwrap_or(self.first_event)
         };
         let Some(tx) = self.events_tx.clone() else { return };
         tracing::debug!(
@@ -835,9 +912,12 @@ impl FolderSizes {
             "watcher start since event {since} (now {})",
             crow_macos::current_event_id()
         );
-        self.fsevents = crow_macos::watch(since, FSEVENTS_LATENCY, move |events| {
-            tx.unbounded_send(events).ok();
+        let tracked = self.tracked.clone();
+        self.fsevents = crow_macos::watch_disk(since, FSEVENTS_LATENCY, move |batch| {
+            tracked.apply(&batch);
+            tx.unbounded_send(batch).ok();
         });
+        self.tracked.watching.store(self.fsevents.is_some(), Ordering::Relaxed);
     }
 
     fn on_outcome(&mut self, outcome: Outcome, cx: &mut Context<Self>) {
@@ -859,7 +939,7 @@ impl FolderSizes {
         }
     }
 
-    fn on_events(&mut self, events: Vec<Event>, cx: &mut Context<Self>) {
+    fn on_events(&mut self, batch: Batch, cx: &mut Context<Self>) {
         // `changed`: something to save. `visible`: a size changed state or a failed
         // row may be retried; only then does the service wake the panes.
         let mut changed = false;
@@ -868,7 +948,7 @@ impl FolderSizes {
         let mut touched = Vec::new();
         {
             let mut cache = self.cache.write().unwrap_or_else(|poisoned| poisoned.into_inner());
-            for event in events {
+            for event in batch.events {
                 if event.flags.dropped() {
                     tracing::debug!(
                         target: "crow::sizes",
@@ -879,18 +959,13 @@ impl FolderSizes {
                     // Events were lost: any size may be out of date, none is wrong
                     // enough to hide. Keep the bytes, show them dimmed, measure again.
                     visible |= cache.mark_all_stale();
-                    cache.set_last_event_id(crow_macos::current_event_id());
                     self.scheduler.mark_all_stale(&cache);
                     changed = true;
                     continue;
                 }
                 if event.flags.root_changed() {
                     tracing::debug!(target: "crow::sizes", "root changed: {}", event.path.display());
-                    // The root the stream watches is gone or renamed; skip past
-                    // this event before starting again so it cannot replay into a
-                    // restart loop.
-                    let id = cache.last_event_id().max(event.id);
-                    cache.set_last_event_id(id);
+                    // The root the stream watches is gone or renamed: start a new one.
                     restart = true;
                     changed = true;
                     continue;
@@ -904,10 +979,10 @@ impl FolderSizes {
                 if subtree {
                     tracing::debug!(target: "crow::sizes", "must-scan {}", event.path.display());
                 }
-                cache.set_last_event_id(event.id);
                 touched.push((event.path, subtree));
                 changed = true;
             }
+            cache.set_last_event_id(batch.resume);
             visible |= cache.mark_changed(&touched);
             visible |= self.scheduler.mark_stale(&touched, &cache);
         }
@@ -951,7 +1026,7 @@ fn spawn_workers(
         std::thread::Builder::new()
             .name(format!("crow-sizes-{index}"))
             .spawn(move || {
-                set_low_qos();
+                crow_fs::sizes::set_low_qos();
                 worker(rx, cache, results, sizer, busy);
             })
             .ok();
@@ -961,16 +1036,24 @@ fn spawn_workers(
 }
 
 /// The next request to act on. While the Mac is busy only cancelled ones (answered
-/// without a walk) and those asked for by hand get through; the rest wait here.
+/// without a walk), those asked for by hand and those that need none get through; the
+/// rest wait here.
 /// `None` once the service is gone.
-fn next_request(rx: &Receiver<Request>, queue: &mut VecDeque<Request>, busy: &Busy) -> Option<Request> {
+fn next_request(
+    rx: &Receiver<Request>,
+    queue: &mut VecDeque<Request>,
+    busy: &Busy,
+    sizer: &dyn Sizer,
+) -> Option<Request> {
     loop {
         if queue.is_empty() {
             queue.push_back(rx.recv().ok()?);
         }
         queue.extend(rx.try_iter());
         let paused = busy();
-        let ready = queue.iter().position(|request| !paused || request.manual || request.cancel.is_cancelled());
+        let ready = queue.iter().position(|request| {
+            !paused || request.manual || request.cancel.is_cancelled() || sizer.known(&request.path)
+        });
         if let Some(ready) = ready {
             return queue.remove(ready);
         }
@@ -990,7 +1073,7 @@ fn worker(
     busy: Busy,
 ) {
     let mut queue = VecDeque::new();
-    while let Some(request) = next_request(&rx, &mut queue, &busy) {
+    while let Some(request) = next_request(&rx, &mut queue, &busy, &*sizer) {
         if request.cancel.is_cancelled() {
             results
                 .unbounded_send(Outcome {
@@ -1024,15 +1107,20 @@ fn worker(
     }
 }
 
-fn spawn_saver(cache: Arc<RwLock<Cache>>, path: PathBuf, rx: Receiver<()>) {
+fn spawn_saver(cache: Arc<RwLock<Cache>>, tracked: Arc<Tracked>, path: PathBuf, rx: Receiver<()>) {
     std::thread::Builder::new()
         .name("crow-sizes-save".into())
         .spawn(move || {
+            let mut index_saved = None::<Instant>;
             loop {
                 match rx.recv() {
                     Ok(()) => {
                         let connected = wait_for_save(&rx, SAVE_DEBOUNCE, SAVE_MAX_DELAY);
                         save(&cache, &path);
+                        if index_saved.is_none_or(|at| at.elapsed() >= SAVE_INDEX_EVERY) {
+                            save_index(&tracked, &path);
+                            index_saved = Some(Instant::now());
+                        }
                         if !connected {
                             break;
                         }
@@ -1083,6 +1171,20 @@ fn save(cache: &RwLock<Cache>, path: &Path) {
     snapshot.save(path).ok();
 }
 
+fn index_path(cache_path: &Path) -> PathBuf {
+    cache_path.with_file_name("folder-index.json")
+}
+
+fn save_index(tracked: &Tracked, cache_path: &Path) {
+    static WRITING: Mutex<()> = Mutex::new(());
+    let _writing = WRITING.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let snapshot = tracked.index.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
+    // Never watched: nothing in it can be trusted later.
+    if snapshot.last_event_id() != 0 {
+        snapshot.save(&index_path(cache_path)).ok();
+    }
+}
+
 fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_secs())
 }
@@ -1097,14 +1199,6 @@ fn inode(meta: &std::fs::Metadata) -> u64 {
 fn device(meta: &std::fs::Metadata) -> u64 {
     use std::os::unix::fs::MetadataExt;
     meta.dev()
-}
-
-fn set_low_qos() {
-    #[cfg(target_os = "macos")]
-    // SAFETY: sets the current thread's QoS class; no pointers.
-    unsafe {
-        libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_UTILITY, 0);
-    }
 }
 
 #[cfg(test)]
@@ -1135,10 +1229,12 @@ mod tests {
         cx.update(|cx| init_for_tests(cx, Arc::new(NoSizer)));
         let service = cx.update(|cx| cx.global::<SizeService>().0.clone());
         service.update(cx, |service, _| {
-            service.fsevents = crow_macos::watch(crow_macos::current_event_id(), FSEVENTS_LATENCY, |_| {});
+            service.fsevents = crow_macos::watch_disk(0, FSEVENTS_LATENCY, |_| {});
+            service.tracked.watching.store(true, Ordering::Relaxed);
             assert!(service.fsevents.is_some(), "the stream starts while sizes are visible");
             service.pause();
             assert!(service.fsevents.is_none(), "off closes it");
+            assert!(!service.tracked.watching.load(Ordering::Relaxed), "and the index stops answering");
         });
     }
 
@@ -1322,6 +1418,52 @@ mod tests {
         calm.store(true, Ordering::SeqCst);
         let second = futures::executor::block_on(results_rx.recv()).unwrap();
         assert_eq!(second.path, PathBuf::from("/auto"));
+    }
+
+    #[test]
+    fn a_busy_mac_still_answers_what_needs_no_walk() {
+        struct Known;
+        impl Sizer for Known {
+            fn measure(&self, _: &Path, _: &Cancel) -> Option<Measured> {
+                Some(Measured::default())
+            }
+            fn known(&self, path: &Path) -> bool {
+                path == Path::new("/known")
+            }
+        }
+        let (tx, rx) = mpsc::channel();
+        for path in ["/walk", "/known"] {
+            tx.send(Request { path: PathBuf::from(path), cancel: Cancel::new(), generation: 1, manual: false })
+                .unwrap();
+        }
+        let busy: Busy = Arc::new(|| true);
+        let mut queue = VecDeque::new();
+        assert_eq!(next_request(&rx, &mut queue, &busy, &Known).unwrap().path, Path::new("/known"));
+        assert_eq!(queue.len(), 1, "the other still waits");
+    }
+
+    #[test]
+    fn the_index_answers_only_while_the_disk_is_watched_and_forgets_after_a_loss() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::write(root.join("file"), b"12345").unwrap();
+        let sizer = RealSizer(Arc::default());
+        let bytes = || sizer.measure(&root, &Cancel::new()).map(|sums| sums.bytes);
+        assert_eq!(bytes(), Some(5));
+        assert!(!sizer.known(&root), "not watched: nothing is kept");
+        sizer.0.watching.store(true, Ordering::Relaxed);
+        assert_eq!(bytes(), Some(5));
+        assert!(sizer.known(&root));
+        let batch = |path: &Path, flags: u32| Batch {
+            events: vec![Event { path: path.to_path_buf(), flags: crow_macos::EventFlags(flags), id: 9 }],
+            resume: 8,
+        };
+        std::fs::write(root.join("file"), b"1234567").unwrap();
+        sizer.0.apply(&batch(&root, 0));
+        assert_eq!(bytes(), Some(7));
+        sizer.0.apply(&batch(Path::new("/"), crow_macos::EventFlags::KERNEL_DROPPED.0));
+        assert!(!sizer.known(&root));
+        assert_eq!(sizer.0.index.lock().unwrap().last_event_id(), 8);
     }
 
     #[test]

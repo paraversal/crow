@@ -8,6 +8,7 @@ mod alias;
 mod audio;
 mod cloud;
 mod context_menu;
+mod disk_events;
 mod drag;
 mod files;
 mod fonts;
@@ -38,6 +39,7 @@ pub use context_menu::{
     ColorDot, ContextMenuEntry, DotState, MenuAnchor, MenuShortcut, SUBMENU_BASE, SUBMENU_STRIDE, SubmenuLine,
     capture_menu_anchor, show_context_menu, submenu_choice, submenu_index,
 };
+pub use disk_events::{Batch, DiskEvents, watch_disk};
 pub use drag::{ComboDrag, begin_drag, drop_is_premature, remember_mouse_down};
 pub use files::{SystemTrash, open_path, pasteboard_change_count, read_file_urls, write_file_urls};
 pub use fonts::available_font_families;

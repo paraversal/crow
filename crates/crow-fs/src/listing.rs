@@ -368,6 +368,9 @@ mod bulk {
         if times {
             common |=
                 libc::ATTR_CMN_CRTIME | libc::ATTR_CMN_MODTIME | libc::ATTR_CMN_ACCESSMASK | libc::ATTR_CMN_ADDEDTIME;
+        } else {
+            // The walks that size folders tell a moved folder and a new hard link by it.
+            common |= libc::ATTR_CMN_CHGTIME;
         }
         common
     }
@@ -457,6 +460,8 @@ mod bulk {
         pub created: Option<SystemTime>,
         pub modified: Option<SystemTime>,
         pub added: Option<SystemTime>,
+        /// When the item's metadata last changed, `(seconds, nanoseconds)`; only without `times`.
+        pub changed: (i64, i64),
     }
 
     impl RawEntry<'_> {
@@ -526,6 +531,7 @@ mod bulk {
         let objtype = if common & libc::ATTR_CMN_OBJTYPE != 0 { c.u32()? } else { 0 };
         let created = if common & libc::ATTR_CMN_CRTIME != 0 { c.time() } else { None };
         let modified = if common & libc::ATTR_CMN_MODTIME != 0 { c.time() } else { None };
+        let changed = if common & libc::ATTR_CMN_CHGTIME != 0 { (c.i64()?, c.i64()?) } else { (0, 0) };
         let finder_flags = if common & libc::ATTR_CMN_FNDRINFO != 0 { c.finder_flags()? } else { 0 };
         let mode = if common & libc::ATTR_CMN_ACCESSMASK != 0 { Some(c.u32()?) } else { None };
         let flags = if common & libc::ATTR_CMN_FLAGS != 0 { c.u32()? } else { 0 };
@@ -549,6 +555,7 @@ mod bulk {
             created,
             modified,
             added,
+            changed,
         })
     }
 
