@@ -7142,6 +7142,9 @@ impl Render for Pane {
             let theme = cx.global::<Ui>().theme.clone();
             return div()
                 .id("saved-query-unavailable")
+                .debug_selector(|| "saved-query-unavailable".into())
+                .role(Role::Group)
+                .aria_label(message.clone())
                 .track_focus(&self.focus)
                 .size_full()
                 .flex()

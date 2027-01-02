@@ -221,6 +221,9 @@ pub struct SearchView {
     refresh_other: usize,
     /// The last accepted snapshot is older than the file system or a failed run.
     stale: bool,
+    /// `Operations::disk_changes` when the latest scan started.
+    #[cfg(any(test, feature = "fuzz"))]
+    scanned_disk: u64,
     /// The session is the active visible destination (watchers rerun only then).
     active: bool,
     /// A watcher or config change arrived while inactive.
@@ -672,6 +675,8 @@ impl SearchView {
             refresh_names: 0,
             refresh_other: 0,
             stale: false,
+            #[cfg(any(test, feature = "fuzz"))]
+            scanned_disk: 0,
             active: true,
             dirty: false,
             watch: None,
@@ -1230,6 +1235,10 @@ impl SearchView {
         self.refresh_names = 0;
         self.refresh_other = 0;
         self.stale = false;
+        #[cfg(any(test, feature = "fuzz"))]
+        {
+            self.scanned_disk = cx.try_global::<crate::operations::Operations>().map_or(0, |ops| ops.disk_changes);
+        }
         if refresh && !idle {
             self.refreshing = true;
             // Keep the selected real path across a refresh. If it disappears, the
@@ -2093,8 +2102,9 @@ impl SearchView {
     /// The search oracle: a finished folder search agrees with the disk. Every hit lies
     /// inside the folder and still exists, and a plain one-word name query finds every
     /// visible, unskipped name that contains it (the engine's fuzzy hits are a superset
-    /// of the substring ones). `strict` is off while the disk changes under a run: the
-    /// overlay does not watch it, so only the folder check applies. Only for the Cmd-F overlay
+    /// of the substring ones). `strict` is off while the disk changes under a run, and for
+    /// a scan older than the last deleted or replaced folder: the overlay does not watch
+    /// the disk, so only the folder check applies. Only for the Cmd-F overlay
     /// over a folder; destinations read Spotlight's index and `This Mac` leaves the folder.
     #[cfg(any(test, feature = "fuzz"))]
     pub fn disk_violations(&self, cx: &App, strict: bool) -> Vec<crate::fuzz::Violation> {
@@ -2106,6 +2116,8 @@ impl SearchView {
         if self.searching || self.refreshing || self.stale || self.error.is_some() {
             return out;
         }
+        let changes = cx.try_global::<crate::operations::Operations>().map_or(0, |ops| ops.disk_changes);
+        let strict = strict && self.scanned_disk == changes;
         for row in &self.results {
             if !row.path.starts_with(&self.folder) {
                 out.push(Violation::new(
